@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_ink_moe_test.cu — the inkling2 routed experts (src/cuda/ink_moe.cu) against a double-precision
 // CPU model of the same math: limbo/quants.hpp's decoder plus the fold of src/step.cpp's ink_moe (sigmoid
 // scores + selection bias, top-8 with ties to the lower id, the +1e-20 renormalisation times route_scale,

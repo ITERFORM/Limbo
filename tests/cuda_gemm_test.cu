@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_gemm_test.cu — the batched int8 tensor-core products against the CPU decoder, on real rows.
 //
 // For each format the prefill path uses (Q8_0, Q6_K, IQ2_S, IQ3_S, IQ4_XS) the test takes real rows of the

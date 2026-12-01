@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/routing_stats.cpp — how local is a MoE model's expert routing? Reads the `ffn_moe_topk` sections that
 // oracle_nodes writes (`--node none` keeps only those: per layer, per token, the experts the router chose) and
 // answers what a VRAM expert cache needs to hold:

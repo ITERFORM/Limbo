@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 # scripts/serve/_common.sh -- sourced by scripts/serve/<model>.sh: `limbo -hf <repo:QUANT>` at this box's address. The rest is the
 # server's own fit at start (include/limbo/hf.hpp, --ctx auto): the model from ~/models, the HF cache or a download; context
 # 65536 (the stack's budget: never more than ~90K, above 64K luxury); the drafters the zoo holds for what the model is (MTP block,

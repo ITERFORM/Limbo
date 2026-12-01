@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/ink_prof.cu — the per-kernel timeline of one InkGpu decode step (src/cuda/ink_gpu.cu), through CUPTI
 // loaded at run time (the tools/bench_decode.cu idiom: the tool needs no link flag). For each kernel name and
 // grid it prints the launches per step, the mean duration and the time per step, plus where the step's wall

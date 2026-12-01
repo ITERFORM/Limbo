@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """Write the tokenizer corpus under bench/corpus/.
 
 The corpus is the falsification set for the W0 gate: scripts/tok_compare.sh tokenizes every file with

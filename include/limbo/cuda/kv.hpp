@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // limbo/cuda/kv.hpp — the layouts of the full-attention K/V cache. Owner: the decode agent; the prefill agent writes and reads
 // the same layouts in its batched attention.

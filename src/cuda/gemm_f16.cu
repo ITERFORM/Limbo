@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gemm_f16.cu — the batched product for F16 weights, from the same activation planes as the int8 formats.
 //
 // F16 weights are not integers times a scale, so the int8 tensor cores cannot take them. They go through the fp16 tensor

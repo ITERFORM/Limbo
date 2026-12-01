@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/http.cpp — the HTTP/1.1 server (see include/limbo/http.hpp).
 #include "limbo/http.hpp"
 

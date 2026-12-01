@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cpu_lane_pool.cpp — the CPU lane's pool and layer scheduler.
 //
 // The pool (docs/donors/strata.md §5 "CPU pool", kindi.md §7 "threads", modchip.md §4):

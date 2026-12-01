@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu_backend.cu — limbo::cuda::GpuBackend: serve::Backend over limbo::cuda::Gpu.
 #include "limbo/cuda/backend.hpp"
 #include "limbo/cuda/dflash.hpp"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """scripts/readme_claims.py — the README's claims gate (readme-claims-gate).
 
 Asserts, for every measured number README.md states: the claim appears in the README exactly once

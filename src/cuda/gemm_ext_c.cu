@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gemm_ext_c.cu — the batched int8 products for the K-quants with a minimum: Q4_K, Q5_K and Q2_K, and Q3_K (no minimum; see
 // gemm_mmq.cuh). The minimum term needs the sums of the activations (act_quant_sums). And NVFP4 (Inkling-2's experts):
 // no codebook in memory, its E2M1 codes are decoded from their bits.

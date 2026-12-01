@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/tok.cpp — byte-level BPE over the GGUF vocabulary, with the Qwen pre-split.
 //
 // The pre-split implements the model's own pattern (include/limbo/tok.hpp has the provenance):

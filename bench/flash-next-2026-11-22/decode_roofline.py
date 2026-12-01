@@ -1,4 +1,4 @@
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 GiB=1024**3; MiB=1024**2
 bw_gpu=288e9*0.75; bw_pcie=6.6e9*0.9; ebytes=1.952*MiB
 def win(W,U,hr,p,dense,cpu_bw,state=0.22,kv=0.10):

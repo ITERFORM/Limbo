@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // src/cuda/dec_ops.hpp — the decode kernels that take T query rows (T = 1 is the plain decode step, T = 2..8 a
 // verify window): the same code runs both, so a row's result does not depend on how many rows share the launch.

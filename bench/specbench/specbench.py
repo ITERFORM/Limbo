@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """
 specbench.py — the fitting harness: which limbo configuration is the best practical one for a given
 model, machine and workload, measured on real prompts against the real server.

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/dec_small.cu — the small kernels on the decode critical path, written for latency: RMS norm, the F32 products of the
 // router and the delta net's alpha/beta, and the router's softmax and top-8. A decode step runs 80 norms and 40 router chains,
 // each a dependent kernel of a few microseconds, so a microsecond here is 0.1 to 0.3 ms per token.

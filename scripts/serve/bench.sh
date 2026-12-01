@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 # scripts/serve/bench.sh -- start a model the way scripts/serve starts it and measure it the way it will be used.
 #
 #   scripts/serve/bench.sh <model> [N] [TOKENS]

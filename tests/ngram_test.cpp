@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/ngram_test.cpp — limbo::ngram::Index against a naive reference: chains stay exact through put, truncate and assign.
 #include <algorithm>
 #include <cstdint>

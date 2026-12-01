@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/dflash.cu — the DFlash2 block drafter (include/limbo/cuda/dflash.hpp, docs/dflash2.md): loader, kernels, ingest, draft.
 #include "limbo/cuda/dflash.hpp"
 

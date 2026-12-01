@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/bench_decode.cu — the decode measurement session: device bandwidth, bytes per token, per-phase profile,
 // tokens per second against context length, and the cost of a multi-row (verify) window.
 //

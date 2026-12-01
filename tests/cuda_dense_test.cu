@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_dense_test.cu — qwen35 dense on the GPU engine at a geometry that is not the 27B's: a synthetic file (written here, random
 // weights in fourteen formats, tied head, 8 query heads on 2 KV heads, n_embd 1024, an FFN of 7 super-blocks) run by limbo::cuda::Gpu and
 // by the CPU reference (limbo::step::Ref). Checks: the decode step's logits against the reference's, the batched prefill (3 and 2 planes)

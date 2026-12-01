@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """limbo_serve_gpu under each --spec mode on repetition-heavy and prose tasks (greedy): speed, spec stats, and whether the text equals --spec off's.
 
   scripts/ngram_bench.py --model file.gguf [--modes off,mtp,ngram,auto] [--kv q4] [--ctx 32768] [--max-tokens 1200] [--ngram-n N] [--extra "-vv"]

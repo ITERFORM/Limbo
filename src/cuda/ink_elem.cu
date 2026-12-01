@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ink_elem.cu — the inkling2 short convolutions and L2 clips (docs/inkling2.md §2/§3), one token
 // row per launch (the decode step; verify windows run the same kernels once per row).
 //

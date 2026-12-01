@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // oracle_nodes — runs the capture's prompt through llama.cpp as ONE CPU batch (no op offload, flash attention off)
 // and writes every l_out-N node (or attn_residual-N with --node attn_residual; --layers a,b,c keeps only those), in full, to a binary file:  int32 n_tokens, int32 n_layers, int32 n_embd, then
 // the prompt ids, then for each layer: int32 rows, rows*n_embd floats (layer 39 is cropped to the last row).

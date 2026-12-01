@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu_state.cu — the conversation's device state: recurrent-state snapshots, rewind and slots.
 // Owner: the tape agent. See the state API in include/limbo/cuda/gpu.hpp and the state section of gpu_impl.hpp.
 //

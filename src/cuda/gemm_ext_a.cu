@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gemm_ext_a.cu — the batched int8 products for IQ3_XXS, IQ2_XXS and IQ2_XS (see gemm_mmq.cuh): the device
 // copies of their codebooks and the instantiations of the shared-memory kernel.
 #include <vector>

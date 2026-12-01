@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // src/cuda/ink_moe.hpp — the inkling2 routed experts on the GPU (docs/inkling2.md §4). The arithmetic is
 // Ref::ink_moe's (src/step.cpp) exactly: the router's sigmoid scores plus the selection bias pick the top

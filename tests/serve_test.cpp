@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/serve_test.cpp — the OpenAI-compatible server end to end, over real sockets on 127.0.0.1, with a
 // fake Backend that emits a scripted token sequence. No model needed.
 //

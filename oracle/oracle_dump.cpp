@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // oracle/oracle_dump.cpp — the reference captures: llama.cpp's own greedy tokens and top-2 gaps.
 //
 // This is a measuring device, not engine code. It links the operator's llama.cpp build (libllama) and

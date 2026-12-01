@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ink_attn.cu — the inkling2 relative-bias attention with per-head sinks (docs/inkling2.md §3, §6).
 //
 // Its own kernel, not a variation of dec::attn: the logits are scale*q.k + bias[d][h] where d is the key's

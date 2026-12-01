@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu_q4e_pf.cu — qwen4exp's prompt pass: a piece of up to kQ4ePfMax tokens, layer-major. For each layer
 // the whole expert stack is staged into VRAM once (the slab's residents device to device, the rest from the file's
 // mapping), then the piece runs through the layer in micro-batches of kQ4eMb tokens in token order (the delta-net

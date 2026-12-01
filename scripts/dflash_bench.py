@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """limbo_serve_gpu under each --spec mode with the DFlash2 drafter: decode speed, tokens per pass and whether the greedy text equals --spec off's.
 
   scripts/dflash_bench.py --model file.gguf --draft DIR [--modes off,mtp,ngram,dflash,auto] [--tasks prose1,prose2,code,repeat,edit] [--kv q8]

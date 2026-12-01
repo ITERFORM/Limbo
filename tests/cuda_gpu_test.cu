@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_gpu_test.cu — limbo::cuda::Gpu end to end on rung 1: the captured decode graph and the batched prefill.
 //
 //   1. step() replayed from a CUDA graph gives bit-identical logits to step() launched kernel by kernel.

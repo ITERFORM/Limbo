@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_decode_q4e_rows_test.cu — Gpu::q4e_step_rows (a qwen4exp verify window of T = 1..8 rows) and
 // Gpu::q4e_commit against T sequential step() calls, on a pseudo-random prompt ahead of the window.
 //

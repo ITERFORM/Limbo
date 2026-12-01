@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ink_gpu.cu — the whole inkling2_loop forward pass on the device (docs/inkling2.md), the graph of
 // Ref::forward_inkling / ink_visit (src/step.cpp) as kernel launches on one stream. The visit graph verbatim:
 // the prelude (slots 0..loop_start), the loop_count passes over the core with the bank reset and the

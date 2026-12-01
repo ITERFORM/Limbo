@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/chat_test.cpp — chat rendering, the Jinja subset, JSON, and the output parser. No model needed.
 //
 //  - every golden fixture in bench/fixtures/chat (scripts/chat_fixtures.py renders them with Python

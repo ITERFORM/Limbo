@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/model_test.cpp — geometry and tensor map: what the file says the model is.
 //
 // LIMBO_TEST_GGUF holds one or more model specs separated by ';', each spec a colon-separated shard

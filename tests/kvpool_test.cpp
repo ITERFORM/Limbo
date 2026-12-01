@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/kvpool_test.cpp — the page bookkeeping of the paged K/V cache (limbo/kvpool.hpp): allocation on demand, release on cut,
 // reference counts, copy on write, prefix sharing, and the invariant after a long random mix. Host only.
 #include <cstdint>

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_decode_rows_test.cu — Gpu::step_rows (a verify window of T = 1..8 tokens) and Gpu::commit against T sequential
 // step() calls, on rung 1 with 20 pseudo-random prompt tokens ahead of the window.
 //

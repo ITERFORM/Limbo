@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """limbo_serve_gpu with and without MTP speculation: the same greedy requests must give the same text, and the decode speed of
 each is printed. Then one sampled request per mode (temperature 0.7) to see the sampled path run.
 

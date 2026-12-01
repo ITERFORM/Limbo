@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_ink_step_test.cu — the whole inkling2_loop forward pass on the GPU (src/cuda/ink_gpu.cu) against
 // the CPU reference (limbo::step::Ref, src/step.cpp) on the real model, teacher-forced. The two run the same
 // graph with the same weights; only the accumulation order differs. The gate, in the W1/oracle-gate

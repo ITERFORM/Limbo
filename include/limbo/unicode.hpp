@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // limbo/unicode.hpp — UTF-8 decoding and the Unicode character classes the pre-split needs.
 //

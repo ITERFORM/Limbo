@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """Golden fixtures for the chat renderer: the model's own chat template, rendered by Python jinja2.
 
     scripts/chat_fixtures.py [--gguf MODEL.gguf] [--out bench/fixtures/chat]

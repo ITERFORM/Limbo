@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // oracle_noise — llama.cpp against itself: the capture's prompt and greedy tokens, teacher-forced, but with the
 // prompt decoded ONE token per llama_decode (like a decode step) instead of as one batch. Everything else is
 // oracle_dump's context. It writes the same JSONL shape as the capture, with top2 = [o1, logit(o1), o2, logit(o2),

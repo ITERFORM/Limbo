@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu_kv.cu — the K/V pool's planes in each format (F16, Q8, Q4), their allocation and the format switch.
 // Layouts: include/limbo/cuda/kv.hpp; the pages and slots on top: gpu_pages.cu, gpu_state.cu.
 #include <algorithm>

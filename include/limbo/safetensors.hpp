@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // limbo/safetensors.hpp — a read-only .safetensors file over one mmap: an 8-byte little-endian header length, a JSON header
 // (name -> dtype, shape, data_offsets), then the raw tensors. Zero-copy: tensor data are views into the mapping and live as long

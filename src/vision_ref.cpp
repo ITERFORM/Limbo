@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/vision_ref.cpp — the CPU reference of the vision tower (docs/vision.md §3): fp32 arithmetic, BF16 weights widened exactly.
 // It is the yardstick for the GPU tower and is itself measured against llama.cpp (oracle/oracle_vision.cpp, tools/vision_check).
 #include <immintrin.h>

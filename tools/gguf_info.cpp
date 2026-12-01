@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/gguf_info.cpp — header facts, metadata and the tensor type histogram of a GGUF file.
 //
 //   gguf_info <file.gguf> [key-filter]

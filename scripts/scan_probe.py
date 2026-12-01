@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """Compute layer 0's GDN output for the first token from scratch, for each candidate head pairing.
 
 The oracle's dump prints row 0 of a 2-D tensor, which for the GDN output is head 0 — so heads 1..31 are

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_state_test.cu — the conversation state of limbo::cuda::Gpu: recurrent-state snapshots, rewind and slots.
 //
 // K/V is positional, the delta-net state is not, so the rule under test is: state at position p =

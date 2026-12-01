@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/types_test.cpp — format facts: the type table must carry ggml's block geometry.
 //
 // The numbers here are the ggml type-size table (interoperability, not expression — CLEANROOM.md §3).

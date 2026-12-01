@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/lane_bench.cpp — the CPU lane's expert kernels on a real file: GB/s a core per format at 1, 2, 4 and 8 rows, and the
 // pool (the engine's worker placement) on one layer's batch of 10 single-row experts.
 //

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/oracle_gate.cpp — teacher-forced comparison of the reference forward pass against an oracle capture.
 //
 //   oracle_gate -m model.gguf --oracle bench/oracle/rung1-prose.jsonl --out build/tmp/cpugate/prose.jsonl

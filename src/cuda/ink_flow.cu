@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ink_flow.cu — the inkling2 depth mix and the loop controller (docs/inkling2.md §2/§5).
 // The block's 8 warps split the n_embd dims; every reduction is a fixed shuffle tree or a fixed-order shared
 // pass, so a result does not depend on the launch geometry.

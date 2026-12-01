@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/tok_dump.cpp — encode text with Limbo's tokenizer, for diffing against the oracle.
 //
 //   tok_dump -m model.gguf [-f file | --stdin | -p text] [--ids|--pieces|--split]

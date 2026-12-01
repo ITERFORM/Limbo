@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // src/cuda/ink_ops.hpp — the inkling2_loop decode kernels (docs/inkling2.md §3), one row at a time or a verify
 // window of T rows. Only .cu translation units include this header.

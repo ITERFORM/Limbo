@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_attn_test.cu — the tensor-core prompt attention (ops::attention_rows) against a double-precision
 // reference, on random queries and a random f16 KV cache, for chunks at the start of a sequence and after a prefix.
 //

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // src/cuda/ink_flow.hpp — the inkling2 depth mix and the loop controller (docs/inkling2.md §2/§5).
 // Only .cu translation units include this header.

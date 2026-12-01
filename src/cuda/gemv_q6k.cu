@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gemv_q6k.cu — Q6_K products at decode, written to be bandwidth-bound.
 //
 // Q6_K is 77 percent of the bytes a decode token reads (the delta net's three projections, the attention projections, the

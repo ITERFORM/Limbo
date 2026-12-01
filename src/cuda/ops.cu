@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ops.cu — the small kernels of the forward pass. See ops.hpp; every one mirrors a step of
 // src/step.cpp, including where it sums in double and the association of its float products.
 #include "ops.hpp"

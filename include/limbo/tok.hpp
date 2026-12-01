@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // limbo/tok.hpp — the tokenizer: the GGUF vocabulary, byte-level BPE, the Qwen pre-split.
 //

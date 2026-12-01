@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gemv_exp.cu — the routed experts' products at decode, written to be bandwidth-bound.
 //
 // The generic GEMV in gemv.cu decodes every weight with about 11 instructions and is issue-bound on the i-quants

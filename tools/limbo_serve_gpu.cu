@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/limbo_serve_gpu.cu — `limbo serve` on the GPU: the same server and flags as limbo_serve, with the
 // rung-1 forward pass on the CUDA device (limbo::cuda::Gpu) instead of the CPU reference.
 //

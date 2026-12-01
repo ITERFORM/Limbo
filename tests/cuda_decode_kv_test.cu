@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_decode_kv_test.cu — the Q8 and Q4 K/V caches (include/limbo/cuda/kv.hpp, Gpu::set_kv_format) end to end on rung 1.
 //
 //   1. the switch: 60 prompt tokens go through the f16 cache, set_kv_format(Q8) quantises them, 8 more steps run on Q8; the logits are

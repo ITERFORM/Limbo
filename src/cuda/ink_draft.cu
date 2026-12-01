@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ink_draft.cu — Inkling-2's DSpark block drafter (see ink_draft.hpp).
 //
 // Written from the checkpoint's GGUF (dspark-Inkling-2-Mini-Q8_0.gguf: arch "dflash", 3 layers, block 8, target

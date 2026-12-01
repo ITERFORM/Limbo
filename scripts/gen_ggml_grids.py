@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """Extract the ggml codebook grids into src/ggml_grids.cpp.
 
 CLEANROOM.md §4: grids that must match bit for bit come from ggml under its MIT notice, or are

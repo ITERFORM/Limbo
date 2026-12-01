@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cpu_lane.cpp — the CPU lane's kernels: block decode, int8 activations, union-batched dots.
 //
 // Written from the block layouts in include/limbo/quants.hpp (interoperability facts, CLEANROOM.md §3) and

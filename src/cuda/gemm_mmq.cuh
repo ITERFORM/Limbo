@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // src/cuda/gemm_mmq.cuh — the shared-memory int8 tensor-core GEMM kernel (mmq_kernel) and the weight decoders it
 // uses, shared by gemm.cu (Q8_0, Q6_K, IQ2_S, IQ3_S, IQ4_XS and the fragment-direct kernels) and the gemm_ext_*.cu

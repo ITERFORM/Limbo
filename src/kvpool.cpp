@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/kvpool.cpp — the page tables, reference counts and copy on write of the paged K/V cache (limbo/kvpool.hpp).
 #include "limbo/kvpool.hpp"
 

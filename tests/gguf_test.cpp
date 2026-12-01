@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/gguf_test.cpp — the GGUF reader: one synthetic file it must accept, and every way it must refuse.
 //
 // The synthetic file is written byte by byte here, so each refusal case is a real file on disk rather

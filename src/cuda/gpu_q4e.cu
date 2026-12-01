@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu_q4e.cu — qwen4exp's (Qwen3.8-Flash-Next) decode step on the device. Owner: the q4e agent.
 //
 // One token at a time, in the order of src/step.cpp (forward_hc / ple_hash_block / hc_mix / layer_linear /

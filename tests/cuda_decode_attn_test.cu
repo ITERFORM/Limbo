@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_decode_attn_test.cu — the decode attention (split flash-decode, src/cuda/attn_decode.cu) against a
 // double-precision reference, from one position to 32k, for a single row and for verify windows of up to 8 rows.
 //

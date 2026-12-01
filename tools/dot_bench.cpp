@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/dot_bench.cpp — how fast is one decoded row, really?
 //
 // The reference forward pass is allowed to be slow, but it is not allowed to be mysteriously slow: this

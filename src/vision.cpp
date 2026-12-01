@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/vision.cpp — the mmproj file, preprocessing, the tape's image tokens and the LRU (docs/vision.md §1, §2, §4-§6).
 // Our own code from the spec. The reference tower is in vision_ref.cpp.
 #include "limbo/vision.hpp"

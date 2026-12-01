@@ -1,0 +1,20 @@
+Limbo
+Copyright © 2026 ITERFORM
+
+This product is dual-licensed under your choice of:
+  - the GNU Affero General Public License v3 or later
+    (LICENSE-AGPL-3.0.txt), or
+  - a separate commercial license from ITERFORM.
+
+Use that fits neither the AGPL nor an existing commercial agreement
+requires a commercial license. Contact:
+  info@mazemaker.dev
+
+See LICENSE for the full picking guide.
+
+The licenses above grant copyright and patent rights only; they grant no
+right to the names ITERFORM or Limbo beyond saying where the work comes
+from.
+
+Third-party material (third_party/stb, the ggml codebook tables) keeps its
+own license: see THIRD_PARTY_NOTICES.

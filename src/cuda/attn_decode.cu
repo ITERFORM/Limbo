@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/attn_decode.cu — full attention for the decode step and verify windows (T = 1..8 query rows).
 //
 // Model math (bench/rung1-graph-spec.md): q and k are RMS-normed per head, partially rotated (NEOX, first

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // src/cuda/gpu_impl.hpp — Gpu's private state, shared by gpu.cu (load), gpu_decode.cu, gpu_prefill.cu and
 // gpu_state.cu. Members are grouped by owner; add members only inside your own section.

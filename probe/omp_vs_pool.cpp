@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // probe/omp_vs_pool.cpp — what does one parallel dispatch cost, four ways?
 //
 // The question is whether OpenMP belongs in the engine. The answer depends on a number nobody has

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // include/limbo/hf.hpp -- a model by its Hugging Face name, and the drafters that belong to it.
 //
 //   limbo -hf org/repo[:QUANT]

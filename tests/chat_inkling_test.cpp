@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/chat_inkling_test.cpp — the Inkling-2 chat template, byte-exact against its reference environment.
 //
 // The template carries `{% generation %}`, which plain jinja2 refuses: it is a transformers extension,

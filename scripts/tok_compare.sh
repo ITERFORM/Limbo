@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 # scripts/tok_compare.sh — the W0 tokenizer gate: Limbo's ids must equal llama-tokenize's ids, byte
 # for byte, over the corpus in bench/corpus/ (including the tool-call payloads).
 #

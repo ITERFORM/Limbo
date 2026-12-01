@@ -34,7 +34,7 @@ They are independent systems with explicit integration boundaries, not modules o
 [![CUDA](https://img.shields.io/badge/CUDA-sm__89-green.svg)](https://developer.nvidia.com/cuda-toolkit)
 [![Build](https://img.shields.io/badge/build-GNU%20Make-orange.svg)](https://www.gnu.org/software/make/)
 [![Claims](https://img.shields.io/badge/claims-gated-lightgrey.svg)](scripts/readme_claims.py)
-[![License](https://img.shields.io/badge/license-all%20rights%20reserved-lightgrey.svg)](THIRD_PARTY_NOTICES)
+[![License](https://img.shields.io/badge/license-AGPL--3.0%20%2B%20commercial-blue.svg)](LICENSE)
 
 ### At a glance
 
@@ -716,9 +716,22 @@ Limbo extends that refusal to computation: inference should not be a black box s
 
 ## License
 
-The license is to be named by the owner. Until then, all rights reserved.
+Limbo is dual-licensed. Use it under EITHER the **GNU Affero General Public License v3 or later**
+(`AGPL-3.0-or-later`) OR a separate **commercial license** from ITERFORM, at your choice.
 
-See `THIRD_PARTY_NOTICES` for documented implementation provenance.
+- [`LICENSE`](LICENSE): the picking guide: which to choose, and what the AGPL asks of you if you modify Limbo
+  or build on it.
+- [`LICENSE-AGPL-3.0.txt`](LICENSE-AGPL-3.0.txt): the AGPL text.
+- Commercial use that does not fit the AGPL (closed-source embedding, a modified Limbo offered as a hosted
+  service without publishing the changes, OEM distribution) needs a commercial license: **info@mazemaker.dev**.
+- Every ITERFORM source file carries `SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial`.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): what a contribution grants, so the dual license stays possible.
+
+The first public snapshot (`0fcd15e`) stated "all rights reserved" and granted no license; the licenses above
+apply from the commit that adds them.
+
+Third-party material (`third_party/stb`, the ggml codebook tables) keeps its own license and is not covered by
+ITERFORM's: see `THIRD_PARTY_NOTICES`, which also documents implementation provenance.
 
 ---
 

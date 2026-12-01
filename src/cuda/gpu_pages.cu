@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu_pages.cu — the paged K/V pool on the device (docs/paged-kv.md): taking pages for the positions a pass writes, copy on
 // write, the table upload, cutting and sharing. The bookkeeping itself (tables, refcounts) is limbo::kv::PagePool; this file does
 // what it asks of the device. Everything is queued on the engine's stream, so a copy or an upload is ordered after the passes

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/bench_prefill.cu — prefill throughput and the llama.cpp parity gate of Limbo's batched prompt pass.
 //
 //   bench_prefill -m model.gguf [--planes N] [--chunk N] [--ctx N] [--min-free-gb G]

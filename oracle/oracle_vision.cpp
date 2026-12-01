@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // oracle/oracle_vision.cpp — the image embeddings llama.cpp's mtmd computes, written to a file.
 //
 // A measuring device, not engine code (docs/CLEANROOM.md rule 0): it links the operator's llama.cpp build and is never linked

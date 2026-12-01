@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/oracle_gate_gpu.cu — the GPU's teacher-forced gate against an oracle capture, the same record as
 // tools/oracle_gate writes for the CPU reference (so the two records diff directly).
 //

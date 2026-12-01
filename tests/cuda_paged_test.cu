@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_paged_test.cu — the paged K/V kernels (docs/paged-kv.md) against the contiguous ones, bit for bit, in all three formats.
 //
 // A cache of random rows is built twice: contiguous (the layout of include/limbo/cuda/kv.hpp, page table null) and paged (a pool of

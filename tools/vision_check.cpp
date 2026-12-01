@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/vision_check.cpp — Limbo's CPU reference tower against llama.cpp's projector output (oracle/oracle_vision).
 //
 //   vision_check --mmproj mmproj.gguf --image a.png --oracle a.emb [--max-tokens N] [--threads N] [--dump ours.emb]

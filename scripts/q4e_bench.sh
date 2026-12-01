@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 # scripts/q4e_bench.sh -- q4e measurements on one engine start: limbo_serve_gpu on the Coder IQ1_M pair, one completion per
 # prompt file in order (the same file twice = the repeated-text case), the engine's own clock kept. Scratch in build/tmp.
 #

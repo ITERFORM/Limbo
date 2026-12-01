@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ink_backend.cu — limbo::cuda::InkGpu as a serve::Backend (include/limbo/cuda/backend.hpp):
 // the inkling2_loop entry behind `limbo_serve_gpu`. The pass itself is src/cuda/ink_gpu.cu; this file is
 // only the server's host side: one pinned logits buffer for requests that sample, the device argmax for

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_dflash_test.cu — the DFlash2 drafter (src/cuda/dflash.cu) against a plain CPU implementation of the same math, on a small
 // synthetic checkpoint written here (2 layers, 512 wide, 8 heads over 2 KV heads, vocabulary 2048, random BF16 weights):
 //   1. 2,300 positions are ingested (more than the 2,064-position ring and the 2,048 window) and a block is drafted: the final hidden

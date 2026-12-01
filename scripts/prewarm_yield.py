@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """A prewarm (max_tokens 1) steps aside for a waiting main request, on limbo_serve_gpu --slots 2.
 
   scripts/prewarm_yield.py [--ctx 65536] [--tokens 30000] [--kv auto] [--server build/bin/tools/limbo_serve_gpu] [--port 18096]

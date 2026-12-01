@@ -1,7 +1,18 @@
 # Third-party notices
 
 Limbo is written from scratch (docs/CLEANROOM.md). Two kinds of third-party material appear in this
-repository, both deliberate and both listed here.
+repository, both deliberate and both listed here: tables copied from ggml, and the stb image decoder.
+
+ITERFORM's own code is dual-licensed (AGPL-3.0-or-later or a commercial license: see `LICENSE`). The
+material below is **not** ITERFORM's, is not covered by that license, and keeps the terms stated here.
+
+## stb_image — public domain or MIT, at your choice
+
+`third_party/stb/stb_image.h` (v2.34, Sean Barrett) decodes the PNG and JPEG images that
+`src/vision_decode.cpp` receives. The header offers two licenses and says to choose either: ALTERNATIVE A,
+the MIT License (Copyright (c) 2017 Sean Barrett), or ALTERNATIVE B, public domain (www.unlicense.org). The
+full text of both is at the end of the file itself, which is left exactly as upstream ships it: it carries no
+ITERFORM banner, because a banner there would claim a copyright that is not ITERFORM's.
 
 ## ggml — MIT
 

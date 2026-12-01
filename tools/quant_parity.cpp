@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/quant_parity.cpp — Limbo's weight decoder against ggml's own, on real tensors.
 //
 // This links the operator's libggml-base (the oracle) as well as liblimbo, and is not part of the

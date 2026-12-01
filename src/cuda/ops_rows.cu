@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ops_rows.cu — the batched (prompt prefill) forms of ops.hpp: the same arithmetic over T rows.
 // Owner: the prefill agent. Decode kernels live in ops.cu.
 #include "ops.hpp"

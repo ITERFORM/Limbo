@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/find_row.cpp — which row of a tensor holds these values?
 //
 // A diagnostic for exactly one question: when a decoded row does not match the oracle's, is the decode

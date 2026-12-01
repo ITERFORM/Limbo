@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/safetensors_test.cpp — the .safetensors reader: a file written here is read back, and bad headers are refused.
 #include <cstdio>
 #include <cstring>

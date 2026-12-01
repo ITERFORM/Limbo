@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ink_moe.cu — the inkling2 routed experts (docs/inkling2.md §4), the arithmetic of Ref::ink_moe
 // (src/step.cpp). The products are limbo/cuda/gemv.hpp's grouped expert form over the weights in their GGUF
 // block layout; the folds around them are small kernels whose reductions are all fixed-order: the router's

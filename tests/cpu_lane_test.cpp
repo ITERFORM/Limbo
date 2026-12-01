@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cpu_lane_test.cpp — the CPU lane's kernels and pool, held to the verified decoder.
 //
 // Reference: quants::dequant_row (checked against ggml by tools/quant_parity) and a double-precision dot. The

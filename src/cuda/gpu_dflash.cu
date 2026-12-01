@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu_dflash.cu — Gpu's side of the DFlash2 drafter (include/limbo/cuda/dflash.hpp, docs/dflash2.md): loading, the ingest of
 // what a pass read, the block draft. The passes themselves (gpu_decode.cu, gpu_rows.cu, gpu_prefill.cu) only call Dflash::capture at
 // the layer inputs; the calls that make those rows the drafter's context are here.

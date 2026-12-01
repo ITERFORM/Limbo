@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/q4e_qsa.cu — qwen4exp's sparse attention ("QSA", docs/flash-next.md 2.3) on the device: the indexer's
 // key ring and pooled block keys, the block scores, the top-k selection and the attention over the selected cells.
 // The arithmetic of the scores and the pooled keys follows Ref::qsa_select (src/step.cpp) operation for operation

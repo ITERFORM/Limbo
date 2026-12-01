@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // src/cuda/q4e_qsa.hpp — qwen4exp's sparse attention on the device (src/cuda/q4e_qsa.cu). Only .cu files include it.
 #include <cuda_fp16.h>

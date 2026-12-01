@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // limbo/cuda/dflash.hpp — the DFlash2 block drafter on the GPU (docs/dflash2.md). The checkpoint is a small 6-layer decoder that reads
 // the target's hidden states (8 of its layers, fused by `fc` into one vector per position) as a K/V cache of context and fills a block

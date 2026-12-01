@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // limbo/vision.hpp — image input for the qwen3vl-merger projector (docs/vision.md): the mmproj file, image decode,
 // preprocessing, the token grid, the pseudo tokens an image becomes on the tape, an LRU of what was computed, and a CPU

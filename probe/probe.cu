@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // probe/probe.cu — limbo-probe: the W0 measurement session of PLAN.md §7.
 //
 // Every number the planner is built on comes from here, on this desktop, measured rather than taken

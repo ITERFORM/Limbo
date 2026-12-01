@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """Write the fixed prompt set under bench/prompts/.
 
 PLAN.md §6: the oracle records greedy tokens and top-2 gaps for a fixed prompt set per rung — code,

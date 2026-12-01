@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/role_bytes.cpp — what a model's roles weigh: bytes per role over all layers, the size of one routed expert at
 // each layer (gate + up + down rows of one expert) and the tensors' element counts by group.
 //

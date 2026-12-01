@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/limbo_serve.cpp — `limbo serve`: the OpenAI-compatible endpoint over the CPU reference forward pass.
 //
 //   limbo_serve -m model.gguf [--host 127.0.0.1] [--port 8090] [--ctx 4096] [--threads 6]

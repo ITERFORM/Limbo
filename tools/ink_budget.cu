@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/ink_budget.cu — the inkling2_loop memory and bandwidth budget on the desktop (docs/inkling2.md §7
 // item 3). Every number is measured or computed from the file's own tensors; nothing is asserted:
 //

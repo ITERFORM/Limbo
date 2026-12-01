@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/jinja.cpp — the Jinja subset interpreter and the JSON codec (see include/limbo/jinja.hpp).
 //
 // Written from the Jinja template language's public documentation and from observed jinja2 3.1

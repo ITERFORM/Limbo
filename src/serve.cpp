@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/serve.cpp — the OpenAI-compatible service (see include/limbo/serve.hpp).
 #include "limbo/serve.hpp"
 #include "limbo/hf.hpp"

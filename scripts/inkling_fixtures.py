@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """Golden fixtures for the Inkling-2 chat template: rendered by the environment the template is written for.
 
     scripts/inkling_fixtures.py [--gguf MODEL.gguf] [--out bench/fixtures/chat-inkling]

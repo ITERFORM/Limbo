@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gemm.cu — batched weight products on the int8 tensor cores. See include/limbo/cuda/gemm.hpp.
 //
 // Written from the block layouts in include/limbo/quants.hpp and the decode math already verified in

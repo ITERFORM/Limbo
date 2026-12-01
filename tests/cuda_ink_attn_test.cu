@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_ink_attn_test.cu — the inkling2 relative-bias attention (src/cuda/ink_attn.cu) against a
 // double-precision reference, at positions around every boundary it has (the chunk edge 255/256, the bias
 // table's extent 1023/1024/1025, the window edge), for a single row and for verify windows of up to 8 rows.

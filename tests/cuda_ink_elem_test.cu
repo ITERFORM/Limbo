@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_ink_elem_test.cu — the inkling2 short convolutions and L2 clips (src/cuda/ink_elem.cu) against a
 // double-precision reference, including the recurrent state's shift over several consecutive tokens.
 //

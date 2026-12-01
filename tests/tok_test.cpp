@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/tok_test.cpp — the tokenizer: the byte-level alphabet, the pre-split, and BPE on a
 // vocabulary built here. With LIMBO_TEST_GGUF set the real vocabulary is loaded too and the round trip
 // decode(encode(text)) == text is checked on text that exercises every alternative of the pattern.

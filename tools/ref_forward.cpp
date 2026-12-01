@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/ref_forward.cpp — run the reference forward pass and print what the oracle prints.
 //
 //   ref_forward -m model.gguf -f bench/prompts/code.txt [--name code] [--n-predict 4] [--threads 8]

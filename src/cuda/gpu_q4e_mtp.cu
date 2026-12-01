@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu_q4e_mtp.cu — qwen4exp's multi-token-prediction layer as the draft source of the verify window.
 //
 // The checkpoint ships one MTP layer (a separate GGUF here: mtp-q2_0.gguf, BF16 dense parts and Q2_0 experts). Interop

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu_decode.cu — one token per step: the decode pass, replayed as a captured CUDA graph.
 // Owner: the decode agent. Private state: gpu_impl.hpp (decode section).
 

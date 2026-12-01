@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu.cu — the rung-1 forward pass on the device. See include/limbo/cuda/gpu.hpp.
 //
 // The order of operations is src/step.cpp's (itself the oracle's graph, bench/rung1-graph-spec.md):

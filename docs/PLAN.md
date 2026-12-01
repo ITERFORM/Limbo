@@ -279,7 +279,7 @@ live engine.
 
 ## 9. Licence
 
-Limbo's own licence is the operator's to name. Until then: all rights reserved, no donor code. Codebook
-grids that must match the GGUF formats bit for bit come from ggml under its MIT notice, or are
+Limbo is dual-licensed: AGPL-3.0-or-later, or a commercial license from ITERFORM (`LICENSE`). No donor code.
+Codebook grids that must match the GGUF formats bit for bit come from ggml under its MIT notice, or are
 regenerated, and are listed in `THIRD_PARTY_NOTICES`. kindi (AGPL-3.0) contributes ideas only, through
-`donors/kindi.md`.
+`donors/kindi.md`; no kindi code is in this tree.

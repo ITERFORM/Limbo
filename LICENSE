@@ -1,0 +1,94 @@
+# Limbo — License
+
+Copyright © 2026 ITERFORM.
+
+Limbo is offered under a **dual-license** model.  You may use, copy,
+modify, and distribute Limbo under EITHER of the following, at your
+choice:
+
+  (a) the **GNU Affero General Public License, version 3, or (at your
+      option) any later version** (AGPL-3.0-or-later), OR
+
+  (b) a separate **commercial license** from ITERFORM — see
+      "Commercial use" below.
+
+Every ITERFORM source file carries this as an SPDX expression:
+
+    SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+
+`LicenseRef-ITERFORM-Commercial` stands for a separate written agreement
+with ITERFORM; there is no public text for it.
+
+The full text of the AGPL is bundled with this distribution:
+
+| Option | File |
+|--------|------|
+| AGPL-3.0-or-later | [`LICENSE-AGPL-3.0.txt`](./LICENSE-AGPL-3.0.txt) |
+| Commercial        | by agreement, see below |
+
+---
+
+## Which license should I pick?
+
+### AGPL-3.0-or-later — when you want open-source terms
+
+Pick the AGPL if you want a standard, OSI-approved open-source license
+and are willing to license your own work on the same terms.
+
+You may use, modify, run, and host Limbo.  If you modify Limbo, or build
+a work based on it (including by linking its libraries into your
+program), and you convey that work or let others interact with it over a
+network, the AGPL requires you to offer those users the corresponding
+source code of the whole work under the AGPL.
+
+### Commercial use
+
+Use that does not fit the AGPL (because you are unwilling or unable to
+release your source under it) **requires a separate commercial license**
+from ITERFORM.  Examples: embedding Limbo's libraries in a closed-source
+product, offering a modified Limbo as a hosted service without
+publishing your changes, or OEM / white-label distribution.
+
+To inquire about a commercial license, contact:
+
+> **info@mazemaker.dev**
+
+A commercial license can be drafted to fit specific needs.  It removes
+the AGPL's copyleft obligations for the use it covers.
+
+This page is a guide, not legal advice.  The license texts control.
+
+---
+
+## Patent grant
+
+AGPL-3.0 (§ 11) includes a patent license from each contributor, with a
+patent-retaliation clause that ends your patent license if you sue a
+contributor over a patent claim related to Limbo.
+
+## Names and marks
+
+These licenses grant copyright and patent rights only.  They do not
+grant any right to use the names ITERFORM or Limbo, or related branding,
+to endorse or promote derivative works or services without separate
+written permission, beyond what is needed to say where the work comes
+from.
+
+## Third-party material
+
+Third-party material keeps its own license and is **not** covered by the
+ITERFORM license above: the stb header under `third_party/stb/`, and the
+four codebook tables taken from ggml (MIT).  See
+[`THIRD_PARTY_NOTICES`](./THIRD_PARTY_NOTICES).
+
+## Earlier snapshots
+
+The first public snapshot of this repository (commit `0fcd15e`) stated
+"all rights reserved" and granted no license.  The licenses above apply
+to the commit that adds this file and to every later version.
+
+## No warranty
+
+To the maximum extent permitted by applicable law, Limbo is provided
+"as is" without warranty of any kind.  See the warranty sections of the
+AGPL for the full disclaimer.

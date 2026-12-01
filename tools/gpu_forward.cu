@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tools/gpu_forward.cu — the rung-1 forward pass on the GPU, held to the CPU reference.
 //
 //   gpu_forward -m model.gguf -f bench/prompts/prose.txt --names hi,prose,code [--parity 32] [--gen 64]

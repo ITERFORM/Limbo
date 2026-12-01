@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/vision_decode.cpp — data urls and PNG / JPEG decode (stb_image, third_party/stb, public domain: THIRD_PARTY_NOTICES).
 #include <cstring>
 

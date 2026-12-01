@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 ITERFORM. All rights reserved.
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 """Long-context check of limbo_serve_gpu: two conversations, each a haystack of the repo's own text with one needle, asked
 twice (the follow-up must come from the cache), interleaved so both slots are used (pass `--extra "--slots 2"`; the pool holds --ctx positions in all, so --ctx must cover both prompts).
 

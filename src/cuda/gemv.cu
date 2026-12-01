@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gemv.cu — device GEMV for the rung-1 weight formats, in the GGUF block layout.
 //
 // Written from the layouts in include/limbo/quants.hpp and the decode math in src/quants.cpp (format facts,

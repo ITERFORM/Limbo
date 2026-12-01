@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // limbo/vlog.hpp — the server's verbose log (`-v` events, `-vv` adds per-cycle traces): one line per event on stderr,
 //   HH:MM:SS.mmm  #id  tag      text

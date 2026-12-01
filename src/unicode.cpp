@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/unicode.cpp — class lookup and UTF-8, over the generated tables in src/unicode_tables.cpp.
 #include "limbo/unicode.hpp"
 

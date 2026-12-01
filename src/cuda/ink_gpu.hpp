@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 // src/cuda/ink_gpu.hpp — the whole inkling2_loop forward pass on the device (docs/inkling2.md), the
 // inkling2 counterpart of limbo::cuda::Gpu's decode API (include/limbo/cuda/gpu.hpp).

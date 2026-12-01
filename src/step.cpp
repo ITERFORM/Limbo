@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. All rights reserved.
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/step.cpp — the reference forward pass.
 //
 // Every step below is the node sequence of bench/rung1-graph-spec.md, in order, with the same shapes.
