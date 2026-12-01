@@ -6,6 +6,8 @@
 #   make oracle     oracle/oracle_dump, which links the operator's llama.cpp build (never liblimbo)
 #   make parity     tools/quant_parity — the weight decoder against ggml's own to_float
 #   make probe      probe/probe.cu — limbo-probe, the W0 measurement session (PLAN.md §7)
+#   make cuda-info  which nvcc and which GPU architectures the CUDA build will use, and why (mk/cuda.mk)
+#   make cuda-arch-test   that selection against a fake nvcc and nvidia-smi: no GPU, no CUDA needed
 #   make clean
 #
 # Tests never touch /tmp: LIMBO_TEST_TMP (default build/tmp) is the scratch root.
@@ -37,7 +39,7 @@ TOOL_BINS := $(patsubst tools/%.cpp,$(BIN)/tools/%,$(TOOL_SRCS))
 # One fragment per subsystem that needs its own rules (CUDA, ...); each appends to TEST_BINS / TOOL_BINS.
 -include mk/*.mk
 
-.PHONY: all lib test lane-test tools oracle probe parity clean
+.PHONY: all lib test lane-test tools oracle probe parity clean cuda-arch-test
 all: $(LIB)
 lib: $(LIB)
 tools: $(TOOL_BINS)
@@ -58,10 +60,13 @@ $(BIN)/tools/quant_parity: tools/quant_parity.cpp $(LIB)
 
 probe: $(BIN)/tools/limbo-probe
 
+cuda-arch-test:
+	sh tests/cuda_arch_test.sh
+
 # AVX2, never AVX-512: this box has none (PLAN.md §2), so the probe measures what will actually run.
 $(BIN)/tools/limbo-probe: probe/probe.cu
 	@mkdir -p $(dir $@)
-	nvcc -O3 -std=c++17 -arch=sm_89 -Xcompiler "-O3 -mavx2 -mfma -Wall -Wextra" $< -lpthread -o $@
+	$(or $(NVCC),nvcc) -O3 -std=c++17 $(CUDA_GENCODE) -Xcompiler "-O3 -mavx2 -mfma -Wall -Wextra" $< -lpthread -o $@
 
 # Deliberately its own rule: the oracle links libllama, not liblimbo, and is never part of the engine.
 $(BIN)/oracle/oracle_dump: oracle/oracle_dump.cpp

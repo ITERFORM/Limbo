@@ -435,7 +435,7 @@ These are measurements from named artifacts, not hardware-independent guarantees
 - Qwen3.8-Flash-Next stays on the FP32 decode kernels (the int8 path made its steps slower), and its prompt pass streams every non-resident expert over PCIe once per piece.
 - Inkling-2 is served with one conversation slot and no recurrent-state checkpoints.
 - Gemma 4 is CPU-only and not a performance target.
-- CUDA currently targets `sm_89`.
+- CUDA builds for the GPU it finds (`mk/cuda.mk`): `sm_80` (Ampere) and newer, with PTX for the newest so a later GPU still starts. The kernels use `cp.async` and `mma.m16n8k16`, which Turing (`sm_75`) and older lack, so the build refuses those with the reason. On 2026-12-01 the whole CUDA library compiled for `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100` and `sm_120` (CUDA 13.4); every measurement in this README, and every run of the engine, is from one `sm_89` card (RTX 4060 Ti), so how it runs on the others is not measured.
 - Throughput measurements are single-run results and are not machine-gated.
 
 Correctness gates establish agreement within explicitly defined comparisons. They do not certify throughput.
@@ -478,7 +478,7 @@ The objective is to expose differences, set explicit acceptance boundaries and m
 
 - Linux.
 - C++20 compiler (`g++` or Clang) and GNU Make.
-- CUDA Toolkit and `nvcc` for GPU execution.
+- CUDA Toolkit 12 or newer and its `nvcc` for GPU execution, and an NVIDIA GPU of `sm_80` or newer. `nvcc` is found in `CUDA_HOME`, on `PATH`, or under `/usr/local/cuda*` and `/opt/cuda`; the GPU architectures are read from `nvidia-smi`. `make cuda-info` shows what was found and what will be built; `make CUDA_ARCH="86 89"` (or `native`, or `all`) chooses by hand.
 - A quantized GGUF of a supported architecture.
 - Optional: Python's `huggingface_hub` for `-hf` downloads; a local llama.cpp build for the oracle and parity tools.
 
@@ -492,7 +492,7 @@ make test          # every registered suite
 make install       # ~/.local/bin/limbo -> this checkout's limbo_serve_gpu
 ```
 
-Additional targets: `make oracle` builds the measurement tools against the operator's llama.cpp installation, `make parity` the quantization decoder comparison, `make probe` the hardware probe. `make BUILD=build-experiment -j6 tools` keeps a separate build directory.
+Additional targets: `make oracle` builds the measurement tools against the operator's llama.cpp installation, `make parity` the quantization decoder comparison, `make probe` the hardware probe, `make cuda-info` which `nvcc` and which GPU architectures a CUDA build will use and why, `make cuda-arch-test` that choice against a fake `nvcc` and `nvidia-smi` (no GPU needed). `make BUILD=build-experiment -j6 tools` keeps a separate build directory.
 
 ### Start a model
 

@@ -1,15 +1,158 @@
-# mk/cuda.mk — the CUDA side of Limbo: src/cuda/*.cu -> liblimbo_cuda.a, tests/cuda_*_test.cu, tools/gpu_forward.cu.
+# mk/cuda.mk — the CUDA side of Limbo: src/cuda/*.cu -> liblimbo_cuda.a, tests/cuda_*_test.cu, tools/*.cu.
 #
-# nvcc builds for sm_89 (the RTX 4060 Ti); host code is held to the same -Wall -Wextra -Werror as the
-# C++ side. Everything here lives under $(BUILD), so parallel agents with their own BUILD never collide.
-# `make test` builds the CUDA tests and runs them with the rest; a test that cannot get a GPU (or enough
-# free VRAM beside the desktop) says SKIP and exits 0. `make tools` builds gpu_forward.
+# nvcc and the GPU architectures are found, not assumed. `make cuda-info` says what was found and what will be built;
+# `make cuda-flags` prints the compiler line.
+#
+#   NVCC           the compiler. Default: $CUDA_HOME/bin/nvcc, $CUDA_PATH/bin/nvcc, nvcc on PATH, then CUDA_PREFIXES.
+#                  It must be CUDA 12 or newer (the engine is C++20). No nvcc, no CUDA targets: the CPU build, tests
+#                  and tools are unaffected, and `make cuda` says why it cannot run.
+#   CUDA_PREFIXES  where a toolkit may live besides those: /usr/local/cuda, /opt/cuda, then every /usr/local/cuda-X.Y,
+#                  the newest first.
+#   CUDA_ARCH      what to build for, as compute capabilities without the dot ("86 89"; "sm_86" and "8.6" work too):
+#                    (unset)  the GPUs nvidia-smi reports; with none visible (a CI box, a container) the usual set
+#                    native   the GPUs nvidia-smi reports; off when none is visible
+#                    all      the usual set (CUDA_ARCH_DEFAULT), whatever GPU is here
+#   CUDA_ARCH_MIN  80: the oldest architecture the kernels build for. cp.async and mma.m16n8k16 need sm_80 (Ampere); on
+#                  sm_75 ptxas stops with "Feature 'cp.async' requires .target sm_80 or higher".
+#   NVCCFLAGS      replaces every flag below, the architectures with them.
+#
+# Each architecture gets SASS, and the newest gets PTX as well, so a GPU newer than any built for still runs the engine
+# (the driver compiles the PTX the first time). A GPU this nvcc is too old to know (a Blackwell with CUDA 12.4) is that
+# case: the PTX is built for the newest architecture below it, and the build says so.
+#
+# Everything here lives under $(BUILD), so parallel agents with their own BUILD never collide. Host code is held to the
+# same -Wall -Wextra -Werror as the C++ side. `make test` builds the CUDA tests and runs them with the rest; a test that
+# cannot get a GPU (or enough free VRAM beside the desktop) says SKIP and exits 0. `make tools` builds gpu_forward.
 
-NVCC       ?= $(firstword $(wildcard /opt/cuda/bin/nvcc) nvcc)
-NVCCFLAGS  ?= -std=c++20 -O2 -arch=sm_89 -lineinfo -Xcompiler -Wall,-Wextra,-Werror
+CUDA_ARCH_MIN     ?= 80
+CUDA_ARCH_DEFAULT ?= 80 86 89 90 100 120
 
-# No nvcc, no CUDA targets: the CPU build, tests and tools are unaffected.
-ifneq ($(shell command -v $(NVCC) 2>/dev/null),)
+_comma := ,
+
+# ---- the toolkit ---------------------------------------------------------------------------------------------------
+ifeq ($(origin CUDA_PREFIXES),undefined)
+CUDA_PREFIXES := /usr/local/cuda /opt/cuda $(shell ls -d /usr/local/cuda-*/ 2>/dev/null | sort -V -r | sed 's|/$$||')
+endif
+
+ifeq ($(origin NVCC),undefined)
+NVCC := $(firstword \
+    $(wildcard $(if $(CUDA_HOME),$(CUDA_HOME)/bin/nvcc) $(if $(CUDA_PATH),$(CUDA_PATH)/bin/nvcc)) \
+    $(shell command -v nvcc 2>/dev/null) \
+    $(wildcard $(addsuffix /bin/nvcc,$(CUDA_PREFIXES))))
+endif
+
+_user_flags := $(origin NVCCFLAGS)
+_cuda_off :=
+_note_old :=
+_note_newer :=
+_nvcc_found := $(if $(NVCC),$(shell command -v $(NVCC) 2>/dev/null))
+
+ifneq ($(_nvcc_found),)
+NVCC_VERSION := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)
+NVCC_MAJOR   := $(firstword $(subst ., ,$(NVCC_VERSION)))
+# The architectures this nvcc can build SASS for, ascending: "75 80 86 ...".
+NVCC_SM      := $(shell $(NVCC) --list-gpu-code 2>/dev/null | sed -n 's/^sm_\([0-9][0-9]*\)$$/\1/p' | sort -n | tr '\n' ' ')
+# The compute capability of every GPU nvidia-smi reports, "8.9" -> 89, once each, ascending.
+GPU_CC       := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' \r' | sed -n 's/^\([0-9][0-9]*\)\.\([0-9][0-9]*\)$$/\1\2/p' | sort -un | tr '\n' ' ')
+
+# ---- which architectures ---------------------------------------------------------------------------------------------
+# The usual set is what this nvcc knows of CUDA_ARCH_DEFAULT: no GPU asked for the rest, so none is reported missing.
+_arch_usual := $(filter $(NVCC_SM),$(CUDA_ARCH_DEFAULT))
+ifeq ($(CUDA_ARCH),)
+  ifneq ($(strip $(GPU_CC)),)
+    _arch_req  := $(GPU_CC)
+    _arch_from := the GPUs nvidia-smi reports
+  else
+    _arch_req  := $(_arch_usual)
+    _arch_from := the usual set, since no GPU is visible here
+  endif
+else ifeq ($(CUDA_ARCH),native)
+  _arch_req  := $(GPU_CC)
+  _arch_from := the GPUs nvidia-smi reports
+else ifeq ($(CUDA_ARCH),all)
+  _arch_req  := $(_arch_usual)
+  _arch_from := the usual set
+else
+  _arch_req  := $(patsubst compute_%,%,$(patsubst sm_%,%,$(subst .,,$(CUDA_ARCH))))
+  _arch_from := CUDA_ARCH
+endif
+
+_arch_bad   := $(foreach a,$(_arch_req),$(if $(shell echo '$(a)' | grep -E '^[0-9]+$$'),,$(a)))
+_arch_old   := $(foreach a,$(filter-out $(_arch_bad),$(_arch_req)),$(shell [ $(a) -lt $(CUDA_ARCH_MIN) ] && echo $(a)))
+_arch_ok    := $(filter-out $(_arch_bad) $(_arch_old),$(_arch_req))
+_arch_sass  := $(filter $(NVCC_SM),$(_arch_ok))
+# Wanted, and not in this nvcc's list: newer than it knows. The PTX comes from the newest architecture it does know below.
+_arch_newer := $(filter-out $(NVCC_SM),$(_arch_ok))
+_arch_fall  := $(foreach a,$(_arch_newer),$(lastword $(shell for s in $(NVCC_SM); do [ $$s -le $(a) ] && echo $$s; done)))
+_arch_ptx   := $(shell printf '%s\n' $(_arch_sass) $(_arch_fall) | sort -n | tail -n 1)
+
+CUDA_GENCODE := $(foreach a,$(_arch_sass),-gencode arch=compute_$(a)$(_comma)code=sm_$(a)) \
+                $(if $(_arch_ptx),-gencode arch=compute_$(_arch_ptx)$(_comma)code=compute_$(_arch_ptx))
+
+# ---- what cannot be built, and what is worth saying ------------------------------------------------------------------
+ifeq ($(_user_flags),undefined)
+  # These strings are echoed inside double quotes: no backtick, no dollar, no double quote in them.
+  ifeq ($(NVCC_VERSION),)
+    _cuda_off := cannot read the release from the output of '$(NVCC) --version'
+  else ifneq ($(shell [ $(NVCC_MAJOR) -ge 12 ] && echo y),y)
+    _cuda_off := nvcc $(NVCC_VERSION) is older than 12.0 and the engine is C++20 ($(NVCC))
+  else ifeq ($(strip $(NVCC_SM)),)
+    _cuda_off := '$(NVCC) --list-gpu-code' lists no architecture
+  else ifneq ($(strip $(_arch_bad)),)
+    _cuda_off := CUDA_ARCH names $(strip $(_arch_bad)), which is not a compute capability (86, sm_89 and 8.9 are)
+  else ifeq ($(strip $(_arch_req)),)
+    _cuda_off := $(if $(filter native,$(CUDA_ARCH)),CUDA_ARCH=native$(_comma) and nvidia-smi reports no GPU,none of $(CUDA_ARCH_DEFAULT) is an architecture this nvcc builds for)
+  else ifeq ($(strip $(_arch_ok)),)
+    _cuda_off := $(addprefix sm_,$(_arch_req)) ($(_arch_from)) is below sm_$(CUDA_ARCH_MIN), the oldest the kernels build for
+  endif
+  ifeq ($(_cuda_off),)
+    _note_old   := $(if $(strip $(_arch_old)),ignoring $(addprefix sm_,$(_arch_old)): below sm_$(CUDA_ARCH_MIN)$(_comma) the oldest the kernels build for)
+    _note_newer := $(if $(strip $(_arch_newer)),$(addprefix sm_,$(_arch_newer)) is newer than nvcc $(NVCC_VERSION) knows: PTX for compute_$(_arch_ptx)$(_comma) which the driver compiles for it at first use)
+  endif
+endif
+else
+_cuda_off := no nvcc: not in CUDA_HOME, CUDA_PATH or on PATH$(if $(strip $(CUDA_PREFIXES)),$(_comma) or under $(strip $(CUDA_PREFIXES))); install CUDA 12 or newer$(_comma) or run make NVCC=/path/to/nvcc
+endif
+
+NVCCFLAGS ?= -std=c++20 -O2 $(CUDA_GENCODE) -lineinfo -Xcompiler -Wall,-Wextra,-Werror
+
+# ---- the report --------------------------------------------------------------------------------------------------------
+.PHONY: cuda-info cuda-flags
+cuda-info:
+ifneq ($(_nvcc_found),)
+	@echo "limbo cuda: nvcc $(NVCC_VERSION) at $(NVCC)"
+	@echo "limbo cuda: GPUs $(if $(strip $(GPU_CC)),$(addprefix sm_,$(GPU_CC)) (nvidia-smi),none visible (no nvidia-smi, or no GPU))"
+endif
+ifneq ($(_cuda_off),)
+	@echo "limbo cuda: off — $(_cuda_off)"
+else ifneq ($(_user_flags),undefined)
+	@echo "limbo cuda: NVCCFLAGS is set, so its flags are used as given and no architecture is chosen"
+else
+	@echo "limbo cuda: building for $(addprefix sm_,$(_arch_sass))$(if $(_arch_ptx), + PTX compute_$(_arch_ptx)) ($(_arch_from))"
+ifneq ($(strip $(_note_old)),)
+	@echo "limbo cuda: note — $(_note_old)"
+endif
+ifneq ($(strip $(_note_newer)),)
+	@echo "limbo cuda: note — $(_note_newer)"
+endif
+endif
+
+cuda-flags:
+	@echo '$(NVCC) $(NVCCFLAGS)'
+
+# What CUDA cannot do, said when it is asked for: the targets exist and fail with the reason, so `make cuda` never answers
+# "no rule to make target".
+ifneq ($(_cuda_off),)
+.PHONY: cuda serve-gpu install
+cuda serve-gpu install:
+	@echo "limbo cuda: off — $(_cuda_off)" >&2; false
+else
+
+# Notes are worth a line wherever the build runs, but not every time `make clean` or `make cuda-info` does.
+ifneq ($(filter-out clean cuda-info cuda-flags,$(or $(MAKECMDGOALS),all)),)
+$(if $(strip $(_note_old)),$(info limbo cuda: note — $(_note_old)))
+$(if $(strip $(_note_newer)),$(info limbo cuda: note — $(_note_newer)))
+endif
 
 CUDA_SRCS := $(wildcard src/cuda/*.cu)
 CUDA_OBJS := $(patsubst src/cuda/%.cu,$(OBJ)/cuda/%.o,$(CUDA_SRCS))
@@ -27,7 +170,15 @@ TOOL_BINS += $(CUDA_TOOL_BINS)
 .PHONY: cuda
 cuda: $(CUDA_LIB) $(CUDA_TEST_BINS) $(CUDA_TOOL_BINS)
 
-$(OBJ)/cuda/%.o: src/cuda/%.cu $(wildcard include/limbo/*.hpp) $(wildcard include/limbo/cuda/*.hpp) $(wildcard src/cuda/*.hpp src/cuda/*.cuh)
+# The flags are part of what an object is: change the architecture (or the compiler) and the objects are rebuilt, not
+# silently kept for the old one. The stamp is rewritten only when the line differs, so its date means "last changed".
+CUDA_STAMP := $(BUILD)/cuda.flags
+.PHONY: cuda-stamp-check
+$(CUDA_STAMP): cuda-stamp-check
+	@mkdir -p $(dir $@)
+	@echo '$(NVCC) $(NVCCFLAGS)' | cmp -s - $@ || echo '$(NVCC) $(NVCCFLAGS)' > $@
+
+$(OBJ)/cuda/%.o: src/cuda/%.cu $(wildcard include/limbo/*.hpp) $(wildcard include/limbo/cuda/*.hpp) $(wildcard src/cuda/*.hpp src/cuda/*.cuh) $(CUDA_STAMP)
 	@mkdir -p $(dir $@)
 	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) -c $< -o $@
 
