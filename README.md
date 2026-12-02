@@ -161,7 +161,7 @@ Limbo implements architecture-specific execution paths over one model reader.
 | `qwen35` | Qwen3.8-27B, Signal-3.8-27B | `Ref` | `Gpu`: int8 decode and verify windows, pipelined int8 prefill, MTP, DFlash2 | CPU / GPU |
 | `qwen4exp` | Qwen3.8-Flash-Next | `Ref` | `Gpu` with a CPU lane: experts across VRAM and pinned RAM, layer-major prompt pass, sparse attention on the device | CPU / GPU |
 | `gemma4` | Gemma 4 (tokenizer and test model) | `Ref` | — | CPU |
-| `inkling2_loop` | Inkling-2-Mini | `Ref` | `InkGpu`: the whole token on the device, DSpark drafts | GPU |
+| `inkling2_loop` | Inkling-2-Mini | `Ref` | `InkGpu`: the whole token on the device, DSpark drafts; a file bigger than the card keeps the experts of some layers on the CPU | CPU / GPU |
 
 These are architecture-specific implementations, not a blanket claim that every model works on every device.
 
@@ -187,13 +187,16 @@ Quantization is part of the computational implementation, not an input-file conv
 
 ### CPU/GPU cooperation
 
-Models do not have to fit entirely in VRAM.
+Models do not have to fit entirely in VRAM. Two paths split their experts between the card and host memory, at different granularity:
 
-The `qwen4exp` path runs a CPU lane for the experts that do not fit: they are evaluated from pinned host memory during the same decode step, under the same placement plan. This is workload placement, not an all-or-nothing offload switch.
+- `qwen4exp` runs a CPU lane for the experts that do not fit: they are evaluated from pinned host memory during the same decode step, under the same placement plan. This is workload placement, not an all-or-nothing offload switch.
+- `inkling2_loop` keeps whole layers' routed experts in host memory and computes them on the CPU (see [Inkling-2](#inkling-2)). It is coarser: a layer's experts are all on the card or all on the CPU, and the looped layers, whose experts are read three times a token, always stay on the card. So a file has a floor: the dense weights, the looped layers' experts, the state and the reserve must fit, and when they do not the load is refused with the number of MiB it is short.
+
+Neither path runs on a GPU older than Ampere (see the limits below).
 
 ### Inkling-2
 
-`limbo::cuda::InkGpu` is a dedicated execution path for the `inkling2_loop` architecture. It executes the complete 36-visit graph as one fixed device launch sequence per token:
+`limbo::cuda::InkGpu` is a dedicated execution path for the `inkling2_loop` architecture. When every layer is resident it executes the complete 36-visit graph as one fixed device launch sequence per token:
 
 - Relative-bias attention.
 - Short convolutions.

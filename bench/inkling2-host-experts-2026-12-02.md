@@ -64,6 +64,33 @@ cannot contain the CPU's work), so the whole pass runs as individual launches. F
 a smaller `--ctx` (or `--kv q8`, which halves the K/V bytes) is the first knob: 5 layers instead of 10 is 20.6 instead of
 14.6-16.8 tok/s.
 
+## A smaller card (simulated, 2026-12-02)
+
+What happens at the floor. No 8 GB card was at hand, so a second process held device memory on the RTX 4060 Ti 16 GB until
+`cudaMemGetInfo` showed what an 8 GB card would have free, and `limbo_serve_gpu` (build of `2cc9311`) loaded the GSQ-RCO
+IQ3_S file (10.64 GiB) with `--ctx 256 --spec off --draft-model none`. The planner counts 10,972 MiB of weights (the tensors
+plus the F32 copies of the small BF16 tensors) and 873 MiB for the reserve, the rings and a 256-token context.
+
+| free before the load | result |
+|---:|---|
+| 7,331 MiB | refused at the plan: all 12 eligible layers on the host free 4,110 MiB, **568 MiB short** |
+| 7,872 MiB | refused, 44 MiB short |
+| 7,895 MiB | refused, 14 MiB short |
+| 7,930 MiB | loads, 12 layers' experts (4.0 GiB) on the host, 681 MiB left after the weights; answered a chat request |
+| 7,973 MiB | loads, 791 MiB left; answered |
+| 8,062 MiB | loads, 872 MiB left; answered |
+
+- The floor for this file is the dense weights plus the experts of the 12 looped layers plus the state: **about 7,900 MiB
+  free at ctx 256** (the plan flips between 7,895 and 7,930). A file whose floor is above the card is refused with the
+  shortfall in MiB, before anything is allocated. Every run that passed the plan also got through the state and the
+  prompt-pass buffers (the smallest margin seen: 681 MiB free after the weights).
+- Only layers outside the loop can go to the host, 12 of 24 here, so this file does not reach a card with less than
+  about 7,900 MiB free however much RAM there is. Placing single experts instead of whole layers (what `qwen4exp` does),
+  including inside the loop, is what would lower the floor; it is not built.
+- Not shown: speed at the floor (every host layer is a hand-off, so expect the slow end of the table above), the answers'
+  quality (only that a reply came back), an actual 8 GB card (its context and display take memory this simulation does
+  not), and any GPU older than Ampere, which the kernels do not build for (`mk/cuda.mk`).
+
 ## What is not done
 
 - A CUDA graph in segments between the hand-offs (the pass minus the host layers, captured piecewise).
