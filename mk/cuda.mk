@@ -12,8 +12,9 @@
 #                    (unset)  the GPUs nvidia-smi reports; with none visible (a CI box, a container) the usual set
 #                    native   the GPUs nvidia-smi reports; off when none is visible
 #                    all      the usual set (CUDA_ARCH_DEFAULT), whatever GPU is here
-#   CUDA_ARCH_MIN  80: the oldest architecture the kernels build for. cp.async and mma.m16n8k16 need sm_80 (Ampere); on
-#                  sm_75 ptxas stops with "Feature 'cp.async' requires .target sm_80 or higher".
+#   CUDA_ARCH_MIN  61: the oldest architecture the kernels build for. cp.async, ldmatrix and mma.m16n8k16 need sm_80 (Ampere); below
+#                  that the kernels call the stand-ins of src/cuda/sm61_ptx.cuh and copy synchronously. CUDA 13 builds sm_75 and
+#                  newer only, so sm_61 and sm_70 need a CUDA 12 toolkit.
 #   NVCCFLAGS      replaces every flag below, the architectures with them.
 #
 # Each architecture gets SASS, and the newest gets PTX as well, so a GPU newer than any built for still runs the engine

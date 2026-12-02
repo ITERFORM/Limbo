@@ -1,3 +1,7 @@
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// src/cuda/sm61_ptx.cuh — stand-ins for ldmatrix, mma.m16n8k16 (f16 inputs, f32 accumulate) and the int8 mma, written with
+// warp shuffles and __dp4a, for the kernels that are built for __CUDA_ARCH__ < 800 (Pascal, Volta, Turing). On sm_80+ the kernels
+// use the instructions themselves and none of this is called.
 #pragma once
 #include <cuda_fp16.h>
 #include <cstdint>

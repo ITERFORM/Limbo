@@ -1,4 +1,3 @@
-#include "sm61_ptx.cuh"
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ops_rows.cu — the batched (prompt prefill) forms of ops.hpp: the same arithmetic over T rows.
 // Owner: the prefill agent. Decode kernels live in ops.cu.
@@ -8,9 +7,11 @@
 #include <type_traits>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 
 #include "limbo/cuda/kv.hpp"
 #include "ops_common.cuh"
+#include "sm61_ptx.cuh"
 
 namespace limbo::cuda::ops {
 
@@ -355,15 +356,15 @@ constexpr int kQP = 264;  // halves per row of the staged Q: 256 + 8, so the ldm
 // attention: flags bit 0 = the first window (the running state starts empty), bit 1 = the last (the output is finalised).
 // Between windows the unnormalised numerator lives in `out` and the running (max, sum) in `ml` [row][head][2]; the loop over key
 // blocks is the same one, so the windows give the bits of a single pass. flags = 3, kbase = 0 is the plain kernel.
-template <bool LO, bool PAGED>
-__global__ void __launch_bounds__(64) attention_tc_kernel(const float* q, const __half* kc, const __half* vt,
+template <bool LO, bool PAGED, int NW>
+__global__ void __launch_bounds__(NW * 32) attention_tc_kernel(const float* q, const __half* kc, const __half* vt,
                                                            const float* qfull, float* out, int pos0, int T,
                                                            int n_head, int group, int n_ctx, int vpitch, float scale,
                                                            int kbase, float* ml, int flags, const int* pt, int vpg) {
     extern __shared__ __align__(16) uint8_t smem[];
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int h = blockIdx.y, kh = h / group;
-    const int t0 = blockIdx.x * 32 + wid * 16;
+    const int t0 = blockIdx.x * (NW * 16) + wid * 16;   // each warp owns 16 query rows; a block is NW warps
     if (t0 >= T) return;
     const int64_t qw = static_cast<int64_t>(n_head) * 256, kvw = static_cast<int64_t>(n_head / group) * 256;  // kvw: a K row of every KV head
     __half* sQh = reinterpret_cast<__half*>(smem) + static_cast<size_t>(wid) * 2 * 16 * kQP;
@@ -736,29 +737,62 @@ void attention_rows(const float* q, const __half* kcache, const __half* vcache, 
     attention_rows_window(q, kcache, vcache, qfull, out, pos0, T, 0, n_ctx, pt ? 256 : vpitch, n_head, n_head_kv, hd, scale, 3, nullptr, s, exact, pt);
 }
 
+// Dynamic shared memory of the attention kernel: Q staged as high and low halves, 2 x 16 rows x kQP per warp.
+static size_t attn_smem(int nw) { return static_cast<size_t>(nw) * 2 * 16 * kQP * sizeof(__half); }
+
+// Warps per block: 4 (67,584 B) wherever the device opts in to that much dynamic shared memory, which is every sm_80+ part (the launch
+// there is the one the kernel always had), 2 (33,792 B) where the limit is lower: Pascal's 48 KB and Turing's 64 KB. Each warp owns 16
+// query rows and nothing crosses warps, so both give the same bits. LIMBO_ATTN_WARPS=2 forces the small block (the tests' lever: it
+// runs the sm_61 launch on any card); =4 is honoured only where the device allows it.
+static int attn_warps() {
+    static int nw = 0;
+    if (!nw) {
+        int dev = 0, lim = 49152;
+        if (cudaGetDevice(&dev) == cudaSuccess) cudaDeviceGetAttribute(&lim, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        const bool four = lim >= static_cast<int>(attn_smem(4));
+        nw = four ? 4 : 2;
+        if (const char* e = std::getenv("LIMBO_ATTN_WARPS")) {
+            const int v = std::atoi(e);
+            if (v == 2 || (v == 4 && four)) nw = v;
+        }
+    }
+    return nw;
+}
+
 void attention_rows_window(const float* q, const __half* kwin, const __half* vwin, const float* qfull, float* out, int pos0, int T,
                            int kbase, int n_rows, int vpitch, int n_head, int n_head_kv, int hd, float scale, int flags, float* ml,
                            cudaStream_t s, bool exact, const int* pt) {
     (void)hd;  // 256
-    constexpr size_t smem = size_t(2) * 2 * 16 * kQP * sizeof(__half);
-    static bool configured = false;
-    if (!configured) {
-        cudaFuncSetAttribute(attention_tc_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        cudaFuncSetAttribute(attention_tc_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        cudaFuncSetAttribute(attention_tc_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        cudaFuncSetAttribute(attention_tc_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        configured = true;
+    const int nw = attn_warps();
+    static int configured_nw = 0;
+    if (configured_nw != nw) {
+        const auto set = [](auto nwc) {
+            constexpr int NW = decltype(nwc)::value;
+            const int sm = static_cast<int>(attn_smem(NW));
+            cudaFuncSetAttribute(attention_tc_kernel<true, false, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+            cudaFuncSetAttribute(attention_tc_kernel<false, false, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+            cudaFuncSetAttribute(attention_tc_kernel<true, true, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+            cudaFuncSetAttribute(attention_tc_kernel<false, true, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+        };
+        if (nw == 4) set(std::integral_constant<int, 4>{});
+        else set(std::integral_constant<int, 2>{});
+        configured_nw = nw;
     }
-    const dim3 grid(static_cast<unsigned>((T + 31) / 32), static_cast<unsigned>(n_head));
+    const dim3 grid(static_cast<unsigned>((T + nw * 16 - 1) / (nw * 16)), static_cast<unsigned>(n_head));
     const int vpg = n_head_kv * 256 * 256;
-    auto go = [&](auto lo, auto paged) {
-        attention_tc_kernel<decltype(lo)::value, decltype(paged)::value><<<grid, 64, smem, s>>>(q, kwin, vwin, qfull, out, pos0, T, n_head, n_head / n_head_kv,
-                                                                                               n_rows, vpitch, scale, kbase, ml, flags, pt, vpg);
+    const auto run = [&](auto nwc) {
+        constexpr int NW = decltype(nwc)::value;
+        auto go = [&](auto lo, auto paged) {
+            attention_tc_kernel<decltype(lo)::value, decltype(paged)::value, NW><<<grid, NW * 32, attn_smem(NW), s>>>(
+                q, kwin, vwin, qfull, out, pos0, T, n_head, n_head / n_head_kv, n_rows, vpitch, scale, kbase, ml, flags, pt, vpg);
+        };
+        using T_ = std::true_type;
+        using F_ = std::false_type;
+        if (pt) exact ? go(T_{}, T_{}) : go(F_{}, T_{});
+        else exact ? go(T_{}, F_{}) : go(F_{}, F_{});
     };
-    using T_ = std::true_type;
-    using F_ = std::false_type;
-    if (pt) exact ? go(T_{}, T_{}) : go(F_{}, T_{});
-    else exact ? go(T_{}, F_{}) : go(F_{}, F_{});
+    if (nw == 4) run(std::integral_constant<int, 4>{});
+    else run(std::integral_constant<int, 2>{});
 }
 
 void kv_expand_window(const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, __half* kw, __half* vw, int k0,

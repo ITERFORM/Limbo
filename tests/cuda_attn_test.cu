@@ -18,6 +18,9 @@
 #include <cstring>
 #include <vector>
 
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include "../src/cuda/ops.hpp"
 #include "limbo/check.hpp"
 
@@ -370,5 +373,21 @@ int main() {
     run_scan_case(3, 2);
     run_scan_case(100, 29);
     run_scan_case(257, 255);
-    return limbo::test::finish("cuda_attn_test");
+    int rc = limbo::test::finish("cuda_attn_test");
+    // The kernel runs 4 warps a block where the device allows its shared memory and 2 where it does not (Pascal, Turing:
+    // ops_rows.cu, attn_warps). The choice is made once a process, so the 2-warp launch gets a second process here and is checked
+    // on every card, not only on the ones that need it.
+    if (!std::getenv("LIMBO_ATTN_WARPS")) {
+        setenv("LIMBO_ATTN_WARPS", "2", 1);
+        std::printf("-- again with LIMBO_ATTN_WARPS=2 (the launch of a 48 KB part)\n");
+        std::fflush(stdout);
+        char self[4096] = {};
+        const ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);   // our own path: inside system(), /proc/self is the shell
+        const int st = n > 0 ? std::system(self) : -1;
+        if (st == -1 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            std::printf("FAIL the 2-warp pass of cuda_attn_test did not pass (status %d)\n", st);
+            rc = 1;
+        }
+    }
+    return rc;
 }

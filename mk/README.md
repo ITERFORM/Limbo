@@ -7,7 +7,7 @@ and `TOOL_BINS` and define explicit rules (an explicit rule wins over the patter
 
 | fragment | owns |
 |---|---|
-| `cuda.mk` | `src/cuda/*.cu`, `tools/*.cu`, `tests/*_test.cu` — finds nvcc (CUDA 12+) and picks the GPU architectures (`sm_80`+) from `nvidia-smi`; `make cuda-info` shows the choice, `tests/cuda_arch_test.sh` tests it against a fake nvcc |
+| `cuda.mk` | `src/cuda/*.cu`, `tools/*.cu`, `tests/*_test.cu` — finds nvcc (CUDA 12+) and picks the GPU architectures (`sm_61`+) from `nvidia-smi`; `make cuda-info` shows the choice, `tests/cuda_arch_test.sh` tests it against a fake nvcc |
 | `oracle.mk` | `oracle/oracle_noise.cpp`, `oracle/oracle_nodes.cpp` — link llama.cpp, never liblimbo |
 | `serve_gpu.mk` | `tools/limbo_serve_gpu.cu` — `limbo serve` on the GPU (links `liblimbo_cuda.a`) |
 
