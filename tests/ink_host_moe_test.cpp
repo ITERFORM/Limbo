@@ -179,6 +179,88 @@ void run_case(const Case& c) {
     CHECK(std::memcmp(got1.data(), got4.data(), got1.size() * sizeof(float)) == 0, (n + ": bit-identical at 1 and 4 threads").c_str());
 }
 
+// A layer split between the card and the host. The host's run under on_card must equal the reference over ITS pairs alone
+// (the card's pairs given weight 0), whatever the thread count; the host's run under the complement mask must cover the
+// rest; and the two must add up to the unsplit run. A batch whose experts are all on the card makes exact zeros.
+void run_mask_case(const char* name, const Shape& s, uint32_t gu_type, uint32_t dn_type, int T, double tol) {
+    std::mt19937 rng(4321);
+    const size_t gu_per = size_t(2 * s.n_ff) * size_t(s.n_embd), dn_per = size_t(s.n_embd) * size_t(s.n_ff);
+    const std::vector<uint8_t> gu = make_weights(gu_type, gu_per * size_t(s.n_expert), rng);
+    const std::vector<uint8_t> dn = make_weights(dn_type, dn_per * size_t(s.n_expert), rng);
+    std::uniform_real_distribution<float> sc(0.5f, 1.5f), xd(-1.0f, 1.0f), wd(0.05f, 0.4f);
+    std::vector<float> gus(size_t(s.n_expert)), dns(size_t(s.n_expert));
+    for (auto& v : gus) v = sc(rng);
+    for (auto& v : dns) v = sc(rng);
+    LayerExperts L;
+    L.gate_up = gu.data();
+    L.down = dn.data();
+    L.gu_type = gu_type;
+    L.dn_type = dn_type;
+    L.gu_scale = gus.data();
+    L.dn_scale = dns.data();
+    const int stride = s.n_embd;
+    std::vector<float> x(size_t(T) * size_t(stride));
+    for (auto& v : x) v = xd(rng);
+    std::vector<int32_t> ids(size_t(T) * size_t(s.n_used));
+    std::vector<float> w(ids.size());
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> pool(size_t(s.n_expert));
+        for (int e = 0; e < s.n_expert; ++e) pool[size_t(e)] = e;
+        std::shuffle(pool.begin(), pool.end(), rng);
+        for (int i = 0; i < s.n_used; ++i) {
+            ids[size_t(t * s.n_used + i)] = pool[size_t(i)];
+            w[size_t(t * s.n_used + i)] = wd(rng);
+        }
+    }
+    // Half the experts on the card, picked at random.
+    std::vector<uint8_t> card(size_t(s.n_expert), 0), host(size_t(s.n_expert), 0);
+    for (int e = 0; e < s.n_expert; ++e) card[size_t(e)] = (rng() & 1u) ? 1 : 0;
+    for (int e = 0; e < s.n_expert; ++e) host[size_t(e)] = card[size_t(e)] ? 0 : 1;
+    const auto only = [&](const std::vector<uint8_t>& keep_off) {   // w with the pairs of experts flagged in keep_off zeroed
+        std::vector<float> ww = w;
+        for (size_t p = 0; p < ww.size(); ++p)
+            if (keep_off[size_t(ids[p])]) ww[p] = 0.0f;
+        return ww;
+    };
+    const std::string n = name;
+    const size_t n_out = size_t(T) * size_t(s.n_embd);
+    std::vector<float> full(n_out, -1.0f), a1(n_out, -1.0f), a4(n_out, -2.0f), b1(n_out, -3.0f), none_out(n_out, -4.0f), zero_out(n_out, -5.0f);
+    std::string err;
+    HostMoe one(1), four(4);
+    CHECK(one.run(s, L, x.data(), stride, ids.data(), w.data(), T, full.data(), &err), (n + ": the unsplit run").c_str());
+    CHECK(one.run(s, L, x.data(), stride, ids.data(), w.data(), T, a1.data(), &err, card.data()) &&
+              four.run(s, L, x.data(), stride, ids.data(), w.data(), T, a4.data(), &err, card.data()),
+          (n + ": the host's share runs").c_str());
+    CHECK(one.run(s, L, x.data(), stride, ids.data(), w.data(), T, b1.data(), &err, host.data()), (n + ": the complement runs").c_str());
+    // the host's share against the reference over its pairs alone (the card's pairs weigh 0 there)
+    const std::vector<float> want_host = reference(s, L, x, stride, ids, only(card), T);
+    const double e1 = max_rel(a1, want_host);
+    std::printf("     %s: host share max |diff| / rms = %.2e against the reference over its own pairs\n", name, e1);
+    CHECK(e1 < tol, (n + ": the host's share matches the reference over its own pairs").c_str());
+    CHECK(std::memcmp(a1.data(), a4.data(), a1.size() * sizeof(float)) == 0, (n + ": the host's share is bit-identical at 1 and 4 threads").c_str());
+    // the two shares add up to the unsplit run: only the order of the adds differs
+    std::vector<float> sum(n_out);
+    for (size_t i = 0; i < n_out; ++i) sum[i] = a1[i] + b1[i];
+    const double es = max_rel(sum, full);
+    std::printf("     %s: card-share + host-share vs the unsplit run: max |diff| / rms = %.2e\n", name, es);
+    CHECK(es < tol, (n + ": the two shares add up to the unsplit run").c_str());
+    // the count a caller uses to skip a call
+    int want_n = 0;
+    for (size_t p = 0; p < ids.size(); ++p) want_n += card[size_t(ids[p])] ? 0 : 1;
+    CHECK(HostMoe::host_pairs(ids.data(), int(ids.size()), card.data(), s.n_expert) == want_n, (n + ": host_pairs counts the host's pairs").c_str());
+    CHECK(HostMoe::host_pairs(ids.data(), int(ids.size()), nullptr, s.n_expert) == int(ids.size()), (n + ": no mask: every pair is the host's").c_str());
+    // no mask == a mask that puts nothing on the card
+    const std::vector<uint8_t> nothing(size_t(s.n_expert), 0);
+    CHECK(one.run(s, L, x.data(), stride, ids.data(), w.data(), T, none_out.data(), &err, nothing.data()) &&
+              std::memcmp(none_out.data(), full.data(), n_out * sizeof(float)) == 0,
+          (n + ": an empty mask is the unsplit run, bit for bit").c_str());
+    // everything on the card: nothing to do, exact zeros, and the call still succeeds
+    const std::vector<uint8_t> all(size_t(s.n_expert), 1);
+    CHECK(one.run(s, L, x.data(), stride, ids.data(), w.data(), T, zero_out.data(), &err, all.data()) &&
+              std::all_of(zero_out.begin(), zero_out.end(), [](float v) { return v == 0.0f; }),
+          (n + ": every expert on the card: exact zeros").c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -193,6 +275,12 @@ int main() {
     // The shape of the real layers: n_embd 2304, n_ff 1152 (multiples of 16, so the AVX loop has no tail), 8 experts used.
     Shape real{2304, 1152, 8, 4, 6.0f, 2.5f};
     run_case({"bf16 at the Inkling-2-Mini shape", real, BF, BF, 3, 2304, true, 3e-5});
+
+    // A layer split between the card and the host (the per-expert placement): the host runs only the pairs whose expert it holds.
+    run_mask_case("split layer, bf16 decode", small, BF, BF, 1, 3e-5);
+    run_mask_case("split layer, bf16 piece (T=23)", small, BF, BF, 23, 3e-5);
+    run_mask_case("split layer, generic path (f32 gate_up, f16 down)", small, F32, F16, 6, 3e-5);
+    run_mask_case("split layer at the Inkling-2-Mini shape", real, BF, BF, 3, 4e-5);
 
     // NVFP4, the type of 20 of the Q8_K_XL file's 24 layers. n_ff is a multiple of 64 here: a row is whole blocks.
     const uint32_t NV = static_cast<uint32_t>(Type::NVFP4);

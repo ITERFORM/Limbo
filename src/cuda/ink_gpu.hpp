@@ -40,7 +40,9 @@ public:
     InkGpu& operator=(const InkGpu&) = delete;
 
     int n_vocab() const;   // the unpadded vocabulary: the head's rows and the logits' width
-    int n_host_layers() const;   // layers whose routed experts are computed on the CPU (see open); 0 when the file fits
+    int n_host_layers() const;   // layers whose routed experts are ALL computed on the CPU (see open); 0 when the file fits
+    int n_split_layers() const;  // layers whose experts are split between the card and the host
+    int n_host_experts() const;  // routed experts on the host, over every layer (a whole host layer counts all of its)
     int n_ctx() const;
     int n_slots() const;   // the visit slots (each with its own K/V cache and conv history)
 

@@ -114,7 +114,56 @@ __global__ void combine_rows_kernel(const float* __restrict__ dn, const int32_t*
     out[size_t(t) * n_embd + j] = acc;
 }
 
+// A layer whose experts are split between the card and the host: the router's ids as the card's kernels read them.
+// slot_of[e] is the compact slot of a resident expert, -1 for one that lives on the host. A resident pair keeps its weight
+// under its slot. A host pair is pointed at some resident slot, spread by the pair's index so no one slot's work piles up, and
+// given weight exactly 0: the card's sum adds (x * 0) = 0 for it, a finite 0 because SiTU bounds the activation (|h| <= beta *
+// lb) whatever the products are, and the CPU's share supplies the pair's real term.
+__global__ void place_remap_kernel(const int32_t* __restrict__ ids, const float* __restrict__ w,
+                                   const int32_t* __restrict__ slot_of, int n_slots, int n_pairs,
+                                   int32_t* __restrict__ ids_out, float* __restrict__ w_out) {
+    const int p = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (p >= n_pairs) return;
+    const int s = slot_of[ids[p]];
+    if (s >= 0) {
+        ids_out[p] = s;
+        w_out[p] = w[p];
+    } else {
+        ids_out[p] = int(unsigned(p) * 2654435761u % unsigned(n_slots));
+        w_out[p] = 0.0f;
+    }
+}
+
+__global__ void count_kernel(const int32_t* __restrict__ ids, int n, uint32_t* __restrict__ counts) {
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) atomicAdd(counts + ids[i], 1u);
+}
+
+__global__ void add_into_kernel(float* __restrict__ dst, const float* __restrict__ src, size_t n) {
+    const size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
 }  // namespace
+
+bool place_remap(const int32_t* ids, const float* w, const int32_t* slot_of, int n_slots, int n_pairs, int32_t* ids_out,
+                 float* w_out, cudaStream_t s) {
+    if (n_slots < 1 || n_pairs < 1) return false;
+    place_remap_kernel<<<(n_pairs + 255) / 256, 256, 0, s>>>(ids, w, slot_of, n_slots, n_pairs, ids_out, w_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool count_experts(const int32_t* ids, int n, uint32_t* counts, cudaStream_t s) {
+    if (n < 1) return false;
+    count_kernel<<<(n + 255) / 256, 256, 0, s>>>(ids, n, counts);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool add_into(float* dst, const float* src, size_t n, cudaStream_t s) {
+    if (n < 1) return false;
+    add_into_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(dst, src, n);
+    return cudaGetLastError() == cudaSuccess;
+}
 
 bool route_rows(const float* logits, const float* bias, int n_expert, int n_used, float route_scale, int32_t* ids,
                 float* w, int rows, cudaStream_t s) {

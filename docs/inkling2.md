@@ -408,8 +408,95 @@ double-precision fold, 1 and 4 threads bit-identical) and `tests/cuda_ink_host_t
 with layers on the host through `step`, `step_rows` and `prefill_rows`: the greedy token agrees at every position, logits
 within 1e-4 on the decode paths, 7e-4 on the prompt pass; a 2% change to the host SiTU turns four of its gates red).
 Measured on this box (RTX 4060 Ti 16 GB, Q8_K_XL): the defaults (ctx 65,536, DSpark k 3, ten layers' experts on the host,
-10.8 GiB) decode 16.8 tok/s; at `--ctx 2048` five layers move and the same file decodes 20.6 tok/s and prefills a
+10.8 GiB) decode 16.8 tok/s (a later run the same day did not reproduce this or the next figure: 9.1-9.2 and 8.3-9.0, with the
+desktop using the card; see the end of "Placement by expert"); at `--ctx 2048` five layers move and the same file decodes 20.6 tok/s and prefills a
 2,006-token prompt at 81.9 tok/s; the first request after the start is cold (the page cache fills from disk). The
 all-resident IQ2_XXS is 50 tok/s, so this is a way to run a file that does not fit, not a way to make it fast: fewer host
 layers is faster, so a smaller `--ctx` or `--kv q8` is the first knob. Numbers, the gate table and what is not done
 (a CUDA graph in segments between the hand-offs, a fused NVFP4 host dot): `bench/inkling2-host-experts-2026-12-02.md`.
+
+**Placement by expert.** Whole layers were the coarse grain: a layer is 128 experts and the router picks 8 per token, so moving
+a whole layer also moves the experts picked most often, and the looped layers (6..17, each visited three times a token)
+could never move at all. The planner now works per expert
+(`src/ink_placement.cpp`, `limbo/ink_placement.hpp`): every layer has a cost curve, `visits * (hand-off + read * the share of
+the layer's routes that land on the k coldest experts)`, the cost of having its k coldest experts on the host, and the planner
+frees the bytes the card is short at the least total modelled cost by Lagrangian relaxation over those curves (a looped
+layer is priced three times, so it is the last to give). Which experts are cold comes from a routing profile: the device
+counts every route (`count_experts`, one atomic per pair, only while something is on the host) and `~St` adds the counts to
+`$XDG_CACHE_HOME/limbo/<file>.<size>.ink-routing` (`LIMBO_INK_PROFILE` names another path), so the second start of a file
+places by what the model actually chose; the first start, with no profile, evicts the highest ids first. `LIMBO_INK_HOST_EXPERTS=0.25`
+puts the coldest quarter of every layer on the host whatever the card holds (the tests' lever), `LIMBO_INK_HOST_LAYERS=20,21`
+and `LIMBO_INK_PLACEMENT=layers` keep the whole-layer plan.
+
+A split layer keeps its resident experts in one compact stack on the card (neighbouring ids in one copy each), the per-expert
+scales compacted in the same order, and a `slot_of[128]` table. Per visit: `place_remap` rewrites the router's `ids` and
+weights for the card's kernels, which are unchanged: a resident pair goes to its slot with its weight, a host pair goes to
+*some* resident slot with weight exactly 0 (SiTU bounds `|h| <= beta * lb`, so `0 * finite` adds nothing: no kernel needed to
+know about placement, no per-layer zero slot to pay VRAM for). `host_begin` queues the activation, ids and weights down and
+marks the stream, the card's kernels run, `host_finish_add` waits only for the copies, runs `HostMoe` over the host pairs
+alone (`on_card` masks the rest: they are neither read nor summed) while the card finishes its share, uploads the result and
+`add_into` adds it. The same three steps are in the decode pass, the 8-row `step_rows` and the grouped prompt pass
+(`prefill_rows`, where the card's `moe_build`/`moe_rows` group over the resident slots). Gates: `tests/ink_placement_test.cpp`
+(the planner, the profile file, the cold order), `tests/ink_host_moe_test.cpp` (the mask: masked-out pairs are neither read nor
+summed, against a double fold), `tests/cuda_ink_moe_test.cu` (the compact stack through the remap is the full stack with the
+host weights zeroed, bit for bit, decode and rows; the count histogram; `add_into`) and `tests/cuda_ink_place_test.cu` (one model
+run all-resident, with a quarter, three quarters and all of every layer's experts on the host, through `step`, `step_rows`,
+`prefill_rows` and a window after a piece: the greedy token agrees at every compared position; the counts add up to exactly
+what the pass routed).
+
+**What the plan assumes, and why.** Three constants decide how the planner trades hand-offs against reads, and each was
+measured, not guessed. *Hand-off, 450 us a visit* (`LIMBO_INK_PLAN_HANDOFF_US`): on the IQ3_S file the all-resident model
+decodes 20 tok/s, one host layer 13-14, and one host expert in every layer (48 visits a token) 11.5, so a visit with
+anything on the host costs 0.4-0.5 ms before the CPU does any work (the event wait, three small copies, a launch gap, and the
+lost CUDA graph); the first version assumed 200 us and, on the Q8_K_XL file, opened 17 layers and 27 host visits a token
+where the whole-layer plan opened 11, and decoded 8.5 tok/s against its 9.1. *Host stream, 12 GB/s*
+(`LIMBO_INK_PLAN_HOST_GBPS`): `HostMoe` on NVFP4 streams 14.9 GB/s, with ~0.1 ms fixed per call and ~0.3 ms per expert, BF16
+about twice that. *Prior, 8,000 routes a layer* (`LIMBO_INK_PLAN_PRIOR`): the counts of a profile are read as if that many
+more routes had been spread evenly over the layer, so a few hundred tokens of one prompt do not call an expert "never
+chosen" (the next prompt chooses it) while a profile of hundreds of thousands of routes is taken at its word. Measured,
+planning from the routing of one prompt (code) and paying under another's (a story), modelled on the Q8_K_XL sizes: with no
+prior the plan costs 57.0 ms a token where the other prompt's own routing says 53.9 is possible; with the prior 54.0-54.8.
+The profile is worth at most ~2% across prompts, because Inkling's load-balancing bias makes its aggregate routing close to
+uniform; the robust gain of planning per expert is *granularity* (~7% less modelled cost than whole layers even with a
+fully uniform profile: the plan frees what the card is short and no more, where whole layers overshoot by up to a layer).
+
+**A layer the card cannot run goes to the host whole.** The device runs an expert type only if it has both a GEMV
+(`gemv_supported`, the decode path) and a grouped GEMM (`gemm_supported`, the prompt path). BF16 has no grouped GEMM, so the
+Q8_K_XL file's last four layers (BF16 experts, 1,944 MiB each; layers 0-19 are NVFP4 at 546 MiB) cannot keep ANY of their
+experts on the card: the first per-expert planner split one, the file loaded, and every prompt then failed with `inkling2 device
+prefill failed`. `inkplace::Layer::must_host` (set from exactly that rule) puts such a layer wholly on the host first,
+whatever the budget, counts its bytes toward what has to be freed, and refuses a layer neither side can run. The whole-layer
+plan met this only by accident (it picks the biggest layers first, which are the BF16 ones).
+
+**The weights' size on the card.** Every tensor is its own `cudaMalloc`, which hands out 2 MiB pages, so each tensor of a page
+or more wastes half a page on average: ~240 MiB on the Q8_K_XL file, the gap between the planner's weight sum and what the load
+took. The whole-layer plan overshoots by up to a layer and never saw it; an exact fit left 684 MiB for a 2,048-token context's
+prompt pass and ran out of device memory in it. The per-expert planner counts the rounding (`device_weight_bytes`);
+`LIMBO_INK_PLACEMENT=layers` keeps the accounting of the release it reproduces.
+
+**What a placement changes, and what it cannot be compared bit for bit.** The router has many near-tied routes (its
+load-balancing bias keeps them close), so any change in arithmetic flips a few of them, and a flipped route moves later
+logits by 0.1-0.9. On the 24-layer IQ3_S file over 116 tokens: `LIMBO_INK_PLANES=1` (a coarser rounding of the prompt pass, no
+host involved) flips ~159 routes and moves the last row of a 32-token piece by 0.87; host placements flip ~15 and move it by
+0.13; the old whole-layer path flips the identical cells; three planes flip none (2.2e-3). So `cuda_ink_place_test` holds the
+greedy token to agree at every compared position, holds tight bounds (5e-4 - 1e-3) only where no flip has had time, and gates the
+32-token piece by what the same model moves under that one-notch rounding change. A placement that evicts only experts the
+sequence never routes to is bit-identical to all-resident (0.00), which proves the profile and the remap, not the host path.
+
+**Measured** (RTX 4060 Ti 16 GB, 2026-12-02, same binary and day; numbers and provenance in
+`bench/inkling2-host-experts-2026-12-02.md`). The floor, which is what placing by expert is for: a card is simulated by holding
+VRAM, and the GSQ-RCO IQ3_S file (10.6 GiB) at `--ctx 256` loads and answers at 4,049 MiB free (12 layers whole, 12 split, 7.9
+GiB on the host; refused at 3,048 MiB, 26 MiB short of everything movable) where the whole-layer plan stops at about 7,900
+(it may not touch the looped layers: at 7,047 MiB free it stayed 868 MiB short); at 8,054 MiB free decode is 2.8 tok/s
+whole-layer, 2.8 per-expert without a profile and 3.4 with one (3 greedy requests of 64 tokens each). The Q8_K_XL file on this card with the defaults, story prompt, DSpark k 3:
+9.1-9.2 tok/s whole-layer, 9.2-9.3 per-expert from the first start, 9.4-9.5 with a profile learned on another prompt,
+10.4 with one learned on this prompt (an upper bound: the same prompt trained and tested). The drafter's acceptance moves with
+the arithmetic too (74% to 83% across these runs, the same greedy request), so decode rates between placements are comparable
+only to a few percent; the verify pass is the cleaner signal: 261-279 ms whole-layer, 232 per-expert from the first start,
+217-223 with a same-prompt profile, and 275-300 with another prompt's profile, no better than whole layers. At `--ctx 2048` and a 1,904-token
+prompt the prompt pass is faster (82.5 against 78.3 tok/s: the split layers' experts mostly run on the card) and decode is
+level. Placing by expert lowers the floor and the cost of a given shortfall; it does not make a card that already ran the
+file faster in any way that matters, and a profile is a refinement, not the point. Not done: a CUDA graph in segments between
+the hand-offs (any host layer disables the graph and costs ~15-20 ms a token on the IQ3_S file, which is the next lever), a
+fused NVFP4 host dot, and the same planner for `qwen4exp`.
+
