@@ -388,3 +388,28 @@ verified); over HTTP the speculative output is byte-identical to the plain greed
 tokens). Measured (ctx 32k, 400 tokens, greedy): plain 44.3 / 44.6 tok/s, DSpark k 3 conf 0.7 **62.8 tok/s on
 code (+42%), 49.3 on prose (+11%)**; 85% / 63% of the checked drafts kept, draft 5.0 ms and a 2-4 row verify
 33-39 ms a cycle. The ceiling is the MoE: a verify row reads its own 8 experts (no overlap to share), ~7 ms a row.
+
+**Status 2026-12-02: a file bigger than the card.** `InkGpu` was all-resident by construction, so the Q8_K_XL file
+(21.29 GiB, 18.3 of them routed experts) stopped at `out of device memory for ffn_gate_up_exps` on a 16 GB card. Now
+`InkGpu::open` plans it (`St::plan_host_layers`): the resident account is the file's tensors plus the F32 copies of the
+small BF16/F16 matrices the prompt pass reads (~0.8 GiB the file's size hides), against what is free less the reserve, the
+sliding rings, a 448 MiB margin and K/V for the requested context; what does not fit moves, whole layers at a time, the
+layers outside the loop with the most expert bytes first. A host layer keeps its experts in the file's own mapping. The
+router, the attention and everything else stay on the card; per token the layer's activation, the chosen expert ids and
+their weights come down, `HostMoe::run` (`src/ink_host_moe.cpp`, AVX2 with scalar fallbacks chosen at run time) reads each
+chosen expert's rows once however many tokens of the piece picked it and returns `(down . h * dn_scale) * w` summed in
+selection order, the device's own arithmetic, and the result goes up. BF16 rows (the Q8_K_XL coda) take a direct AVX2
+dot, NVFP4 rows an AVX2 decoder that is bit-identical to `quants::dequant_row`, every other type that function row by row.
+Two contracts came with it: the `Model` must outlive the `InkGpu` whenever a layer is host-resident (the pass reads that
+mapping every token; `InkBackend` owns it now, after a use-after-munmap that surfaced as a segfault in a worker thread),
+and a pass with a host layer cannot be a CUDA graph (the CPU's work is in the middle of it). `LIMBO_INK_HOST_LAYERS=20,21`
+names the layers, `=none` restores the old refusal. Gates: `tests/ink_host_moe_test.cpp` (the CPU kernels against a
+double-precision fold, 1 and 4 threads bit-identical) and `tests/cuda_ink_host_test.cu` (the same model all-resident and
+with layers on the host through `step`, `step_rows` and `prefill_rows`: the greedy token agrees at every position, logits
+within 1e-4 on the decode paths, 7e-4 on the prompt pass; a 2% change to the host SiTU turns four of its gates red).
+Measured on this box (RTX 4060 Ti 16 GB, Q8_K_XL): the defaults (ctx 65,536, DSpark k 3, ten layers' experts on the host,
+10.8 GiB) decode 16.8 tok/s; at `--ctx 2048` five layers move and the same file decodes 20.6 tok/s and prefills a
+2,006-token prompt at 81.9 tok/s; the first request after the start is cold (the page cache fills from disk). The
+all-resident IQ2_XXS is 50 tok/s, so this is a way to run a file that does not fit, not a way to make it fast: fewer host
+layers is faster, so a smaller `--ctx` or `--kv q8` is the first knob. Numbers, the gate table and what is not done
+(a CUDA graph in segments between the hand-offs, a fused NVFP4 host dot): `bench/inkling2-host-experts-2026-12-02.md`.

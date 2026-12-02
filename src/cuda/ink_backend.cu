@@ -19,6 +19,9 @@
 namespace limbo::cuda {
 
 struct InkBackend::St {
+    // The model first, so it goes last: a layer whose routed experts do not fit the card keeps them in the file's own
+    // mapping and the device pass reads them from there for as long as it runs. Unmapped early, those pointers dangle.
+    std::unique_ptr<model::Model> model;
     // Declared so the device goes before the pinned buffer in the teardown (destruction runs in reverse).
     std::unique_ptr<InkGpu> gpu;
     std::unique_ptr<InkDraft> draft;
@@ -36,6 +39,7 @@ struct InkBackend::St {
     ~St() {
         draft.reset();
         gpu.reset();
+        model.reset();   // after the device pass, which may still read host-resident experts from its mapping
         if (logits) cudaFreeHost(logits);
         if (rows) cudaFreeHost(rows);
     }
@@ -68,6 +72,7 @@ std::unique_ptr<InkBackend> InkBackend::open(const std::vector<std::string>& sha
         return nullptr;
     }
     std::unique_ptr<InkBackend> b(new InkBackend());
+    b->st_->model = std::move(m);   // the device pass may read host-resident experts from this mapping from now on
     if (!draft_model.empty()) {
         std::unique_ptr<InkDraft> d = InkDraft::open(draft_model, *gpu, 32768, &e);
         if (!d) {

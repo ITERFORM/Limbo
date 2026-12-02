@@ -1,0 +1,373 @@
+// src/ink_host_moe.cpp — Inkling-2's routed experts on the CPU (include/limbo/ink_host_moe.hpp).
+//
+// The work is three passes over what the router picked, each split into tasks a small persistent pool runs:
+//   1. the gate/up rows of every selected expert against the tokens that chose it (an expert's rows are read once);
+//   2. SiTU on every (token, expert) pair, with the expert's scale on both products;
+//   3. the down rows against each pair's h, then the pairs summed per token in selection order, with the expert's down
+//      scale and the route weight (src/cuda/ink_moe.cu's accum_kernel: (down . h * scale) * w, one term per selected expert).
+// Pairs are grouped by expert so the same rows are never read twice; the sum is taken in the order the router chose them,
+// so the result does not depend on how the work was split.
+
+#include "limbo/ink_host_moe.hpp"
+
+#include <immintrin.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "limbo/quants.hpp"
+#include "limbo/types.hpp"
+
+namespace limbo::inkhost {
+namespace {
+
+#define LIMBO_AVX2 __attribute__((target("avx2,fma")))
+
+bool have_avx2() {
+    static const bool v = (__builtin_cpu_init(), __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
+    return v;
+}
+
+LIMBO_AVX2 inline float hsum(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    return _mm_cvtss_f32(lo);
+}
+
+float dot_f32_scalar(const float* a, const float* b, int n) {
+    float s = 0.0f;
+    for (int i = 0; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+
+LIMBO_AVX2 float dot_f32_avx2(const float* a, const float* b, int n) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), a1);
+    }
+    float s = hsum(_mm256_add_ps(a0, a1));
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+
+float bf16_to_f32(uint16_t h) {
+    const uint32_t bits = uint32_t(h) << 16;
+    float f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+float dot_bf16_scalar(const uint16_t* w, const float* x, int n) {
+    float s = 0.0f;
+    for (int i = 0; i < n; ++i) s += bf16_to_f32(w[i]) * x[i];
+    return s;
+}
+
+// bf16 is the high half of an f32: widen to 32 bits, shift up 16, and it is the float.
+LIMBO_AVX2 float dot_bf16_avx2(const uint16_t* w, const float* x, int n) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 w0 = _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i))), 16));
+        const __m256 w1 = _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 8))), 16));
+        a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + i), a0);
+        a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + i + 8), a1);
+    }
+    float s = hsum(_mm256_add_ps(a0, a1));
+    for (; i < n; ++i) s += bf16_to_f32(w[i]) * x[i];
+    return s;
+}
+
+inline float dot_f32(const float* a, const float* b, int n) { return have_avx2() ? dot_f32_avx2(a, b, n) : dot_f32_scalar(a, b, n); }
+inline float dot_bf16(const uint8_t* w, const float* x, int n) {
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(w);
+    return have_avx2() ? dot_bf16_avx2(p, x, n) : dot_bf16_scalar(p, x, n);
+}
+
+// NVFP4 (quants.cpp deq_nvfp4): 64 elements in 36 bytes, four UE4M3 scales (one per 16 elements, stored halved) and 32 bytes of
+// packed E2M1 nibbles through the DOUBLED codebook {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12}. A sub-block's 8 bytes hold its
+// first 8 elements in the low nibbles and its next 8 in the high nibbles. The decode is a table lookup and one multiply, so the
+// AVX2 form below is bit-identical to the scalar one (the unit test asserts it), and a layer that cannot be BF16 costs a few
+// times less than going through quants::dequant_row a row at a time.
+float ue4m3(uint8_t x) {   // quants.cpp's ue4m3_to_f32, copied: 0x00 and 0x7F decode to zero, the result is halved
+    if (x == 0 || x == 0x7f) return 0.0f;
+    const int exp = (x >> 3) & 0xf, man = x & 0x7;
+    const float raw = exp == 0 ? std::ldexp(float(man), -9) : std::ldexp(1.0f + float(man) / 8.0f, exp - 7);
+    return raw * 0.5f;
+}
+
+const float* ue4m3_table() {
+    static const std::vector<float> t = [] {
+        std::vector<float> v(256);
+        for (int i = 0; i < 256; ++i) v[size_t(i)] = ue4m3(uint8_t(i));
+        return v;
+    }();
+    return t.data();
+}
+
+LIMBO_AVX2 void deq_nvfp4_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    const float* scale = ue4m3_table();
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    for (uint64_t b = 0; b < n; b += 64, src += 36) {
+        for (int s = 0; s < 4; ++s) {
+            const __m128i q = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 4 + 8 * s));
+            const __m128i lo = _mm_and_si128(q, m0f);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(q, 4), m0f);
+            const __m128i v = _mm_unpacklo_epi64(_mm_shuffle_epi8(lut, lo), _mm_shuffle_epi8(lut, hi));   // 16 int8, in element order
+            const __m256 d = _mm256_set1_ps(scale[src[s]]);
+            _mm256_storeu_ps(dst + b + 16 * s, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v))));
+            _mm256_storeu_ps(dst + b + 16 * s + 8, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v, 8)))));
+        }
+    }
+}
+
+inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+constexpr int kRowBlock = 64;   // rows per task: ~300 KB of bf16 weights, long enough to amortise the hand-off
+
+struct Task {
+    int ex, r0, r1;
+};
+
+}  // namespace
+
+bool decode_row(uint32_t type, const uint8_t* row, float* dst, uint64_t n) {
+    if (type == static_cast<uint32_t>(Type::NVFP4) && have_avx2() && n % 64 == 0) {
+        deq_nvfp4_avx2(row, dst, n);
+        return true;
+    }
+    return quants::dequant_row(type, row, dst, n);
+}
+
+struct HostMoe::Impl {
+    int nthreads = 1;
+
+    // ---- the pool -----------------------------------------------------------------------------------------------
+    std::vector<std::thread> th;
+    std::mutex m;
+    std::condition_variable cv_work, cv_done;
+    const std::function<void(int, int)>* job = nullptr;
+    std::atomic<int> next{0};
+    int n_tasks = 0, done = 0;
+    uint64_t gen = 0;
+    bool stop = false;
+
+    void drain(int worker) {
+        for (;;) {
+            const int i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n_tasks) break;
+            (*job)(i, worker);
+        }
+    }
+
+    void worker_main(int worker) {
+        uint64_t seen = 0;
+        std::unique_lock<std::mutex> lk(m);
+        for (;;) {
+            cv_work.wait(lk, [&] { return stop || gen != seen; });
+            if (stop) return;
+            seen = gen;
+            lk.unlock();
+            drain(worker);
+            lk.lock();
+            if (++done == nthreads - 1) cv_done.notify_one();
+        }
+    }
+
+    // fn(task, worker) for task in [0, n): the caller is worker 0, and returns when every task has finished.
+    void run_tasks(int n, const std::function<void(int, int)>& fn) {
+        if (n <= 0) return;
+        if (nthreads == 1 || n == 1) {
+            for (int i = 0; i < n; ++i) fn(i, 0);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m);
+            job = &fn;
+            n_tasks = n;
+            next.store(0, std::memory_order_relaxed);
+            done = 0;
+            ++gen;
+        }
+        cv_work.notify_all();
+        drain(0);
+        std::unique_lock<std::mutex> lk(m);
+        cv_done.wait(lk, [&] { return done == nthreads - 1; });
+        job = nullptr;
+    }
+
+    // ---- scratch, reused across calls -----------------------------------------------------------------------------
+    std::vector<float> raw, h, dn;                 // [slot][2*n_ff], [slot][n_ff], [slot][n_embd]
+    std::vector<int32_t> count, start, order, slot_of;
+    std::vector<std::vector<float>> rowbuf;        // per worker: one decoded weight row
+    std::vector<Task> tasks;
+};
+
+HostMoe::HostMoe(int threads) : p_(new Impl()) {
+    int n = threads;
+    if (n <= 0) {
+        if (const char* e = std::getenv("LIMBO_INK_HOST_THREADS")) n = std::atoi(e);
+        if (n <= 0) n = std::max(1, int(std::thread::hardware_concurrency()) / 2);
+    }
+    p_->nthreads = std::min(n, 64);
+    p_->rowbuf.resize(size_t(p_->nthreads));
+    for (int w = 1; w < p_->nthreads; ++w) p_->th.emplace_back([this, w] { p_->worker_main(w); });
+}
+
+HostMoe::~HostMoe() {
+    {
+        std::lock_guard<std::mutex> lk(p_->m);
+        p_->stop = true;
+    }
+    p_->cv_work.notify_all();
+    for (std::thread& t : p_->th) t.join();
+}
+
+int HostMoe::threads() const { return p_->nthreads; }
+
+uint64_t HostMoe::expert_bytes(const Shape& s, uint32_t gu_type, uint32_t dn_type) {
+    return type_bytes(gu_type, uint64_t(s.n_embd)) * uint64_t(2 * s.n_ff) + type_bytes(dn_type, uint64_t(s.n_ff)) * uint64_t(s.n_embd);
+}
+
+bool HostMoe::run(const Shape& s, const LayerExperts& L, const float* x, int x_stride, const int32_t* ids, const float* w, int T,
+                  float* out, std::string* err) {
+    const auto fail = [&](const std::string& msg) {
+        if (err) *err = "HostMoe: " + msg;
+        return false;
+    };
+    Impl& P = *p_;
+    const int ne = s.n_embd, nf = s.n_ff, nx = s.n_expert, nu = s.n_used;
+    if (T < 1 || ne < 16 || nf < 16 || nx < 1 || nu < 1 || nu > nx || x_stride < ne) return fail("bad shape");
+    if (!L.gate_up || !L.down || !x || !ids || !w || !out) return fail("null pointer");
+    const bool gu_bf = L.gu_type == static_cast<uint32_t>(Type::BF16), dn_bf = L.dn_type == static_cast<uint32_t>(Type::BF16);
+    if (!gu_bf && !quants::supported(L.gu_type)) return fail("no decoder for the gate/up type " + std::to_string(L.gu_type));
+    if (!dn_bf && !quants::supported(L.dn_type)) return fail("no decoder for the down type " + std::to_string(L.dn_type));
+    const uint64_t gu_row = type_bytes(L.gu_type, uint64_t(ne)), dn_row = type_bytes(L.dn_type, uint64_t(nf));
+    if (gu_row == 0 || dn_row == 0) return fail("a row is not a whole number of blocks");
+    const uint64_t gu_exp = uint64_t(2 * nf) * gu_row, dn_exp = uint64_t(ne) * dn_row;
+
+    // Group the (token, slot) pairs by expert, stably: slot_of[pair] is the pair's place in the grouped order.
+    const int pairs = T * nu;
+    P.count.assign(size_t(nx), 0);
+    for (int p = 0; p < pairs; ++p) {
+        if (ids[p] < 0 || ids[p] >= nx) return fail("expert id " + std::to_string(ids[p]) + " outside [0, " + std::to_string(nx) + ")");
+        ++P.count[size_t(ids[p])];
+    }
+    P.start.assign(size_t(nx) + 1, 0);
+    for (int e = 0; e < nx; ++e) P.start[size_t(e) + 1] = P.start[size_t(e)] + P.count[size_t(e)];
+    P.order.assign(size_t(pairs), 0);
+    P.slot_of.assign(size_t(pairs), 0);
+    {
+        std::vector<int32_t> fill(P.start.begin(), P.start.end() - 1);
+        for (int p = 0; p < pairs; ++p) {
+            const int slot = fill[size_t(ids[p])]++;
+            P.order[size_t(slot)] = p;
+            P.slot_of[size_t(p)] = slot;
+        }
+    }
+    P.raw.resize(size_t(pairs) * size_t(2 * nf));
+    P.h.resize(size_t(pairs) * size_t(nf));
+    P.dn.resize(size_t(pairs) * size_t(ne));
+    const size_t widest = size_t(std::max(ne, nf));
+    for (auto& rb : P.rowbuf)
+        if (rb.size() < widest) rb.resize(widest);
+
+    // The rows of one expert against every token that chose it. `rows` rows starting at r0 of an expert's matrix.
+    const auto rows_against = [&](const uint8_t* base, uint64_t row_bytes, uint32_t type, bool bf, int k, int r0, int r1, int ex,
+                                  const float* in, size_t in_stride_of_slot, bool in_is_x, float* o, size_t o_stride, int worker) {
+        float* buf = P.rowbuf[size_t(worker)].data();
+        const int s0 = P.start[size_t(ex)], s1 = P.start[size_t(ex) + 1];
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row = base + uint64_t(r) * row_bytes;
+            const float* dec = nullptr;
+            if (!bf) {
+                decode_row(type, row, buf, uint64_t(k));
+                dec = buf;
+            }
+            for (int slot = s0; slot < s1; ++slot) {
+                const float* v = in_is_x ? in + size_t(P.order[size_t(slot)] / nu) * size_t(x_stride) : in + size_t(slot) * in_stride_of_slot;
+                o[size_t(slot) * o_stride + size_t(r)] = bf ? dot_bf16(row, v, k) : dot_f32(dec, v, k);
+            }
+        }
+    };
+
+    const auto row_tasks = [&](int rows) {
+        P.tasks.clear();
+        for (int ex = 0; ex < nx; ++ex) {
+            if (P.count[size_t(ex)] == 0) continue;
+            for (int r0 = 0; r0 < rows; r0 += kRowBlock) P.tasks.push_back({ex, r0, std::min(rows, r0 + kRowBlock)});
+        }
+    };
+
+    // 1. gate and up rows (the fused matrix: 2 * n_ff rows of n_embd) against the activations.
+    row_tasks(2 * nf);
+    {
+        const std::vector<Task> tasks = P.tasks;
+        P.run_tasks(int(tasks.size()), [&](int i, int worker) {
+            const Task& t = tasks[size_t(i)];
+            rows_against(L.gate_up + uint64_t(t.ex) * gu_exp, gu_row, L.gu_type, gu_bf, ne, t.r0, t.r1, t.ex, x, 0, true,
+                         P.raw.data(), size_t(2 * nf), worker);
+        });
+    }
+
+    // 2. SiTU on every pair, with the expert's scale on both products.
+    {
+        const int chunk = 32;
+        P.run_tasks((pairs + chunk - 1) / chunk, [&](int i, int) {
+            for (int slot = i * chunk; slot < std::min(pairs, (i + 1) * chunk); ++slot) {
+                const int ex = ids[P.order[size_t(slot)]];
+                const float sc = L.gu_scale ? L.gu_scale[ex] : 1.0f;
+                const float* r = P.raw.data() + size_t(slot) * size_t(2 * nf);
+                float* hh = P.h.data() + size_t(slot) * size_t(nf);
+                for (int j = 0; j < nf; ++j) {
+                    const float g = r[j] * sc, u = r[nf + j] * sc;
+                    hh[j] = (s.beta * std::tanh(g / s.beta) * sigmoid(g)) * (s.lin_beta * std::tanh(u / s.lin_beta));
+                }
+            }
+        });
+    }
+
+    // 3. the down rows against each pair's h, then the pairs of a token summed in selection order.
+    row_tasks(ne);
+    {
+        const std::vector<Task> tasks = P.tasks;
+        P.run_tasks(int(tasks.size()), [&](int i, int worker) {
+            const Task& t = tasks[size_t(i)];
+            rows_against(L.down + uint64_t(t.ex) * dn_exp, dn_row, L.dn_type, dn_bf, nf, t.r0, t.r1, t.ex, P.h.data(), size_t(nf),
+                         false, P.dn.data(), size_t(ne), worker);
+        });
+    }
+    {
+        const int jb = 256, jblocks = (ne + jb - 1) / jb;
+        P.run_tasks(T * jblocks, [&](int i, int) {
+            const int t = i / jblocks, j0 = (i % jblocks) * jb, j1 = std::min(ne, j0 + jb);
+            for (int j = j0; j < j1; ++j) {
+                float acc = 0.0f;
+                for (int k = 0; k < nu; ++k) {
+                    const int p = t * nu + k;
+                    const float sc = L.dn_scale ? L.dn_scale[ids[p]] : 1.0f;
+                    acc += (P.dn[size_t(P.slot_of[size_t(p)]) * size_t(ne) + size_t(j)] * sc) * w[p];
+                }
+                out[size_t(t) * size_t(ne) + size_t(j)] = acc;
+            }
+        });
+    }
+    return true;
+}
+
+}  // namespace limbo::inkhost

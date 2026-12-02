@@ -204,6 +204,8 @@ The `qwen4exp` path runs a CPU lane for the experts that do not fit: they are ev
 
 The device path is validated against the CPU reference on the actual model, and `limbo_serve_gpu` serves it with Inkling's own DSpark drafter.
 
+A file bigger than the card still loads. When the weights do not fit beside the reserve, the sliding rings and the requested context, the layers outside the loop with the most expert bytes keep their routed experts in the file's own mapping and compute them on the CPU (AVX2, runtime-detected): the router stays on the card, each such layer sends its activation and the chosen experts down and takes the result back. The Q8_K_XL file (21.3 GiB) runs this way on a 16 GB card: 16.8 tok/s decode with the defaults (ten layers' experts on the host), 20.6 tok/s at `--ctx 2048` (five), against 50 tok/s for the all-resident IQ2_XXS. A smaller `--ctx` or `--kv q8` keeps more on the card and is faster; `LIMBO_INK_HOST_LAYERS=20,21|none` overrides the plan. The first request is cold while the page cache fills. [Measurements and limits](bench/inkling2-host-experts-2026-12-02.md).
+
 ---
 
 ## 04 — One computational contract
@@ -424,6 +426,7 @@ Benchmark artifacts:
 - [Long context](bench/long-context-2026-11-21.md)
 - [Inkling-2 decode](bench/inkling2-decode-tune-2026-11-24.md)
 - [Inkling-2 memory account](bench/inkling2-budget-2026-11-23.md)
+- [Inkling-2 host-resident experts (a file bigger than the card)](bench/inkling2-host-experts-2026-12-02.md)
 
 These are measurements from named artifacts, not hardware-independent guarantees.
 
@@ -434,6 +437,7 @@ These are measurements from named artifacts, not hardware-independent guarantees
 - Decode throughput decreases with context as global-layer K/V traffic grows.
 - Qwen3.8-Flash-Next stays on the FP32 decode kernels (the int8 path made its steps slower), and its prompt pass streams every non-resident expert over PCIe once per piece.
 - Inkling-2 is served with one conversation slot and no recurrent-state checkpoints.
+- An Inkling-2 file that does not fit the card runs its host layers' experts on the CPU: no CUDA graph over such a pass, 14-21 tok/s on the 21.3 GiB Q8_K_XL against 50 for a file that fits, and a cold first request. Only the BF16 and NVFP4 host kernels are specialised; the other weight types decode row by row (correct, gated, slower) and were run on the IQ3_S file only.
 - Gemma 4 is CPU-only and not a performance target.
 - CUDA builds for the GPU it finds (`mk/cuda.mk`): `sm_80` (Ampere) and newer, with PTX for the newest so a later GPU still starts. The kernels use `cp.async` and `mma.m16n8k16`, which Turing (`sm_75`) and older lack, so the build refuses those with the reason. On 2026-12-01 the whole CUDA library compiled for `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100` and `sm_120` (CUDA 13.4); every measurement in this README, and every run of the engine, is from one `sm_89` card (RTX 4060 Ti), so how it runs on the others is not measured.
 - Throughput measurements are single-run results and are not machine-gated.

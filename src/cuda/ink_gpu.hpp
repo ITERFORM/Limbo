@@ -28,6 +28,11 @@ public:
     // n_ctx <= 0 fits the context: after the weights are resident, the largest multiple of 256 positions
     // whose state fits the free VRAM minus reserve_bytes, capped at the file's context_length.
     // kv_q8: K/V rows as int8 with a scale per position and KV head (half the bytes the attention reads).
+    //
+    // A file that does not fit the card does not fail: the layers outside the loop with the most expert bytes keep their
+    // routed experts in `m`'s own file mapping and compute them on the CPU (src/ink_host_moe.cpp), as few as it takes
+    // (LIMBO_INK_HOST_LAYERS=20,21 names them, =none turns it off). THE MODEL MUST THEN OUTLIVE THE InkGpu: the pass reads
+    // those experts from its mapping on every token. A file that fits holds no pointer into `m` after open() returns.
     static std::unique_ptr<InkGpu> open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err,
                                         uint64_t reserve_bytes = 0, bool kv_q8 = false);
     ~InkGpu();
@@ -35,6 +40,7 @@ public:
     InkGpu& operator=(const InkGpu&) = delete;
 
     int n_vocab() const;   // the unpadded vocabulary: the head's rows and the logits' width
+    int n_host_layers() const;   // layers whose routed experts are computed on the CPU (see open); 0 when the file fits
     int n_ctx() const;
     int n_slots() const;   // the visit slots (each with its own K/V cache and conv history)
 

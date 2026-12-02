@@ -20,8 +20,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -31,6 +34,7 @@
 #include "ink_flow.hpp"
 #include "limbo/cuda/gemm.hpp"
 #include "limbo/cuda/gemv.hpp"
+#include "limbo/ink_host_moe.hpp"
 #include "limbo/quants.hpp"
 #include "limbo/types.hpp"
 
@@ -395,6 +399,31 @@ struct InkGpu::St {
     std::vector<InkLayer> L;
     Proj tok_embd, output;
     float *tok_norm = nullptr, *out_norm = nullptr, *out_res_query = nullptr;
+
+    // Host-resident experts. A file bigger than the card (Inkling-2-Mini Q8_K_XL: 21.3 GiB, 18.3 of them routed
+    // experts) cannot be resident whole; the layers named here leave their routed experts in the file's own mapping and
+    // run their MoE on the CPU (inkhost::HostMoe) between the GPU's router and the layer's output convolution. Only
+    // layers outside the loop qualify: a looped layer's experts are read three times a token. `host` is sized n_layer
+    // always; `on` is false everywhere when the whole file fits.
+    struct HostLayer {
+        bool on = false;
+        inkhost::LayerExperts ex;                 // the file's mapping, not device memory
+        std::vector<float> gu_scale, dn_scale;    // the per-expert scales, decoded (empty: unit)
+        uint64_t bytes = 0;                       // gate_up + down, what stays off the card
+    };
+    std::vector<HostLayer> host;
+    bool any_host = false;
+    std::unique_ptr<inkhost::HostMoe> host_moe;
+    // Pinned staging for the hand-off: the activation and the router's ids and weights come down, the result goes up.
+    float *hx = nullptr, *hw = nullptr, *hout = nullptr;   // [kPiece][n_embd], [kPiece][n_used], [kPiece][n_embd]
+    int32_t* hids = nullptr;                               // [kPiece][n_used]
+    uint64_t reserve_ = 0;                                 // init's reserve, for the planner
+
+    // What the state costs besides the weights: `fixed` (the reserve, the sliding rings, a margin) and `per_pos` (one more
+    // global position). The planner and fit_ctx both ask it.
+    void state_costs(const std::function<bool(int)>& is_swa, uint64_t reserve, uint64_t& fixed, uint64_t& per_pos) const;
+    bool plan_host_layers(const model::Model& m, std::string* err);
+    bool host_experts(int phys, const float* mixed, const int32_t* ids, const float* w, int T, float* out);
 
     // Per-slot state: f16 K/V caches, the short-conv histories, and the visit outputs for the gate.
     // A global slot holds n_ctx rows; a sliding slot is a ring of window + kMaxRows - 1 rows (40 of the 48
@@ -808,12 +837,17 @@ bool InkGpu::St::visit(int il, int ip, int /*pos: the kernels read d_pos*/, cons
     ok = ink::moe_route(S.mixed, W.router.w, W.router.type, W.exp_bias, S.n_expert, S.n_expert_used, e, S.route_scale,
                         S.ids, S.moe_w, S.moe_logits, s) &&
          ok;
-    ok = ink::moe_gate_up_situ(W.gate_up.w, W.gate_up.type, W.gu_expert_bytes, S.ids, S.n_expert_used, S.mixed,
-                               W.gu_scale, S.n_ff_exp, e, S.situ_beta, S.situ_lin_beta, S.moe_h, S.moe_raw, s) &&
-         ok;
-    ok = ink::moe_down_accum(W.down.w, W.down.type, W.dn_expert_bytes, S.ids, S.n_expert_used, S.moe_h, W.dn_scale,
-                             S.moe_w, S.n_ff_exp, e, S.moe_out, S.moe_raw, s) &&
-         ok;
+    if (S.host[static_cast<size_t>(phys)].on) {
+        // This layer's experts are in host memory: the router above stays on the card, the experts run on the CPU.
+        ok = S.host_experts(phys, S.mixed, S.ids, S.moe_w, 1, S.moe_out) && ok;
+    } else {
+        ok = ink::moe_gate_up_situ(W.gate_up.w, W.gate_up.type, W.gu_expert_bytes, S.ids, S.n_expert_used, S.mixed,
+                                   W.gu_scale, S.n_ff_exp, e, S.situ_beta, S.situ_lin_beta, S.moe_h, S.moe_raw, s) &&
+             ok;
+        ok = ink::moe_down_accum(W.down.w, W.down.type, W.dn_expert_bytes, S.ids, S.n_expert_used, S.moe_h, W.dn_scale,
+                                 S.moe_w, S.n_ff_exp, e, S.moe_out, S.moe_raw, s) &&
+             ok;
+    }
     ok = ink::conv(S.sconv, S.moe_out, nullptr, W.ffn_post_conv, S.ffn_conv, hist, 2 * kvw + e, e, 1, S.nch, 1, s) &&
          ok;
     add_kernel<<<static_cast<unsigned>((e + 255) / 256), 256, 0, s>>>(S.cur, S.ffn_inp, S.ffn_conv, e);
@@ -826,6 +860,7 @@ bool InkGpu::St::visit(int il, int ip, int /*pos: the kernels read d_pos*/, cons
 // ---- open: the geometry, the weights, the state and the scratch ------------------------------------------
 bool InkGpu::St::init(const model::Model& m, int n_ctx_, std::string* err, uint64_t reserve) {
     if (const char* kv = std::getenv("LIMBO_INK_KV")) kv_q8 = kv_q8 || std::string(kv) == "q8";
+    reserve_ = reserve;
     const model::Geometry& g = m.geometry();
     const auto fail = [&](const std::string& msg) {
         *err = "InkGpu: " + msg;
@@ -907,6 +942,11 @@ bool InkGpu::St::init(const model::Model& m, int n_ctx_, std::string* err, uint6
     if (max_blocks + 1 > 8) return fail("the residual bank exceeds the depth mix's 8 states");
     if (rel_length > kRelMax || n_head > kHeadMax) return fail("the prompt pass's bias tables take rel_length and n_head up to 32");
     if (!load(m, err)) return false;
+    if (any_host) {
+        size_t f = 0, t = 0;
+        cudaMemGetInfo(&f, &t);
+        std::fprintf(stderr, "InkGpu: the weights are up, %zu MiB of the card are free for the state and scratch\n", f >> 20);
+    }
     exact_bias = rel_length <= 16 && !std::getenv("LIMBO_INK_BIAS_GEMV");
     for (const InkLayer& W : L) exact_bias = exact_bias && W.rel_bias.type == static_cast<uint32_t>(Type::F32) && W.relb32;
     if (n_ctx <= 0 && !fit_ctx(g.n_ctx, reserve, err)) return false;
@@ -917,26 +957,31 @@ bool InkGpu::St::init(const model::Model& m, int n_ctx_, std::string* err, uint6
 // a fixed margin for the step's scratch, over what one more position costs -- K and V of every global slot
 // plus the attention scratch's per-chunk partials. Rounded down to the kChunk grid and capped at the file's
 // context_length. The state account is the one ink_budget verifies (192 KiB per position before the ring).
+void InkGpu::St::state_costs(const std::function<bool(int)>& is_swa, uint64_t reserve, uint64_t& fixed,
+                             uint64_t& per_pos) const {
+    const int core = loop_end - loop_start;
+    int n_global = 0, n_swa = 0;
+    for (int il = 0; il < n_slot; ++il) {
+        const int phys = il < n_layer ? il : loop_start + (il - n_layer) % core;
+        (is_swa(phys) && window > 0 ? n_swa : n_global)++;
+    }
+    // K and V of one position in one slot (q8: int8 values and a float scale per KV head)
+    const uint64_t kv_row = kv_q8 ? uint64_t(kvw) * 2 + uint64_t(n_head_kv) * 2 * sizeof(float)
+                                  : uint64_t(kvw) * 2 * sizeof(__half);
+    per_pos = uint64_t(n_global) * kv_row + (uint64_t(InkGpu::kRows) * n_head * (2 + 128) * sizeof(float)) / ink::kChunk + 1;
+    const uint64_t rings = uint64_t(n_swa) * uint64_t(window + ink::kMaxRows - 1) * kv_row;
+    const uint64_t margin = uint64_t(448) << 20;   // the prompt pass's piece buffers, scratch, the allocator's slack
+    fixed = reserve + rings + margin;
+}
+
 bool InkGpu::St::fit_ctx(int file_ctx, uint64_t reserve, std::string* err) {
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         *err = "InkGpu: cudaMemGetInfo failed";
         return false;
     }
-    const int core = loop_end - loop_start;
-    int n_global = 0, n_swa = 0;
-    for (int il = 0; il < n_slot; ++il) {
-        const int phys = il < n_layer ? il : loop_start + (il - n_layer) % core;
-        (L[size_t(phys)].swa && window > 0 ? n_swa : n_global)++;
-    }
-    // K and V of one position in one slot (q8: int8 values and a float scale per KV head)
-    const uint64_t kv_row = kv_q8 ? uint64_t(kvw) * 2 + uint64_t(n_head_kv) * 2 * sizeof(float)
-                                  : uint64_t(kvw) * 2 * sizeof(__half);
-    const uint64_t per_pos = uint64_t(n_global) * kv_row +
-                             (uint64_t(InkGpu::kRows) * n_head * (2 + 128) * sizeof(float)) / ink::kChunk + 1;
-    const uint64_t rings = uint64_t(n_swa) * uint64_t(window + ink::kMaxRows - 1) * kv_row;
-    const uint64_t margin = uint64_t(448) << 20;   // the prompt pass's piece buffers, scratch, the allocator's slack
-    const uint64_t fixed = reserve + rings + margin;
+    uint64_t fixed = 0, per_pos = 0;
+    state_costs([&](int phys) { return L[size_t(phys)].swa; }, reserve, fixed, per_pos);
     if (free_b <= fixed + per_pos * ink::kChunk) {
         *err = "InkGpu: no room for context: " + std::to_string(free_b >> 20) + " MiB free after the weights, " +
                std::to_string(fixed >> 20) + " MiB reserved + rings + scratch";
@@ -947,6 +992,134 @@ bool InkGpu::St::fit_ctx(int file_ctx, uint64_t reserve, std::string* err) {
     fit = std::min(fit, cap);
     n_ctx = int(fit / ink::kChunk * ink::kChunk);
     return true;
+}
+
+// Which layers' routed experts stay on the host (HostLayer above). None when the whole file fits beside the reserve, the
+// sliding rings, a margin and a working context. Otherwise, among the layers outside the loop whose expert types the host can
+// decode, the ones with the most expert bytes first, as few as it takes (fewer hand-offs a token, and the largest layers are the
+// ones the file made large on purpose: the Q8_K_XL coda keeps its last four layers in BF16, 1944 MiB each). A looped layer's
+// experts are read three times a token, so none qualifies. LIMBO_INK_HOST_LAYERS=20,21 names the layers instead (one inside the
+// loop is refused) and =none keeps everything resident, failing as it always did when it does not fit.
+bool InkGpu::St::plan_host_layers(const model::Model& m, std::string* err) {
+    const auto fail = [&](const std::string& msg) {
+        *err = "InkGpu: " + msg;
+        return false;
+    };
+    host.assign(static_cast<size_t>(n_layer), HostLayer());
+    any_host = false;
+    const model::Geometry& g = m.geometry();
+    struct Cand {
+        int layer;
+        uint64_t bytes;
+    };
+    std::vector<Cand> cands;
+    for (int l = 0; l < n_layer; ++l) {
+        if (l >= loop_start && l < loop_end) continue;
+        const gguf::Tensor* gu = m.tensor(l, "ffn_gate_up_exps.weight");
+        const gguf::Tensor* dn = m.tensor(l, "ffn_down_exps.weight");
+        if (!gu || !dn || !quants::supported(gu->type) || !quants::supported(dn->type)) continue;
+        cands.push_back({l, gu->nbytes + dn->nbytes});
+    }
+    std::vector<int> chosen;
+    const char* env = std::getenv("LIMBO_INK_HOST_LAYERS");
+    const std::string spec = env ? env : "";
+    bool named = false;
+    std::string why;   // the numbers the automatic plan went by, for the log line
+    if (spec == "none") {
+        // everything resident
+    } else if (!spec.empty()) {
+        named = true;
+        size_t pos = 0;
+        while (pos <= spec.size()) {
+            size_t comma = spec.find(',', pos);
+            if (comma == std::string::npos) comma = spec.size();
+            const std::string tok = spec.substr(pos, comma - pos);
+            pos = comma + 1;
+            if (tok.empty()) continue;
+            char* end = nullptr;
+            const long l = std::strtol(tok.c_str(), &end, 10);
+            if (*end != 0 || l < 0 || l >= n_layer)
+                return fail("LIMBO_INK_HOST_LAYERS: \"" + tok + "\" is not a layer of this file (0.." + std::to_string(n_layer - 1) + ")");
+            if (l >= loop_start && l < loop_end)
+                return fail("LIMBO_INK_HOST_LAYERS: layer " + tok + " is inside the loop (" + std::to_string(loop_start) + ".." +
+                            std::to_string(loop_end - 1) + "): its experts are read three times a token, so they stay on the card");
+            if (std::none_of(cands.begin(), cands.end(), [&](const Cand& c) { return c.layer == static_cast<int>(l); }))
+                return fail("LIMBO_INK_HOST_LAYERS: layer " + tok + " has expert tensors of a type the host cannot decode");
+            if (std::find(chosen.begin(), chosen.end(), static_cast<int>(l)) == chosen.end()) chosen.push_back(static_cast<int>(l));
+        }
+    } else {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return fail("cudaMemGetInfo failed");
+        // What goes up is the tensors' bytes plus the F32 copy load() keeps of every small BF16 or F16 tensor (up_raw: at
+        // most 4M elements, for the prompt pass's gemm_f32), which on the Q8_K_XL file is ~0.8 GiB the file's size hides.
+        uint64_t weights = 0;
+        for (const gguf::Tensor* t : m.tensors()) {
+            weights += t->nbytes;
+            const bool half = t->type == static_cast<uint32_t>(Type::BF16) || t->type == static_cast<uint32_t>(Type::F16);
+            if (half && t->n_elements() <= (int64_t(1) << 22)) weights += uint64_t(t->n_elements()) * sizeof(float);
+        }
+        uint64_t fixed = 0, per_pos = 0;
+        state_costs([&](int phys) { return g.is_swa(phys); }, reserve_, fixed, per_pos);
+        // "--ctx max" is sized after the weights are up; plan for a working context and let fit_ctx take what is left.
+        const uint64_t ctx = n_ctx > 0 ? uint64_t(n_ctx) : uint64_t(16384);
+        const uint64_t keep = fixed + per_pos * ctx;
+        const uint64_t avail = uint64_t(free_b) > keep ? uint64_t(free_b) - keep : 0;
+        why = " (weights " + std::to_string(weights >> 20) + " MiB, " + std::to_string(uint64_t(free_b) >> 20) + " MiB free less " +
+              std::to_string(keep >> 20) + " MiB for the reserve, rings and a " + std::to_string(ctx) + "-token context)";
+        if (weights > avail) {
+            const uint64_t need = weights - avail;
+            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+                return a.bytes != b.bytes ? a.bytes > b.bytes : a.layer > b.layer;
+            });
+            uint64_t freed = 0;
+            for (const Cand& c : cands) {
+                if (freed >= need) break;
+                chosen.push_back(c.layer);
+                freed += c.bytes;
+            }
+            if (freed < need)
+                return fail("the weights are " + std::to_string(weights >> 20) + " MiB and " + std::to_string(avail >> 20) +
+                            " MiB are available beside a " + std::to_string(ctx) + "-token context and the reserve; keeping the experts of all " +
+                            std::to_string(cands.size()) + " eligible layers (outside the loop, a type the host can decode) on the host frees " +
+                            std::to_string(freed >> 20) + " MiB, still " + std::to_string((need - freed) >> 20) +
+                            " MiB short: use a smaller quant, or a card with more memory");
+        }
+    }
+    std::sort(chosen.begin(), chosen.end());
+    uint64_t total = 0;
+    std::string list;
+    for (const int l : chosen) {
+        HostLayer& H = host[static_cast<size_t>(l)];
+        H.on = true;
+        for (const Cand& c : cands)
+            if (c.layer == l) H.bytes = c.bytes;
+        total += H.bytes;
+        list += (list.empty() ? "" : ",") + std::to_string(l);
+        any_host = true;
+    }
+    if (any_host)
+        std::fprintf(stderr, "InkGpu: %s: the routed experts of layer%s %s stay in host memory (%.1f GiB) and run on the CPU%s\n",
+                     named ? "LIMBO_INK_HOST_LAYERS" : "the file does not fit the card", chosen.size() > 1 ? "s" : "", list.c_str(),
+                     double(total) / double(1ull << 30), why.c_str());
+    return true;
+}
+
+// The routed experts of a host-resident layer, between the router and the output convolution: the activation and the router's ids and
+// weights come down, inkhost::HostMoe computes (the stream is idle for exactly this long), and the result goes up to `out`. T rows.
+bool InkGpu::St::host_experts(int phys, const float* mixed, const int32_t* ids, const float* w, int T, float* out) {
+    const HostLayer& H = host[static_cast<size_t>(phys)];
+    if (!H.on || !host_moe || T < 1 || T > InkGpu::kPiece) return false;
+    const size_t es = size_t(n_embd), nu = size_t(n_expert_used), t = size_t(T);
+    bool ok = cudaMemcpyAsync(hx, mixed, t * es * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+              cudaMemcpyAsync(hids, ids, t * nu * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+              cudaMemcpyAsync(hw, w, t * nu * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+              cudaStreamSynchronize(stream) == cudaSuccess;
+    std::string herr;
+    const inkhost::Shape sh{n_embd, n_ff_exp, n_expert, n_expert_used, situ_beta, situ_lin_beta};
+    ok = ok && host_moe->run(sh, H.ex, hx, n_embd, hids, hw, T, hout, &herr);
+    if (!herr.empty()) std::fprintf(stderr, "InkGpu: the host experts of layer %d: %s\n", phys, herr.c_str());
+    // hout is read by this copy; the next hand-off writes it only after its own stream synchronise, which waits for this one.
+    return ok && cudaMemcpyAsync(out, hout, t * es * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess;
 }
 
 // Every tensor the graph reads, uploaded once in its GGUF block layout (the matrices as they are, the small
@@ -1006,6 +1179,40 @@ bool InkGpu::St::load(const model::Model& m, std::string* err) {
         return up_vec(t, role, want, dst);
     };
 
+    // A host-resident layer's expert stacks are not uploaded: the Proj keeps the type (the expert strides below need it)
+    // and no device pointer, and the file's own mapping goes to the host path.
+    auto host_proj = [&](int l, InkLayer& W) {
+        const gguf::Tensor* gu = m.tensor(l, "ffn_gate_up_exps.weight");
+        const gguf::Tensor* dn = m.tensor(l, "ffn_down_exps.weight");
+        if (!gu || !dn) return fail("missing expert tensors in blk." + std::to_string(l));
+        W.gate_up.type = gu->type;
+        W.down.type = dn->type;
+        HostLayer& H = host[size_t(l)];
+        H.ex.gate_up = gu->data;
+        H.ex.down = dn->data;
+        H.ex.gu_type = gu->type;
+        H.ex.dn_type = dn->type;
+        return true;
+    };
+    // The per-expert scales of a host-resident layer, decoded on the host too (the device copy stays for the layers
+    // that run there).
+    auto host_scales = [&](int l) {
+        HostLayer& H = host[size_t(l)];
+        const auto decode = [&](const char* role, std::vector<float>& out, const float*& ptr) {
+            const gguf::Tensor* t = m.tensor(l, role);
+            if (!t) return true;
+            out.resize(static_cast<size_t>(t->n_elements()));
+            if (!quants::dequant_row(t->type, t->data, out.data(), out.size())) return fail(std::string("cannot decode ") + role);
+            if (static_cast<int>(out.size()) != n_expert) return fail(std::string(role) + " has the wrong size");
+            ptr = out.data();
+            return true;
+        };
+        return decode("ffn_gate_up_exps.scale", H.gu_scale, H.ex.gu_scale) && decode("ffn_down_exps.scale", H.dn_scale, H.ex.dn_scale);
+    };
+
+    // Which layers' routed experts stay on the host, before anything goes up: it reads the free memory.
+    if (!plan_host_layers(m, err)) return false;
+
     // ---- model level ---------------------------------------------------------------------------------
     if (!proj(-1, "token_embd", true, tok_embd) || !vec(-1, "token_embd_norm.weight", true, n_embd, tok_norm) ||
         !vec(-1, "output_res_query.weight", true, n_embd, out_res_query) ||
@@ -1045,14 +1252,19 @@ bool InkGpu::St::load(const model::Model& m, std::string* err) {
         }
         if (l > 0 && !vec(l, "attn_res_query.weight", true, qn * n_embd, W.res_q_attn)) return false;
         if (!vec(l, "ffn_norm.weight", true, n_embd, W.ffn_norm) || !proj(l, "ffn_gate_inp", true, W.router) ||
-            !vec(l, "exp_probs_b.bias", true, n_expert, W.exp_bias) ||
-            !proj(l, "ffn_gate_up_exps", true, W.gate_up) || !proj(l, "ffn_down_exps", true, W.down))
+            !vec(l, "exp_probs_b.bias", true, n_expert, W.exp_bias))
             return false;
+        if (host[static_cast<size_t>(l)].on) {
+            if (!host_proj(l, W)) return false;
+        } else if (!proj(l, "ffn_gate_up_exps", true, W.gate_up) || !proj(l, "ffn_down_exps", true, W.down)) {
+            return false;
+        }
         // the per-expert dequantisation scales (docs/inkling2.md §4): some layers carry none and
         // dequantise to unit scale; identity stays null so the kernels multiply by exactly 1.
         if (!vec(l, "ffn_gate_up_exps.scale", false, n_expert, W.gu_scale) ||
             !vec(l, "ffn_down_exps.scale", false, n_expert, W.dn_scale))
             return false;
+        if (host[static_cast<size_t>(l)].on && !host_scales(l)) return false;
         if (!vec(l, "ffn_res_query.weight", true, n_embd, W.res_q_ffn)) return false;
         if (l >= loop_start && l < loop_end) {
             static const char* kCtrl[4] = {"q", "k", "v", "ffn"};
@@ -1077,7 +1289,25 @@ bool InkGpu::St::load(const model::Model& m, std::string* err) {
         W.gu_expert_bytes = uint64_t(2 * n_ff_exp) * type_bytes(W.gate_up.type, uint64_t(n_embd));
         W.dn_expert_bytes = uint64_t(n_embd) * type_bytes(W.down.type, uint64_t(n_ff_exp));
     }
-    return !alloc_failed || fail("out of device memory");
+    if (any_host) {
+        // The hand-off buffers, pinned: the copies down and up run on the stream, and a pass with a host hand-off in it
+        // cannot be captured into a graph, so it runs launch by launch.
+        const size_t rows = size_t(InkGpu::kPiece), es = size_t(n_embd), nu = size_t(n_expert_used);
+        host_moe.reset(new inkhost::HostMoe());
+        if (cudaMallocHost(reinterpret_cast<void**>(&hx), rows * es * sizeof(float)) != cudaSuccess ||
+            cudaMallocHost(reinterpret_cast<void**>(&hout), rows * es * sizeof(float)) != cudaSuccess ||
+            cudaMallocHost(reinterpret_cast<void**>(&hw), rows * nu * sizeof(float)) != cudaSuccess ||
+            cudaMallocHost(reinterpret_cast<void**>(&hids), rows * nu * sizeof(int32_t)) != cudaSuccess)
+            return fail("out of pinned host memory for the expert hand-off");
+        use_graph = false;
+    }
+    if (alloc_failed) {
+        size_t f = 0, t = 0;
+        cudaMemGetInfo(&f, &t);
+        return fail("out of device memory while the weights went up (" + std::to_string(f >> 20) + " MiB free of " +
+                    std::to_string(t >> 20) + " MiB)");
+    }
+    return true;
 }
 
 // The per-slot state and the step's scratch, sized once; everything zeroed like Ref::reset leaves it.
@@ -1208,7 +1438,12 @@ bool InkGpu::St::make_state(std::string* err) {
     argmax_rows = static_cast<int32_t*>(alloc(size_t(InkGpu::kRows) * sizeof(int32_t)));
     conv_rec = alloc_f(size_t(n_slot) * InkGpu::kRows * size_t(nch));
     hist_snap = alloc_f(size_t(n_slot) * size_t(sconv - 1) * size_t(nch));
-    if (alloc_failed) return fail("out of device memory");
+    if (alloc_failed) {
+        size_t f = 0, t = 0;
+        cudaMemGetInfo(&f, &t);
+        return fail("out of device memory for the state and scratch of a " + std::to_string(n_ctx) + "-token context (" +
+                    std::to_string(f >> 20) + " MiB free of " + std::to_string(t >> 20) + " MiB after the weights)");
+    }
     if (cudaMallocHost(reinterpret_cast<void**>(&R.pinned), 2 * size_t(InkGpu::kPiece) * sizeof(int32_t)) != cudaSuccess)
         return fail("out of pinned host memory");
     {
@@ -1264,6 +1499,7 @@ bool InkGpu::St::make_state(std::string* err) {
             return fail("upload failed");
     }
     if (const char* g = std::getenv("LIMBO_INK_GRAPH")) use_graph = std::string(g) != "0";
+    if (any_host) use_graph = false;   // a host hand-off inside a pass cannot be captured, whatever the environment says
     if (const char* a = std::getenv("LIMBO_INK_ATTN")) attn_rows = std::string(a) == "rows";
     reset();
     return true;
@@ -1280,6 +1516,10 @@ InkGpu::St::~St() {
     if (copied) cudaEventDestroy(copied);
     if (pinned) cudaFreeHost(pinned);
     if (R.pinned) cudaFreeHost(R.pinned);
+    if (hx) cudaFreeHost(hx);
+    if (hout) cudaFreeHost(hout);
+    if (hw) cudaFreeHost(hw);
+    if (hids) cudaFreeHost(hids);
     if (stream) cudaStreamDestroy(stream);
 }
 
@@ -1546,12 +1786,16 @@ bool InkGpu::St::visit_rows(int il, int ip, int /*pos0: the kernels read R.d_pos
     ok = S.rms_rows(R.mixed, es, W.ffn_norm, R.mixed, es, T) && ok;
     ok = S.mm_exact_rows(W.router, R.mixed, R.logits, S.n_expert, e, T) && ok;
     ok = ink::route_rows(R.logits, W.exp_bias, S.n_expert, S.n_expert_used, S.route_scale, R.ids, R.moe_w, T, s) && ok;
-    ok = ink::moe_gate_up_situ_rows(W.gate_up.w, W.gate_up.type, W.gu_expert_bytes, R.ids, S.n_expert_used, R.mixed, T,
-                                    W.gu_scale, S.n_ff_exp, e, S.situ_beta, S.situ_lin_beta, R.moe_h, R.moe_raw, s) &&
-         ok;
-    ok = ink::moe_down_accum_rows(W.down.w, W.down.type, W.dn_expert_bytes, R.ids, S.n_expert_used, T, R.moe_h,
-                                  W.dn_scale, R.moe_w, S.n_ff_exp, e, R.moe_out, R.moe_raw, s) &&
-         ok;
+    if (S.host[static_cast<size_t>(phys)].on) {
+        ok = S.host_experts(phys, R.mixed, R.ids, R.moe_w, T, R.moe_out) && ok;
+    } else {
+        ok = ink::moe_gate_up_situ_rows(W.gate_up.w, W.gate_up.type, W.gu_expert_bytes, R.ids, S.n_expert_used, R.mixed, T,
+                                        W.gu_scale, S.n_ff_exp, e, S.situ_beta, S.situ_lin_beta, R.moe_h, R.moe_raw, s) &&
+             ok;
+        ok = ink::moe_down_accum_rows(W.down.w, W.down.type, W.dn_expert_bytes, R.ids, S.n_expert_used, T, R.moe_h,
+                                      W.dn_scale, R.moe_w, S.n_ff_exp, e, R.moe_out, R.moe_raw, s) &&
+             ok;
+    }
     if (S.capture) ok = S.rec_conv(il, 2 * kvw + e, R.moe_out, es, e, T) && ok;
     ok = ink::conv_rows(S.sconv, R.moe_out, es, nullptr, 0, W.ffn_post_conv, R.ffn_conv, es, hist, 2 * kvw + e, e, 1,
                         S.nch, T, s) &&
@@ -1816,20 +2060,25 @@ bool InkGpu::St::visit_piece(int il, int ip, int T, bool msgs_, int& nb) {
     ok = S.rms_rows(R.mixed, es, W.ffn_norm, R.mixed, es, T) && ok;
     ok = S.mm_rows(W.router, R.mixed, -1, P.logits, S.n_expert, e, T) && ok;
     ok = ink::route_rows(P.logits, W.exp_bias, S.n_expert, S.n_expert_used, S.route_scale, P.ids, P.w, T, s) && ok;
-    const int pairs = T * S.n_expert_used, nff = S.n_ff_exp;
-    ok = moe_build(P.ids, T, S.n_expert, S.n_expert_used, P.lists, s) && ok;
-    ok = S.quant(R.mixed, T, e, 0) && ok;
-    ok = moe_rows(W.gate_up.type, W.gate_up.w, W.gu_expert_bytes, P.xq[0], P.xs[0], S.planes, T, pairs, P.lists,
-                  S.n_expert, P.raw, 2 * nff, e, s) &&
-         ok;
-    ok = ink::situ_pairs(P.raw, P.ids, P.lists.pos_of, P.pe, W.gu_scale, pairs, nff, S.situ_beta, S.situ_lin_beta, P.h,
-                         s) &&
-         ok;
-    ok = act_quant(P.h, pairs, nff, S.planes, P.hq, P.hs, s) && ok;
-    ok = moe_down(W.down.type, W.down.w, W.dn_expert_bytes, P.hq, P.hs, S.planes, pairs, P.lists, S.n_expert, P.dn, e,
-                  nff, s) &&
-         ok;
-    ok = ink::combine_rows(P.dn, P.lists.pos_of, P.ids, W.dn_scale, P.w, S.n_expert_used, e, T, R.moe_out, s) && ok;
+    if (S.host[static_cast<size_t>(phys)].on) {
+        // Host-resident experts: one pass over the experts the piece touched, on the CPU, then the result up.
+        ok = S.host_experts(phys, R.mixed, P.ids, P.w, T, R.moe_out) && ok;
+    } else {
+        const int pairs = T * S.n_expert_used, nff = S.n_ff_exp;
+        ok = moe_build(P.ids, T, S.n_expert, S.n_expert_used, P.lists, s) && ok;
+        ok = S.quant(R.mixed, T, e, 0) && ok;
+        ok = moe_rows(W.gate_up.type, W.gate_up.w, W.gu_expert_bytes, P.xq[0], P.xs[0], S.planes, T, pairs, P.lists,
+                      S.n_expert, P.raw, 2 * nff, e, s) &&
+             ok;
+        ok = ink::situ_pairs(P.raw, P.ids, P.lists.pos_of, P.pe, W.gu_scale, pairs, nff, S.situ_beta, S.situ_lin_beta,
+                             P.h, s) &&
+             ok;
+        ok = act_quant(P.h, pairs, nff, S.planes, P.hq, P.hs, s) && ok;
+        ok = moe_down(W.down.type, W.down.w, W.dn_expert_bytes, P.hq, P.hs, S.planes, pairs, P.lists, S.n_expert, P.dn,
+                      e, nff, s) &&
+             ok;
+        ok = ink::combine_rows(P.dn, P.lists.pos_of, P.ids, W.dn_scale, P.w, S.n_expert_used, e, T, R.moe_out, s) && ok;
+    }
     ok = ink::conv_rows(S.sconv, R.moe_out, es, nullptr, 0, W.ffn_post_conv, R.ffn_conv, es, hist, 2 * kvw + e, e, 1,
                         S.nch, T, s) &&
          ok;
@@ -1977,6 +2226,9 @@ std::unique_ptr<InkGpu> InkGpu::open(const model::Model& m, int n_ctx, uint64_t 
 }
 
 int InkGpu::n_vocab() const { return st_->n_vocab; }
+int InkGpu::n_host_layers() const {
+    return int(std::count_if(st_->host.begin(), st_->host.end(), [](const St::HostLayer& h) { return h.on; }));
+}
 int InkGpu::n_ctx() const { return st_->n_ctx; }
 int InkGpu::n_slots() const { return st_->n_slot; }
 
