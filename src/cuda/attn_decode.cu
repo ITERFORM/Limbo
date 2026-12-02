@@ -1,3 +1,4 @@
+#include "sm61_ptx.cuh"
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/attn_decode.cu — full attention for the decode step and verify windows (T = 1..8 query rows).
 //
@@ -33,11 +34,23 @@ constexpr int kHD = 256;     // head dimension
 constexpr int kCH = kAttnChunk;
 
 __device__ __forceinline__ void cp_async16_a(void* dst, const void* src) {
+    #if __CUDA_ARCH__ >= 800
     const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+#else
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
 }
-__device__ __forceinline__ void cp_async_commit_a() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_async_wait_all_a() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_async_commit_a() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void cp_async_wait_all_a() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+}
 
 __device__ __forceinline__ float sigmoid_d(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -732,9 +745,11 @@ struct TcLay {
 };
 
 __device__ __forceinline__ void tc_mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    #if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    emul_mma_f16(c, a, b0, b1);
+#endif
 }
 __device__ __forceinline__ uint32_t tc_h2(float x0, float x1) {
     const __half2 h = __floats2half2_rn(x0, x1);
@@ -748,22 +763,33 @@ __device__ __forceinline__ void tc_split(float x0, float x1, uint32_t& hi, uint3
     lo = tc_h2(x0 - f.x, x1 - f.y);
 }
 __device__ __forceinline__ uint32_t tc_sub2(uint32_t a, uint32_t b) {
+    #if __CUDA_ARCH__ >= 800
     uint32_t r;
     asm("sub.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(a), "r"(b));
     return r;
+#else
+    const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&a)), fb = __half22float2(*reinterpret_cast<const __half2*>(&b));
+    const __half2 h = __floats2half2_rn(fa.x - fb.x, fa.y - fb.y); return *reinterpret_cast<const uint32_t*>(&h);
+#endif
 }
 __device__ __forceinline__ float tc_half(uint32_t packed, int hi) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(hi ? packed >> 16 : packed & 0xffffu)));
 }
 
 __device__ __forceinline__ void cp_async16_z(void* dst, const void* src, bool valid) {
+    #if __CUDA_ARCH__ >= 800
     const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
     const int sz = valid ? 16 : 0;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "r"(sz));
+#else
+    *reinterpret_cast<uint4*>(dst) = valid ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
 template <int N>
 __device__ __forceinline__ void cp_async_wait_n() {
+    #if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
 }
 
 // The 8 dims 8t..8t+7 of a 32-dim block as four f16 pairs (dim 8t+i, dim 8t+4+i): the k slots of the A tile follow the same order.
@@ -835,7 +861,9 @@ __global__ void __launch_bounds__(128, Q4 ? 3 : 2)
 #pragma unroll
     for (int s = 0; s < R - 1; ++s) {
         if (s < nblk) issue_stage(s);
+#if __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;\n" ::);
+#endif
     }
 
     float o[2][4][4];
@@ -853,7 +881,9 @@ __global__ void __launch_bounds__(128, Q4 ? 3 : 2)
         cp_async_wait_n<R - 2>();
         __syncthreads();
         if (kb + R - 1 < nblk) issue_stage(kb + R - 1);
+#if __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;\n" ::);
+#endif
         const uint8_t* slot = sm + (kb % R) * L::kSlot;
 
         // ---- scores of the keys 8w..8w+7 of the stage

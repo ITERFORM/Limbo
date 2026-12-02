@@ -1,3 +1,4 @@
+#include "sm61_ptx.cuh"
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/ops_rows.cu — the batched (prompt prefill) forms of ops.hpp: the same arithmetic over T rows.
 // Owner: the prefill agent. Decode kernels live in ops.cu.
@@ -327,14 +328,18 @@ __global__ void attn_prep_rows_kernel(const float* qfull, const float* kbuf, con
 // for is chosen to make that so.
 __device__ __forceinline__ void ldsm_x4_f16(uint32_t* r, const void* p) {
     const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(a));
+#if __CUDA_ARCH__ >= 800
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+    (void)a; emul_ldsm4(r[0], r[1], r[2], r[3], p);
+#endif
 }
 __device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    emul_mma_f16(c, a, b0, b1);
+#endif
 }
 __device__ __forceinline__ uint32_t pack_h2(float lo_elem, float hi_elem) {
     const __half2 h = __floats2half2_rn(lo_elem, hi_elem);
@@ -351,14 +356,14 @@ constexpr int kQP = 264;  // halves per row of the staged Q: 256 + 8, so the ldm
 // Between windows the unnormalised numerator lives in `out` and the running (max, sum) in `ml` [row][head][2]; the loop over key
 // blocks is the same one, so the windows give the bits of a single pass. flags = 3, kbase = 0 is the plain kernel.
 template <bool LO, bool PAGED>
-__global__ void __launch_bounds__(128) attention_tc_kernel(const float* q, const __half* kc, const __half* vt,
+__global__ void __launch_bounds__(64) attention_tc_kernel(const float* q, const __half* kc, const __half* vt,
                                                            const float* qfull, float* out, int pos0, int T,
                                                            int n_head, int group, int n_ctx, int vpitch, float scale,
                                                            int kbase, float* ml, int flags, const int* pt, int vpg) {
     extern __shared__ __align__(16) uint8_t smem[];
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int h = blockIdx.y, kh = h / group;
-    const int t0 = blockIdx.x * 64 + wid * 16;
+    const int t0 = blockIdx.x * 32 + wid * 16;
     if (t0 >= T) return;
     const int64_t qw = static_cast<int64_t>(n_head) * 256, kvw = static_cast<int64_t>(n_head / group) * 256;  // kvw: a K row of every KV head
     __half* sQh = reinterpret_cast<__half*>(smem) + static_cast<size_t>(wid) * 2 * 16 * kQP;
@@ -735,7 +740,7 @@ void attention_rows_window(const float* q, const __half* kwin, const __half* vwi
                            int kbase, int n_rows, int vpitch, int n_head, int n_head_kv, int hd, float scale, int flags, float* ml,
                            cudaStream_t s, bool exact, const int* pt) {
     (void)hd;  // 256
-    constexpr size_t smem = size_t(4) * 2 * 16 * kQP * sizeof(__half);
+    constexpr size_t smem = size_t(2) * 2 * 16 * kQP * sizeof(__half);
     static bool configured = false;
     if (!configured) {
         cudaFuncSetAttribute(attention_tc_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
@@ -744,10 +749,10 @@ void attention_rows_window(const float* q, const __half* kwin, const __half* vwi
         cudaFuncSetAttribute(attention_tc_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
         configured = true;
     }
-    const dim3 grid(static_cast<unsigned>((T + 63) / 64), static_cast<unsigned>(n_head));
+    const dim3 grid(static_cast<unsigned>((T + 31) / 32), static_cast<unsigned>(n_head));
     const int vpg = n_head_kv * 256 * 256;
     auto go = [&](auto lo, auto paged) {
-        attention_tc_kernel<decltype(lo)::value, decltype(paged)::value><<<grid, 128, smem, s>>>(q, kwin, vwin, qfull, out, pos0, T, n_head, n_head / n_head_kv,
+        attention_tc_kernel<decltype(lo)::value, decltype(paged)::value><<<grid, 64, smem, s>>>(q, kwin, vwin, qfull, out, pos0, T, n_head, n_head / n_head_kv,
                                                                                                n_rows, vpitch, scale, kbase, ml, flags, pt, vpg);
     };
     using T_ = std::true_type;

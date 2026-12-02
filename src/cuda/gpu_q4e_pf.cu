@@ -8,7 +8,9 @@
 // round the activations, as the other prompt passes do.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 #include <mma.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -83,6 +85,7 @@ __global__ void __launch_bounds__(256) bf16_gemm_k(const uint16_t* __restrict__ 
 template <bool LO>
 __global__ void __launch_bounds__(128) bf16_tc_gemm_k(const __nv_bfloat16* __restrict__ W, const float* __restrict__ x, int xs,
                                                       float* __restrict__ y, int ys, int n_out, int n_in, int T, int k_per) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     using namespace nvcuda;
     constexpr int BK = 32, LD = BK + 8;
     __shared__ __align__(32) __nv_bfloat16 sw[64][LD], sxh[64][LD], sxl[64][LD];
@@ -148,6 +151,9 @@ __global__ void __launch_bounds__(128) bf16_tc_gemm_k(const __nv_bfloat16* __res
         const int t = t0 + wt * 32 + r, n = n0 + wn * 32 + lane;
         if (t < T && n < n_out) out[size_t(t) * ys + n] = so[warp][r * 32 + lane];
     }
+#else
+    (void)W; (void)x; (void)xs; (void)y; (void)ys; (void)n_out; (void)n_in; (void)T; (void)k_per;
+#endif
 }
 
 __global__ void splitk_sum_k(const float* __restrict__ part, float* __restrict__ y, int ys, int n_out, int T, int splits) {
@@ -299,9 +305,20 @@ bool Gpu::Impl::ensure_q4e_pf() {
 }
 
 // y [T][n_out] = W x[t]: int8 GEMM for the quantised formats, the tiled kernel for BF16, gemm_f32 for F32.
+static bool dev_has_bf16_tc() {
+    static int ok = -1;
+    if (ok < 0) {
+        int dev = 0, maj = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess)
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        ok = maj >= 8 ? 1 : 0;
+    }
+    return ok != 0;
+}
+
 bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int n_out, int n_in, int T) {
     cudaStream_t s = stream;
-    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && !std::getenv("LIMBO_Q4E_BF16_SIMT")) {
+    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && dev_has_bf16_tc() && !std::getenv("LIMBO_Q4E_BF16_SIMT")) {
         const int splits = n_out <= 512 && n_in >= 2048 ? kSplitK : 1;
         const int k_per = (n_in / 32 + splits - 1) / splits * 32;
         const dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));

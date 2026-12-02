@@ -516,12 +516,24 @@ template <uint32_t T>
 __host__ __device__ constexpr int stage_g() { return sb_bytes(T) >= 176 ? 2 : 4; }
 
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+    #if __CUDA_ARCH__ >= 800
     const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(src));
+#else
+    *reinterpret_cast<uint32_t*>(dst) = *reinterpret_cast<const uint32_t*>(src);
+#endif
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_async_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
 template <int N>
-__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_async_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 
 template <uint32_t T, int R, int CM>
 __global__ void __launch_bounds__(256) gemv_staged_kernel(GemvArgs a) {
@@ -714,8 +726,12 @@ __global__ void __launch_bounds__(256) gemv_xs_kernel(GemvArgs a) {
                 const int c = u >> 7, q = u & 127, sb = q >> 6, e = q & 63;
                 const float* src = a.x + static_cast<int64_t>(c) * a.x_stride + static_cast<int64_t>(it) * G * 256 + q * 4;
                 float* dst = &s_x[st][c][sb * 256 + ((e & 1) * 32 + (e >> 1)) * 4];
+                #if __CUDA_ARCH__ >= 800
                 const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
                 asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+#else
+                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
             }
         }
         cp_async_commit();
@@ -727,8 +743,10 @@ __global__ void __launch_bounds__(256) gemv_xs_kernel(GemvArgs a) {
 #pragma unroll
         for (int c = 0; c < CM; ++c) acc[r][c] = 0.f;
     for (int it = 0; it < nit; ++it) {
+#if __CUDA_ARCH__ >= 800
         issue(it + 1);
         cp_async_wait<1>();
+#endif
         __syncthreads();
         const int st = it % NS;
 #pragma unroll
@@ -754,6 +772,9 @@ __global__ void __launch_bounds__(256) gemv_xs_kernel(GemvArgs a) {
             }
         }
         __syncthreads();  // the chunk is free for the copy two iterations on
+#if __CUDA_ARCH__ < 800
+        issue(it + 1);
+#endif
     }
 #pragma unroll
     for (int r = 0; r < R; ++r)

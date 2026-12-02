@@ -24,7 +24,7 @@
 # same -Wall -Wextra -Werror as the C++ side. `make test` builds the CUDA tests and runs them with the rest; a test that
 # cannot get a GPU (or enough free VRAM beside the desktop) says SKIP and exits 0. `make tools` builds gpu_forward.
 
-CUDA_ARCH_MIN     ?= 80
+CUDA_ARCH_MIN     ?= 61
 CUDA_ARCH_DEFAULT ?= 80 86 89 90 100 120
 
 _comma := ,

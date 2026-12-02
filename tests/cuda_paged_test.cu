@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <array>
 #include <vector>
 
 #include "../src/cuda/dec_ops.hpp"
@@ -128,14 +129,14 @@ void convert(int f, const Map& m, Planes* c, Planes* p, bool to_pool) {
 struct DevPlanes {
     void *k = nullptr, *v = nullptr, *ks = nullptr, *vs = nullptr;
     void upload(const Planes& p) {
-        for (auto [d, h] : {std::pair<void**, const std::vector<uint8_t>*>{&k, &p.k}, {&v, &p.v}, {&ks, &p.ks}, {&vs, &p.vs}}) {
+        for (auto [d, h] : std::array<std::pair<void**, const std::vector<uint8_t>*>, 4>{{{&k, &p.k}, {&v, &p.v}, {&ks, &p.ks}, {&vs, &p.vs}}}) {
             if (h->empty()) continue;
             cudaMalloc(d, h->size());
             cudaMemcpy(*d, h->data(), h->size(), cudaMemcpyHostToDevice);
         }
     }
     void download(Planes* p) const {
-        for (auto [d, h] : {std::pair<void* const*, std::vector<uint8_t>*>{&k, &p->k}, {&v, &p->v}, {&ks, &p->ks}, {&vs, &p->vs}})
+        for (auto [d, h] : std::array<std::pair<void* const*, std::vector<uint8_t>*>, 4>{{{&k, &p->k}, {&v, &p->v}, {&ks, &p->ks}, {&vs, &p->vs}}})
             if (*d) cudaMemcpy(h->data(), *d, h->size(), cudaMemcpyDeviceToHost);
     }
     ~DevPlanes() {
@@ -309,7 +310,7 @@ void run(int f) {
         std::snprintf(what, sizeof what, "%s: decode prep, one row in a later chunk", name);
         CHECK(decode_prep(f, m, c, p, dpt.p, &hc, &hp, 1100, 1), what);
     }
-    for (auto [pos0, T] : {std::pair<int, int>{200, 130}, {1000, 90}}) {
+    for (auto [pos0, T] : std::array<std::pair<int, int>, 2>{{{200, 130}, {1000, 90}}}) {
         Planes hc, hp;
         fresh(&hc, &hp);
         DevPlanes c, p;

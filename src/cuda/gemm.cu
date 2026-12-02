@@ -69,11 +69,22 @@ bool dispatch(int nt, uint32_t type, const Args& a, dim3 grid, cudaStream_t s) {
 }
 
 // The dense tile: 64 token rows, or 32 with three planes (the register file cannot hold 64 rows of them).
+static int dev_max_smem() {
+    static int lim = 0;
+    if (!lim) {
+        int dev = 0, v = 49152;
+        if (cudaGetDevice(&dev) == cudaSuccess)
+            cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        lim = v > 0 ? v : 49152;
+    }
+    return lim;
+}
+
 template <int MODE>
 bool dispatch_dense(int nt, uint32_t type, const Args& a, int n_out, int T, cudaStream_t s) {
-    if (nt == 3) {
+    if (nt == 3 || (nt == 2 && dev_max_smem() <= 49152)) {
         const dim3 grid(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>((T + 31) / 32));
-        return dispatch_type<3, 32, MODE>(type, a, grid, s);
+        return nt == 3 ? dispatch_type<3, 32, MODE>(type, a, grid, s) : dispatch_type<2, 32, MODE>(type, a, grid, s);
     }
     const dim3 grid(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>((T + 63) / 64));
     return nt == 1 ? dispatch_type<1, 64, MODE>(type, a, grid, s) : dispatch_type<2, 64, MODE>(type, a, grid, s);
@@ -105,11 +116,23 @@ __host__ __device__ constexpr int d_offset() {
 }
 
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+    #if __CUDA_ARCH__ >= 800
     const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+#else
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_async_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void cp_async_wait_all() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+}
 
 // The A-fragment word (columns 4t..4t+3 of the 16 of step i) and the weight scale of that step for one row,
 // from the raw super-block at rp in shared memory; mn: the group's minimum (formats with one, has_min).
@@ -499,12 +522,16 @@ __global__ void __launch_bounds__(256 / MT) moe_kernel(const Args a) {
 template <uint32_t TY, int NT, int BM, int MODE, int NBUF, int MT>
 bool launch_moe(const Args& a, dim3 grid, cudaStream_t s) {
     constexpr size_t smem = moe_smem_bytes<TY, NT, BM, MODE, NBUF>();
-    static bool configured = false;
-    if (!configured) {
+    static int configured = 0;
+    if (configured < 0) return false;
+    if (configured == 0) {
         if (cudaFuncSetAttribute(moe_kernel<TY, NT, BM, MODE, NBUF, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem)) != cudaSuccess)
+                                 static_cast<int>(smem)) != cudaSuccess) {
+            cudaGetLastError();
+            configured = -1;
             return false;
-        configured = true;
+        }
+        configured = 1;
     }
     moe_kernel<TY, NT, BM, MODE, NBUF, MT><<<grid, 256 / MT, smem, s>>>(a);
     return cudaGetLastError() == cudaSuccess;
@@ -516,8 +543,12 @@ constexpr int kDXP = 144;        // pitch in bytes of an activation row of a hal
 constexpr int kDenseSlab = 16;   // token tiles per slab
 
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+    #if __CUDA_ARCH__ >= 800
     const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(src));
+#else
+    *reinterpret_cast<uint32_t*>(dst) = *reinterpret_cast<const uint32_t*>(src);
+#endif
 }
 
 template <uint32_t TY>
@@ -741,6 +772,7 @@ __global__ void __launch_bounds__(256, 1) dense_kernel(const Args a) {
             cp_async_wait_all();
             __syncthreads();
         }
+#if __CUDA_ARCH__ >= 800
         issue_x(sb, 1, 1);
         if constexpr (WB == 2) {
             if (sb + 1 < nsb) issue_w(sb + 1, (sb + 1) & 1);
@@ -764,6 +796,26 @@ __global__ void __launch_bounds__(256, 1) dense_kernel(const Args a) {
             cp_async_commit();
         }
         compute(std::integral_constant<int, 1>{}, rp, dsc, smem + WB * kWBytes + kXBuf);
+#else
+        const uint8_t* rp[2];
+        float dsc[2];
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int r = wid * 16 + gq + hh * 8;
+            rp[hh] = wraw + r * RP + ((rlow[hh] + sb * SBB) & 15);
+            dsc[hh] = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(rp[hh] + d_offset<TY>())));
+        }
+        compute(std::integral_constant<int, 0>{}, rp, dsc, smem + WB * kWBytes);
+        __syncthreads();
+        issue_x(sb, 1, 1);
+        __syncthreads();
+        compute(std::integral_constant<int, 1>{}, rp, dsc, smem + WB * kWBytes + kXBuf);
+        __syncthreads();
+        if (sb + 1 < nsb) {
+            if constexpr (WB == 2) issue_w(sb + 1, (sb + 1) & 1);
+            issue_x(sb + 1, 0, 0);
+        }
+#endif
     }
 
     // all the loads of an accumulating product go out before the first add
@@ -795,11 +847,15 @@ __global__ void __launch_bounds__(256, 1) dense_kernel(const Args a) {
 template <uint32_t TY, int NT, int BM, int MODE>
 bool launch_dense(const Args& a, int T, int n_out, cudaStream_t s) {
     constexpr size_t smem = dn_smem<TY, NT, BM>();
-    static bool configured = false;
-    if (!configured) {
-        if (cudaFuncSetAttribute(dense_kernel<TY, NT, BM, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) != cudaSuccess)
+    static int configured = 0;
+    if (configured < 0) return false;
+    if (configured == 0) {
+        if (cudaFuncSetAttribute(dense_kernel<TY, NT, BM, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) != cudaSuccess) {
+            cudaGetLastError();
+            configured = -1;
             return false;
-        configured = true;
+        }
+        configured = 1;
     }
     const unsigned grid = static_cast<unsigned>(((n_out + 127) / 128) * ((T + BM - 1) / BM));
     dense_kernel<TY, NT, BM, MODE><<<grid, 256, smem, s>>>(a);
@@ -829,6 +885,7 @@ bool dispatch_dn(uint32_t type, const Args& a, int T, int n_out, cudaStream_t s)
 // Whether the fragment kernel can take this expert stack: an i-quant with 16-byte aligned rows (IQ2_S), or any
 // row alignment (IQ3_S's window is wide enough), and K a multiple of 256.
 bool moe_fast_ok(uint32_t type, const Args& a) {
+    if (dev_max_smem() <= 49152) return false;
     if (a.K % 256 != 0 || a.expert_bytes % 16 != 0) return false;
     if (a.eptr && ((reinterpret_cast<uintptr_t>(a.W0) | reinterpret_cast<uintptr_t>(a.W1)) % 16) != 0) return false;
     if (type == kIQ2_S) return g_sel2_ok;
@@ -1251,7 +1308,7 @@ bool gemm(uint32_t type, const void* W, const int8_t* xq, const float* xs, int n
     a.xsum = xsum;
     if (nt < 1 || nt > 3) return false;
     // the fragment kernel for the formats it decodes (IQ3_S at 1024 rows: 1.7x the shared-tile kernel)
-    if (n_in % 256 == 0 && g_pf_frag && frag_type(type) && (!gemm_needs_sums(type) || xsum)) {
+    if (n_in % 256 == 0 && g_pf_frag && dev_max_smem() > 49152 && frag_type(type) && (!gemm_needs_sums(type) || xsum)) {
         const int bm = nt == 3 ? 32 : 64;
         const dim3 grid(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>((T + bm - 1) / bm));
         if (nt == 1) return accumulate ? dispatch_frag<64, kAcc, 1, 2>(nt, type, a, grid, s) : dispatch_frag<64, kStore, 1, 2>(nt, type, a, grid, s);
@@ -1260,7 +1317,7 @@ bool gemm(uint32_t type, const void* W, const int8_t* xq, const float* xs, int n
     }
     if (mmq::ext_group(type)) {
         if (gemm_needs_sums(type) && !xsum) return false;
-        const int bm = nt == 3 ? 32 : 64;
+        const int bm = (nt == 3 || (nt == 2 && dev_max_smem() <= 49152)) ? 32 : 64;
         const dim3 grid(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>((T + bm - 1) / bm));
         return ext_launch(type, a, nt, bm, accumulate ? kAcc : kStore, grid, s);
     }

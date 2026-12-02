@@ -192,7 +192,11 @@ __global__ void q4e_wait_kernel(const uint32_t* flag, const uint32_t* abort_f, u
                 r = 0;
                 break;
             }
+#if __CUDA_ARCH__ >= 700
             __nanosleep(100);
+#else
+            for (int _s = 0; _s < 32; ++_s) asm volatile("");
+#endif
         }
         ok = r;
     }
@@ -944,7 +948,7 @@ void Gpu::Impl::q4e_fill_loop() {
     Q4e& qq = q;
     // Unpinned at a lower priority: the scheduler places it beside the lane instead of a fixed cpu it may then wait on.
     q4e_unpin_this_thread();
-    (void)nice(10);
+    if (nice(10) == -1) {}
     while (!qq.fill_stop.load(std::memory_order_acquire)) {
         const uint32_t h = qq.fill_head.load(std::memory_order_relaxed);
         if (h == qq.fill_tail.load(std::memory_order_acquire)) {

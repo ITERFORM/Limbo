@@ -20,7 +20,7 @@ check() { if eval "$1"; then ok "$2"; else bad "$2   ($1)"; fi; }
 # The environment of whoever runs this must not leak into it.
 unset CUDA_HOME CUDA_PATH NVCC NVCCFLAGS CUDA_ARCH CUDA_ARCH_MIN CUDA_ARCH_DEFAULT CUDA_PREFIXES
 
-ALL_SM="75 80 86 87 88 89 90 100 110 103 120 121 107"
+ALL_SM="61 70 75 80 86 87 88 89 90 100 110 103 120 121 107"
 mknvcc() {   # DIR RELEASE [SM...]: a compiler that only says what it is
     mkdir -p "$1"
     sm=${3:-$ALL_SM}
@@ -79,13 +79,17 @@ NV=n124; SMI="12.0"; f=$(flags); i=$(info)
 check "! has f 'code=sm_120' && has f 'code=compute_90'" "12.0 under nvcc 12.4: no sm_120, PTX from sm_90"
 check "has i 'sm_120 is newer than nvcc 12.4' && has i 'PTX for compute_90'" "12.0 under nvcc 12.4: the build says so"
 
-echo "== a GPU below the kernels' floor (cp.async, mma.m16n8k16: sm_80)"
-NV=n134; SMI="7.5"; i=$(info); out=$(mk cuda); rc=$?
-check "has i 'limbo cuda: off' && has i 'sm_75' && has i 'below sm_80'" "7.5 alone: off, and why"
-check "[ $rc -ne 0 ] && has out 'below sm_80'" "7.5 alone: make cuda fails with the reason, not 'no rule'"
-SMI=$(printf '7.5\n8.9'); f=$(flags); i=$(info)
-check "has f 'code=sm_89' && ! has f 'sm_75'" "7.5 beside 8.9: only 8.9 is built"
-check "has i 'ignoring sm_75'" "7.5 beside 8.9: the ignored GPU is named"
+echo "== a GPU below the kernels' floor (sm_61)"
+NV=n134; SMI="5.2"; i=$(info); out=$(mk cuda); rc=$?
+check "has i 'limbo cuda: off' && has i 'sm_52' && has i 'below sm_61'" "5.2 alone: off, and why"
+check "[ $rc -ne 0 ] && has out 'below sm_61'" "5.2 alone: make cuda fails with the reason, not 'no rule'"
+SMI=$(printf '5.2\n8.9'); f=$(flags); i=$(info)
+check "has f 'code=sm_89' && ! has f 'sm_52'" "5.2 beside 8.9: only 8.9 is built"
+check "has i 'ignoring sm_52'" "5.2 beside 8.9: the ignored GPU is named"
+SMI="6.1"; f=$(flags); i=$(info)
+check "has f 'code=sm_61' && has f 'code=compute_61'" "6.1 (Pascal): SASS and PTX for sm_61"
+SMI="7.5"; f=$(flags); i=$(info)
+check "has f 'code=sm_75' && has f 'code=compute_75'" "7.5 (Turing): SASS and PTX for sm_75"
 
 echo "== no GPU visible (a CI box, a container)"
 SMI=""; f=$(flags); i=$(info)
@@ -103,8 +107,8 @@ check "has f 'code=sm_86' && has f 'code=compute_86' && ! has f 'sm_89'" "CUDA_A
 check "has i '(CUDA_ARCH)'" "CUDA_ARCH=86: cuda-info names the source"
 f=$(flags CUDA_ARCH='sm_90 8.9')
 check "has f 'code=sm_89' && has f 'code=sm_90' && has f 'code=compute_90'" "CUDA_ARCH='sm_90 8.9': sm_ and dotted forms are read"
-i=$(info CUDA_ARCH=75)
-check "has i 'limbo cuda: off' && has i 'sm_75' && has i 'below sm_80'" "CUDA_ARCH=75: below the floor"
+i=$(info CUDA_ARCH=52)
+check "has i 'limbo cuda: off' && has i 'sm_52' && has i 'below sm_61'" "CUDA_ARCH=52: below the floor"
 i=$(info CUDA_ARCH=abc)
 check "has i 'limbo cuda: off' && has i 'abc' && has i 'not a compute capability'" "CUDA_ARCH=abc: refused, and named"
 SMI=""; i=$(info CUDA_ARCH=native)
