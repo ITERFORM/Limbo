@@ -1,3 +1,4 @@
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/ink_host_moe.cpp — Inkling-2's routed experts on the CPU (include/limbo/ink_host_moe.hpp).
 //
 // The work is three passes over what the router picked, each split into tasks a small persistent pool runs:

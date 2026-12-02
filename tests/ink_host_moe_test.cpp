@@ -1,3 +1,4 @@
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/ink_host_moe_test.cpp — Inkling-2's routed experts on the CPU (src/ink_host_moe.cpp), against a double-precision
 // reference built from independently decoded weights.
 //

@@ -1,3 +1,4 @@
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_ink_host_test.cu — host-resident experts (src/ink_host_moe.cpp) against the all-resident pass.
 //
 // A file bigger than the card keeps the routed experts of some layers in the model's own mapping and computes them on the CPU.
