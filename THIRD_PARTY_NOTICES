@@ -16,14 +16,19 @@ ITERFORM banner, because a banner there would claim a copyright that is not ITER
 
 ## ggml — MIT
 
-`src/ggml_grids.cpp` contains four tables copied verbatim from ggml:
+`src/ggml_grids.cpp` and `src/ggml_grids_ext.cpp` contain nine tables copied verbatim from ggml:
 
-| table | where it came from | why |
-|---|---|---|
-| `kmask_iq2xs[8]` | `ggml/src/ggml-common.h` | the per-lane sign mask shared by IQ2_S and IQ3_S |
-| `iq2s_grid[1024]` | `ggml/src/ggml-common.h` | the IQ2_S codebook |
-| `iq3s_grid[512]` | `ggml/src/ggml-common.h` | the IQ3_S codebook |
-| `kvalues_iq4nl[16]` | `ggml/src/ggml-common.h` | the IQ4_NL/IQ4_XS value table |
+| file | table | where it came from | why |
+|---|---|---|---|
+| `src/ggml_grids.cpp` | `kmask_iq2xs[8]` | `ggml/src/ggml-common.h` | the per-lane sign mask shared by IQ2_S and IQ3_S |
+| `src/ggml_grids.cpp` | `iq2s_grid[1024]` | `ggml/src/ggml-common.h` | the IQ2_S codebook |
+| `src/ggml_grids.cpp` | `iq3s_grid[512]` | `ggml/src/ggml-common.h` | the IQ3_S codebook |
+| `src/ggml_grids.cpp` | `kvalues_iq4nl[16]` | `ggml/src/ggml-common.h` | the IQ4_NL/IQ4_XS value table |
+| `src/ggml_grids_ext.cpp` | `ksigns_iq2xs[128]` | `ggml/src/ggml-common.h` | the sign table the IQ2 and IQ3 quantisers index |
+| `src/ggml_grids_ext.cpp` | `iq2xxs_grid[256]` | `ggml/src/ggml-common.h` | the IQ2_XXS codebook |
+| `src/ggml_grids_ext.cpp` | `iq2xs_grid[512]` | `ggml/src/ggml-common.h` | the IQ2_XS codebook |
+| `src/ggml_grids_ext.cpp` | `iq3xxs_grid[256]` | `ggml/src/ggml-common.h` | the IQ3_XXS codebook |
+| `src/ggml_grids_ext.cpp` | `iq1s_grid[2048]` | `ggml/src/ggml-common.h` | the IQ1_S and IQ1_M codebook |
 
 A codebook grid is an interoperability fact, not expression: it must match the quantiser's grid bit for
 bit or the weights decode to the wrong numbers. CLEANROOM.md §4 allows exactly this, under the MIT
