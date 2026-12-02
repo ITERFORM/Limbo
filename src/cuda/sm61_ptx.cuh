@@ -2,6 +2,8 @@
 // src/cuda/sm61_ptx.cuh — stand-ins for ldmatrix, mma.m16n8k16 (f16 inputs, f32 accumulate) and the int8 mma, written with
 // warp shuffles and __dp4a, for the kernels that are built for __CUDA_ARCH__ < 800 (Pascal, Volta, Turing). On sm_80+ the kernels
 // use the instructions themselves and none of this is called.
+// Provenance, as the contributor of these stand-ins states it (PR #1): written from scratch directly from NVIDIA's public PTX ISA
+// fragment-layout specification using standard CUDA __shfl_sync, __dp4a, __half22float2 and fmaf intrinsics.
 #pragma once
 #include <cuda_fp16.h>
 #include <cstdint>
