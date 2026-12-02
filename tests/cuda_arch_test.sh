@@ -104,11 +104,11 @@ check "has i '(CUDA_ARCH)'" "CUDA_ARCH=86: cuda-info names the source"
 f=$(flags CUDA_ARCH='sm_90 8.9')
 check "has f 'code=sm_89' && has f 'code=sm_90' && has f 'code=compute_90'" "CUDA_ARCH='sm_90 8.9': sm_ and dotted forms are read"
 i=$(info CUDA_ARCH=75)
-check "has i 'off' && has i 'sm_75' && has i 'below sm_80'" "CUDA_ARCH=75: below the floor"
+check "has i 'limbo cuda: off' && has i 'sm_75' && has i 'below sm_80'" "CUDA_ARCH=75: below the floor"
 i=$(info CUDA_ARCH=abc)
-check "has i 'off' && has i 'abc' && has i 'not a compute capability'" "CUDA_ARCH=abc: refused, and named"
+check "has i 'limbo cuda: off' && has i 'abc' && has i 'not a compute capability'" "CUDA_ARCH=abc: refused, and named"
 SMI=""; i=$(info CUDA_ARCH=native)
-check "has i 'off' && has i 'CUDA_ARCH=native' && has i 'no GPU'" "CUDA_ARCH=native with no GPU: off"
+check "has i 'limbo cuda: off' && has i 'CUDA_ARCH=native' && has i 'no GPU'" "CUDA_ARCH=native with no GPU: off"
 SMI="8.6"; f=$(flags CUDA_ARCH=native)
 check "has f 'code=sm_86' && ! has f 'sm_89'" "CUDA_ARCH=native: the GPU that is there"
 SMI="7.5"; f=$(flags CUDA_ARCH=all)
@@ -118,7 +118,7 @@ check "has f 'code=sm_75'" "CUDA_ARCH_MIN=75: the floor is a knob, for whoever p
 
 echo "== the compiler's own release"
 NV=n118; SMI="8.9"; i=$(info); out=$(mk cuda); rc=$?
-check "has i 'off' && has i 'older than 12.0' && has i 'C++20'" "nvcc 11.8: off, and why"
+check "has i 'limbo cuda: off' && has i 'older than 12.0' && has i 'C++20'" "nvcc 11.8: off, and why"
 check "[ $rc -ne 0 ] && has out 'older than 12.0'" "nvcc 11.8: make cuda says so"
 NV=n120; f=$(flags)
 check "has f 'code=sm_89'" "nvcc 12.0 is the oldest that builds"
@@ -126,7 +126,7 @@ check "has f 'code=sm_89'" "nvcc 12.0 is the oldest that builds"
 echo "== NVCCFLAGS replaces all of it"
 NV=n134; SMI="7.5"; f=$(flags NVCCFLAGS='-O1 -arch=sm_61'); i=$(info NVCCFLAGS='-O1 -arch=sm_61')
 check "has f ' -O1 -arch=sm_61' && ! has f 'gencode'" "NVCCFLAGS: exactly the flags given"
-check "! has i 'off' && has i 'NVCCFLAGS is set'" "NVCCFLAGS: the architecture checks are the caller's now, and cuda-info says so"
+check "! has i 'limbo cuda: off' && has i 'NVCCFLAGS is set'" "NVCCFLAGS: the architecture checks are the caller's now, and cuda-info says so"
 
 echo "== finding nvcc"
 mknvcc "$T/home/bin" 12.8
@@ -143,7 +143,7 @@ check "has i 'nvcc 12.6 at $T/prefix/bin/nvcc'" "CUDA_PREFIXES is searched when 
 i=$(mk cuda-info CUDA_PREFIXES="$T/prefix" NVCC="$T/explicit/nvcc")
 check "has i 'nvcc 12.2 at $T/explicit/nvcc'" "NVCC=... beats everything"
 i=$(mk cuda-info); out=$(mk cuda); rc=$?
-check "has i 'off' && has i 'no nvcc' && has i 'CUDA_HOME'" "no nvcc anywhere: off, and where it looked"
+check "has i 'limbo cuda: off' && has i 'no nvcc' && has i 'CUDA_HOME'" "no nvcc anywhere: off, and where it looked"
 check "[ $rc -ne 0 ] && has out 'no nvcc'" "no nvcc anywhere: make cuda says so"
 
 echo "== a changed architecture rebuilds"
