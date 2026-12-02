@@ -421,6 +421,221 @@ void test_pair(const Pair& p) {
     cudaFree(d_out);
 }
 
+// ---- expert placement: a layer split between the card and the host (docs/inkling2.md) -------------------------------------
+// The card holds the resident experts in a compact stack; place_remap sends every pair of the router's choice either to its slot
+// (weight kept) or, for an expert that lives on the host, to some resident slot under weight exactly 0. The claim: the card's sum
+// through the compact stack and the remapped pairs is the SAME BITS as the sum through the full stack with the host pairs' weights
+// zeroed -- 0 x finite adds nothing -- so the host's share (HostMoe with on_card) completes the layer and nothing is double-counted.
+void test_place() {
+    const Type gu_t = Type::IQ2_XXS, dn_t = Type::Q2_0;
+    const uint32_t gu_type = static_cast<uint32_t>(gu_t), dn_type = static_cast<uint32_t>(dn_t);
+    const int NE = 32, NU = 8, E = 512, F = 320, ROWS = 3;
+    const uint64_t gu_row = limbo::type_bytes(gu_type, E), gu_exp = uint64_t(2 * F) * gu_row;
+    const uint64_t dn_row = limbo::type_bytes(dn_type, F), dn_exp = uint64_t(E) * dn_row;
+    const std::vector<uint8_t> gu = make_stack(gu_type, uint64_t(NE) * 2 * F, gu_row, 777);
+    const std::vector<uint8_t> dn = make_stack(dn_type, uint64_t(NE) * E, dn_row, 778);
+    std::vector<float> gu_scale(NE), dn_scale(NE);
+    {
+        Rng r(779);
+        for (float& v : gu_scale) v = 0.5f + r.uni();
+        for (float& v : dn_scale) v = 0.5f + r.uni();
+    }
+    // resident: every expert whose id is not a multiple of 3 (so slots are not the ids); host: the others
+    std::vector<int> resident;
+    std::vector<int32_t> slot_of(NE, -1);
+    for (int e = 0; e < NE; ++e)
+        if (e % 3 != 0) {
+            slot_of[e] = static_cast<int32_t>(resident.size());
+            resident.push_back(e);
+        }
+    const int NS = static_cast<int>(resident.size());
+    std::vector<uint8_t> cgu, cdn;
+    std::vector<float> cgs, cds;
+    for (int e : resident) {
+        cgu.insert(cgu.end(), gu.begin() + std::ptrdiff_t(uint64_t(e) * gu_exp), gu.begin() + std::ptrdiff_t(uint64_t(e + 1) * gu_exp));
+        cdn.insert(cdn.end(), dn.begin() + std::ptrdiff_t(uint64_t(e) * dn_exp), dn.begin() + std::ptrdiff_t(uint64_t(e + 1) * dn_exp));
+        cgs.push_back(gu_scale[size_t(e)]);
+        cds.push_back(dn_scale[size_t(e)]);
+    }
+    // ROWS tokens' routing: distinct ids per token, host and resident mixed (row 0 all host but one, row 2 all resident)
+    std::vector<int32_t> ids = {0, 1, 3, 4, 6, 7, 9, 10,   //
+                                0, 3, 6, 9, 12, 15, 18, 20, //
+                                1, 2, 4, 5, 7, 8, 10, 11};
+    std::vector<float> w(size_t(ROWS) * NU);
+    {
+        Rng r(780);
+        for (float& v : w) v = 0.05f + 0.2f * r.uni();
+    }
+    std::vector<float> w_masked = w;   // the host pairs' weights zeroed: the reference for the card's share
+    for (size_t i = 0; i < w.size(); ++i)
+        if (slot_of[size_t(ids[i])] < 0) w_masked[i] = 0.0f;
+    const std::vector<float> x = make_x(E * ROWS, 781, 1.0f);
+
+    float *d_x = nullptr, *d_gs = nullptr, *d_ds = nullptr, *d_cgs = nullptr, *d_cds = nullptr, *d_w = nullptr, *d_wm = nullptr, *d_wg = nullptr;
+    float *d_h = nullptr, *d_raw = nullptr, *d_out = nullptr;
+    void *d_gu = nullptr, *d_dn = nullptr, *d_cgu = nullptr, *d_cdn = nullptr;
+    int32_t *d_ids = nullptr, *d_idg = nullptr, *d_slot = nullptr;
+    CUDA_OK(cudaMalloc(&d_x, sizeof(float) * x.size()));
+    CUDA_OK(cudaMalloc(&d_gu, gu.size()));
+    CUDA_OK(cudaMalloc(&d_dn, dn.size()));
+    CUDA_OK(cudaMalloc(&d_cgu, cgu.size()));
+    CUDA_OK(cudaMalloc(&d_cdn, cdn.size()));
+    CUDA_OK(cudaMalloc(&d_gs, sizeof(float) * NE));
+    CUDA_OK(cudaMalloc(&d_ds, sizeof(float) * NE));
+    CUDA_OK(cudaMalloc(&d_cgs, sizeof(float) * size_t(NS)));
+    CUDA_OK(cudaMalloc(&d_cds, sizeof(float) * size_t(NS)));
+    CUDA_OK(cudaMalloc(&d_ids, sizeof(int32_t) * ids.size()));
+    CUDA_OK(cudaMalloc(&d_idg, sizeof(int32_t) * ids.size()));
+    CUDA_OK(cudaMalloc(&d_slot, sizeof(int32_t) * NE));
+    CUDA_OK(cudaMalloc(&d_w, sizeof(float) * w.size()));
+    CUDA_OK(cudaMalloc(&d_wm, sizeof(float) * w.size()));
+    CUDA_OK(cudaMalloc(&d_wg, sizeof(float) * w.size()));
+    CUDA_OK(cudaMalloc(&d_h, sizeof(float) * size_t(ROWS) * NU * F));
+    CUDA_OK(cudaMalloc(&d_raw, sizeof(float) * size_t(ROWS) * ink::moe_scratch_floats(NU, F, E)));
+    CUDA_OK(cudaMalloc(&d_out, sizeof(float) * size_t(ROWS) * E));
+    CUDA_OK(cudaMemcpy(d_x, x.data(), sizeof(float) * x.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_gu, gu.data(), gu.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_dn, dn.data(), dn.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_cgu, cgu.data(), cgu.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_cdn, cdn.data(), cdn.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_gs, gu_scale.data(), sizeof(float) * NE, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_ds, dn_scale.data(), sizeof(float) * NE, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_cgs, cgs.data(), sizeof(float) * size_t(NS), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_cds, cds.data(), sizeof(float) * size_t(NS), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_ids, ids.data(), sizeof(int32_t) * ids.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_slot, slot_of.data(), sizeof(int32_t) * NE, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_w, w.data(), sizeof(float) * w.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_wm, w_masked.data(), sizeof(float) * w.size(), cudaMemcpyHostToDevice));
+
+    // ---- the remap itself ----
+    CHECK(ink::place_remap(d_ids, d_w, d_slot, NS, int(ids.size()), d_idg, d_wg, nullptr), "place_remap: launches");
+    CUDA_OK(cudaDeviceSynchronize());
+    std::vector<int32_t> idg(ids.size());
+    std::vector<float> wg(ids.size());
+    CUDA_OK(cudaMemcpy(idg.data(), d_idg, sizeof(int32_t) * idg.size(), cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(wg.data(), d_wg, sizeof(float) * wg.size(), cudaMemcpyDeviceToHost));
+    bool slots_ok = true, kept_ok = true, zero_ok = true;
+    int n_host_pairs = 0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const int s = slot_of[size_t(ids[i])];
+        slots_ok = slots_ok && idg[i] >= 0 && idg[i] < NS;
+        if (s >= 0) {
+            kept_ok = kept_ok && idg[i] == s && std::memcmp(&wg[i], &w[i], sizeof(float)) == 0;
+        } else {
+            ++n_host_pairs;
+            uint32_t bits = 1;
+            std::memcpy(&bits, &wg[i], sizeof bits);
+            zero_ok = zero_ok && bits == 0u;
+        }
+    }
+    CHECK(n_host_pairs > 0 && n_host_pairs < int(ids.size()), "place_remap: the routing mixes host and resident pairs");
+    CHECK(slots_ok, "place_remap: every remapped id is a resident slot");
+    CHECK(kept_ok, "place_remap: a resident pair keeps its weight (the bits) under its slot");
+    CHECK(zero_ok, "place_remap: a host pair carries weight exactly +0");
+
+    // ---- the card's share: compact stack + remapped pairs == full stack + zeroed host weights, the bits ----
+    std::vector<float> ref(size_t(ROWS) * E), got(size_t(ROWS) * E);
+    const auto fetch = [&](std::vector<float>& v) { CUDA_OK(cudaMemcpy(v.data(), d_out, sizeof(float) * v.size(), cudaMemcpyDeviceToHost)); };
+    for (int row = 0; row < ROWS; ++row) {   // single-token entry points, one token at a time
+        const size_t o = size_t(row) * NU;
+        CHECK(ink::moe_gate_up_situ(d_gu, gu_type, gu_exp, d_ids + o, NU, d_x + size_t(row) * E, d_gs, F, E, kBeta, kLb, d_h, d_raw, nullptr) &&
+                  ink::moe_down_accum(d_dn, dn_type, dn_exp, d_ids + o, NU, d_h, d_ds, d_wm + o, F, E, d_out + size_t(row) * E, d_raw, nullptr),
+              "split decode: the full-stack reference launches");
+    }
+    CUDA_OK(cudaDeviceSynchronize());
+    fetch(ref);
+    for (int row = 0; row < ROWS; ++row) {
+        const size_t o = size_t(row) * NU;
+        CHECK(ink::moe_gate_up_situ(d_cgu, gu_type, gu_exp, d_idg + o, NU, d_x + size_t(row) * E, d_cgs, F, E, kBeta, kLb, d_h, d_raw, nullptr) &&
+                  ink::moe_down_accum(d_cdn, dn_type, dn_exp, d_idg + o, NU, d_h, d_cds, d_wg + o, F, E, d_out + size_t(row) * E, d_raw, nullptr),
+              "split decode: the compact-stack pass launches");
+    }
+    CUDA_OK(cudaDeviceSynchronize());
+    fetch(got);
+    bool finite = true;
+    for (float v : got) finite = finite && std::isfinite(v);
+    CHECK(finite, "split decode: the card's share is finite (a host pair under weight 0 cannot make a NaN)");
+    CHECK(std::memcmp(ref.data(), got.data(), sizeof(float) * ref.size()) == 0,
+          "split decode: the compact stack through the remap gives the full stack's bits with the host weights zeroed");
+
+    // the batched entry points (step_rows' path): the same equality over all ROWS rows at once
+    std::fill(ref.begin(), ref.end(), 0.0f);
+    CHECK(ink::moe_gate_up_situ_rows(d_gu, gu_type, gu_exp, d_ids, NU, d_x, ROWS, d_gs, F, E, kBeta, kLb, d_h, d_raw, nullptr) &&
+              ink::moe_down_accum_rows(d_dn, dn_type, dn_exp, d_ids, NU, ROWS, d_h, d_ds, d_wm, F, E, d_out, d_raw, nullptr),
+          "split rows: the full-stack reference launches");
+    CUDA_OK(cudaDeviceSynchronize());
+    fetch(ref);
+    CHECK(ink::moe_gate_up_situ_rows(d_cgu, gu_type, gu_exp, d_idg, NU, d_x, ROWS, d_cgs, F, E, kBeta, kLb, d_h, d_raw, nullptr) &&
+              ink::moe_down_accum_rows(d_cdn, dn_type, dn_exp, d_idg, NU, ROWS, d_h, d_cds, d_wg, F, E, d_out, d_raw, nullptr),
+          "split rows: the compact-stack pass launches");
+    CUDA_OK(cudaDeviceSynchronize());
+    fetch(got);
+    CHECK(std::memcmp(ref.data(), got.data(), sizeof(float) * ref.size()) == 0,
+          "split rows: the compact stack through the remap gives the full stack's bits with the host weights zeroed");
+
+    cudaFree(d_x); cudaFree(d_gu); cudaFree(d_dn); cudaFree(d_cgu); cudaFree(d_cdn); cudaFree(d_gs); cudaFree(d_ds);
+    cudaFree(d_cgs); cudaFree(d_cds); cudaFree(d_ids); cudaFree(d_idg); cudaFree(d_slot); cudaFree(d_w); cudaFree(d_wm);
+    cudaFree(d_wg); cudaFree(d_h); cudaFree(d_raw); cudaFree(d_out);
+}
+
+// count_experts is the routing profile's device side (atomics, many pairs on one expert); add_into adds the host's share.
+void test_count_add() {
+    const int NE = 128, N = 20000;
+    std::vector<int32_t> ids(N);
+    std::vector<uint32_t> want(NE, 0);
+    {
+        Rng r(900);
+        for (int i = 0; i < N; ++i) {
+            // skewed: a quarter of the pairs land on expert 5, so many threads of one block hit the same counter
+            ids[size_t(i)] = (i % 4 == 0) ? 5 : static_cast<int32_t>(r.uni() * float(NE)) % NE;
+            ++want[size_t(ids[size_t(i)])];
+        }
+    }
+    int32_t* d_ids = nullptr;
+    uint32_t* d_counts = nullptr;
+    CUDA_OK(cudaMalloc(&d_ids, sizeof(int32_t) * ids.size()));
+    CUDA_OK(cudaMalloc(&d_counts, sizeof(uint32_t) * NE));
+    CUDA_OK(cudaMemcpy(d_ids, ids.data(), sizeof(int32_t) * ids.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemset(d_counts, 0, sizeof(uint32_t) * NE));
+    CHECK(ink::count_experts(d_ids, N, d_counts, nullptr), "count_experts: launches");
+    CHECK(ink::count_experts(d_ids, N, d_counts, nullptr), "count_experts: launches again (it accumulates)");
+    CUDA_OK(cudaDeviceSynchronize());
+    std::vector<uint32_t> got(NE);
+    CUDA_OK(cudaMemcpy(got.data(), d_counts, sizeof(uint32_t) * NE, cudaMemcpyDeviceToHost));
+    bool same = true;
+    for (int e = 0; e < NE; ++e) same = same && got[size_t(e)] == 2 * want[size_t(e)];
+    CHECK(same, "count_experts: the histogram is exact over two accumulated launches");
+    cudaFree(d_ids);
+    cudaFree(d_counts);
+
+    const size_t n = 100003;   // not a multiple of the block
+    std::vector<float> a(n), b(n);
+    {
+        Rng r(901);
+        for (size_t i = 0; i < n; ++i) {
+            a[i] = r.sym();
+            b[i] = r.sym();
+        }
+    }
+    float *d_a = nullptr, *d_b = nullptr;
+    CUDA_OK(cudaMalloc(&d_a, sizeof(float) * n));
+    CUDA_OK(cudaMalloc(&d_b, sizeof(float) * n));
+    CUDA_OK(cudaMemcpy(d_a, a.data(), sizeof(float) * n, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_b, b.data(), sizeof(float) * n, cudaMemcpyHostToDevice));
+    CHECK(ink::add_into(d_a, d_b, n, nullptr), "add_into: launches");
+    CUDA_OK(cudaDeviceSynchronize());
+    std::vector<float> got_a(n);
+    CUDA_OK(cudaMemcpy(got_a.data(), d_a, sizeof(float) * n, cudaMemcpyDeviceToHost));
+    bool exact = true;
+    for (size_t i = 0; i < n; ++i) {
+        const float s = a[i] + b[i];
+        exact = exact && std::memcmp(&s, &got_a[i], sizeof(float)) == 0;
+    }
+    CHECK(exact, "add_into: dst += src, bit for bit, over a length that is not a multiple of the block");
+    cudaFree(d_a);
+    cudaFree(d_b);
+}
+
 }  // namespace
 
 int main() {
@@ -444,6 +659,8 @@ int main() {
         {Type::IQ1_S, Type::Q2_0, 2304, 1152, 128, 0.02f, "IQ1_S/Q2_0 real"},
     };
     for (const Pair& p : pairs) test_pair(p);
+    test_place();
+    test_count_add();
 
     return limbo::test::finish("cuda_ink_moe");
 }

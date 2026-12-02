@@ -245,8 +245,16 @@ uint64_t HostMoe::expert_bytes(const Shape& s, uint32_t gu_type, uint32_t dn_typ
     return type_bytes(gu_type, uint64_t(s.n_embd)) * uint64_t(2 * s.n_ff) + type_bytes(dn_type, uint64_t(s.n_ff)) * uint64_t(s.n_embd);
 }
 
+int HostMoe::host_pairs(const int32_t* ids, int n_pairs, const uint8_t* on_card, int n_expert) {
+    if (!on_card) return n_pairs;
+    int n = 0;
+    for (int p = 0; p < n_pairs; ++p)
+        if (ids[p] < 0 || ids[p] >= n_expert || !on_card[ids[p]]) ++n;   // a bad id is run() 's to refuse, so it counts
+    return n;
+}
+
 bool HostMoe::run(const Shape& s, const LayerExperts& L, const float* x, int x_stride, const int32_t* ids, const float* w, int T,
-                  float* out, std::string* err) {
+                  float* out, std::string* err, const uint8_t* on_card) {
     const auto fail = [&](const std::string& msg) {
         if (err) *err = "HostMoe: " + msg;
         return false;
@@ -262,24 +270,34 @@ bool HostMoe::run(const Shape& s, const LayerExperts& L, const float* x, int x_s
     if (gu_row == 0 || dn_row == 0) return fail("a row is not a whole number of blocks");
     const uint64_t gu_exp = uint64_t(2 * nf) * gu_row, dn_exp = uint64_t(ne) * dn_row;
 
-    // Group the (token, slot) pairs by expert, stably: slot_of[pair] is the pair's place in the grouped order.
-    const int pairs = T * nu;
+    // Group the (token, slot) pairs by expert, stably: slot_of[pair] is the pair's place in the grouped order, -1 for a pair
+    // the card computes (on_card). `pairs` counts the host's own, so the scratch and the passes below see only those.
+    const int all_pairs = T * nu;
+    const auto mine = [&](int p) { return !on_card || !on_card[ids[p]]; };
     P.count.assign(size_t(nx), 0);
-    for (int p = 0; p < pairs; ++p) {
+    int pairs = 0;
+    for (int p = 0; p < all_pairs; ++p) {
         if (ids[p] < 0 || ids[p] >= nx) return fail("expert id " + std::to_string(ids[p]) + " outside [0, " + std::to_string(nx) + ")");
+        if (!mine(p)) continue;
         ++P.count[size_t(ids[p])];
+        ++pairs;
     }
     P.start.assign(size_t(nx) + 1, 0);
     for (int e = 0; e < nx; ++e) P.start[size_t(e) + 1] = P.start[size_t(e)] + P.count[size_t(e)];
     P.order.assign(size_t(pairs), 0);
-    P.slot_of.assign(size_t(pairs), 0);
+    P.slot_of.assign(size_t(all_pairs), -1);
     {
         std::vector<int32_t> fill(P.start.begin(), P.start.end() - 1);
-        for (int p = 0; p < pairs; ++p) {
+        for (int p = 0; p < all_pairs; ++p) {
+            if (!mine(p)) continue;
             const int slot = fill[size_t(ids[p])]++;
             P.order[size_t(slot)] = p;
             P.slot_of[size_t(p)] = slot;
         }
+    }
+    if (pairs == 0) {   // every expert this batch chose is on the card: nothing here, and the sum is zero
+        std::fill(out, out + size_t(T) * size_t(ne), 0.0f);
+        return true;
     }
     P.raw.resize(size_t(pairs) * size_t(2 * nf));
     P.h.resize(size_t(pairs) * size_t(nf));
@@ -361,6 +379,7 @@ bool HostMoe::run(const Shape& s, const LayerExperts& L, const float* x, int x_s
                 float acc = 0.0f;
                 for (int k = 0; k < nu; ++k) {
                     const int p = t * nu + k;
+                    if (P.slot_of[size_t(p)] < 0) continue;   // the card's pair
                     const float sc = L.dn_scale ? L.dn_scale[ids[p]] : 1.0f;
                     acc += (P.dn[size_t(P.slot_of[size_t(p)]) * size_t(ne) + size_t(j)] * sc) * w[p];
                 }

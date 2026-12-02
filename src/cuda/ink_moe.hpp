@@ -69,4 +69,16 @@ bool situ_pairs(const float* raw, const int32_t* ids, const int32_t* pos_of, int
 bool combine_rows(const float* dn, const int32_t* pos_of, const int32_t* ids, const float* scale, const float* w,
                   int n_used, int n_embd, int rows, float* out, cudaStream_t s);
 
+// A layer whose routed experts are split between the card and the host (docs/inkling2.md, expert placement). The card holds
+// the resident experts in a compact stack, `n_slots` of them; slot_of [n_expert] maps an expert id to its slot, or -1 for one
+// that lives on the host. place_remap turns the router's ids [n_pairs] and weights into what the card's kernels above read: a
+// resident pair under its slot with its weight, a host pair under some resident slot with weight EXACTLY 0, so the card's sum
+// takes nothing from it and the host's share (inkhost::HostMoe with on_card) adds the real term. Requires n_slots >= 1.
+bool place_remap(const int32_t* ids, const float* w, const int32_t* slot_of, int n_slots, int n_pairs, int32_t* ids_out,
+                 float* w_out, cudaStream_t s);
+// counts[e] += 1 for every ids[i], i < n: the routing profile's device side.
+bool count_experts(const int32_t* ids, int n, uint32_t* counts, cudaStream_t s);
+// dst[i] += src[i], i < n: the host's share added to the card's.
+bool add_into(float* dst, const float* src, size_t n, cudaStream_t s);
+
 }  // namespace limbo::cuda::ink

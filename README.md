@@ -187,10 +187,10 @@ Quantization is part of the computational implementation, not an input-file conv
 
 ### CPU/GPU cooperation
 
-Models do not have to fit entirely in VRAM. Two paths split their experts between the card and host memory, at different granularity:
+Models do not have to fit entirely in VRAM. Two paths split their experts between the card and host memory:
 
 - `qwen4exp` runs a CPU lane for the experts that do not fit: they are evaluated from pinned host memory during the same decode step, under the same placement plan. This is workload placement, not an all-or-nothing offload switch.
-- `inkling2_loop` keeps whole layers' routed experts in host memory and computes them on the CPU (see [Inkling-2](#inkling-2)). It is coarser: a layer's experts are all on the card or all on the CPU, and the looped layers, whose experts are read three times a token, always stay on the card. So a file has a floor: the dense weights, the looped layers' experts, the state and the reserve must fit, and when they do not the load is refused with the number of MiB it is short.
+- `inkling2_loop` places its routed experts one by one (see [Inkling-2](#inkling-2)): when the file does not fit, the planner moves just the bytes the card is short, the experts tokens choose least first (from a routing profile the server keeps between runs), in any layer, looped ones included, and the CPU computes them while the card finishes its share of the same layer. A layer whose expert type the card has no kernel for (BF16 in the Q8_K_XL file) goes to the host whole. The floor is the dense weights, the state and the reserve: the 10.6 GiB IQ3_S file loaded and answered on a simulated card with 4,049 MiB free, where the earlier whole-layer plan stopped at about 7,900. A file below the floor is refused with the number of MiB it is short.
 
 Neither path runs on a GPU older than Ampere (see the limits below).
 
@@ -207,7 +207,7 @@ Neither path runs on a GPU older than Ampere (see the limits below).
 
 The device path is validated against the CPU reference on the actual model, and `limbo_serve_gpu` serves it with Inkling's own DSpark drafter.
 
-A file bigger than the card still loads. When the weights do not fit beside the reserve, the sliding rings and the requested context, the layers outside the loop with the most expert bytes keep their routed experts in the file's own mapping and compute them on the CPU (AVX2, runtime-detected): the router stays on the card, each such layer sends its activation and the chosen experts down and takes the result back. The Q8_K_XL file (21.3 GiB) runs this way on a 16 GB card: 16.8 tok/s decode with the defaults (ten layers' experts on the host), 20.6 tok/s at `--ctx 2048` (five), against 50 tok/s for the all-resident IQ2_XXS. A smaller `--ctx` or `--kv q8` keeps more on the card and is faster; `LIMBO_INK_HOST_LAYERS=20,21|none` overrides the plan. The first request is cold while the page cache fills. [Measurements and limits](bench/inkling2-host-experts-2026-12-02.md).
+A file bigger than the card still loads. When the weights do not fit beside the reserve, the sliding rings and the requested context, the planner moves just enough routed experts to the host, expert by expert and layer by layer, the ones tokens choose least first (a routing profile in `$XDG_CACHE_HOME/limbo` after the first run; before one exists, by expert id). They stay in the file's own mapping and the CPU computes them (AVX2, runtime-detected): the router and every resident expert stay on the card, the activation and the host experts' ids go down, the card finishes its share while the CPU works, and the result comes back. The Q8_K_XL file (21.3 GiB) runs this way on a 16 GB card at 9-10 tok/s with the defaults (a story prompt, DSpark k 3, 10.7 GiB of experts on the host), against 50 tok/s for the all-resident IQ2_XXS. Placing by expert is about the floor and the granularity, not decode speed on a card the file already ran on: against the whole-layer plan, same day, decode was level and the prompt pass 3-7% faster at `--ctx 2048`, and a learned profile is worth a few percent, not more. The earlier 16.8 and 20.6 tok/s figures on this card did not reproduce in a later run the same day, while a browser and a video player were using the GPU; the bench note says what was measured and under which load. A smaller `--ctx` or `--kv q8` keeps more on the card and is faster; `LIMBO_INK_PLACEMENT=layers` and `LIMBO_INK_HOST_LAYERS=20,21|none` keep or override the whole-layer plan. The first request is cold while the page cache fills. [Measurements and limits](bench/inkling2-host-experts-2026-12-02.md).
 
 ---
 
@@ -440,7 +440,7 @@ These are measurements from named artifacts, not hardware-independent guarantees
 - Decode throughput decreases with context as global-layer K/V traffic grows.
 - Qwen3.8-Flash-Next stays on the FP32 decode kernels (the int8 path made its steps slower), and its prompt pass streams every non-resident expert over PCIe once per piece.
 - Inkling-2 is served with one conversation slot and no recurrent-state checkpoints.
-- An Inkling-2 file that does not fit the card runs its host layers' experts on the CPU: no CUDA graph over such a pass, 14-21 tok/s on the 21.3 GiB Q8_K_XL against 50 for a file that fits, and a cold first request. Only the BF16 and NVFP4 host kernels are specialised; the other weight types decode row by row (correct, gated, slower) and were run on the IQ3_S file only.
+- An Inkling-2 file that does not fit the card runs its host experts on the CPU: no CUDA graph over a pass with any host expert (about 15-20 ms a token on the IQ3_S file), 9-10 tok/s on the 21.3 GiB Q8_K_XL in the latest run (a busy desktop shared the card) against 50 for a file that fits, and a cold first request. Only the BF16 and NVFP4 host kernels are specialised; the other weight types decode row by row (correct, gated, slower: 1.35-3.4 tok/s on the simulated small cards) and were run on the IQ3_S file only. The small-card figures are a simulation (another process held device memory), not a measurement on an 8 GB card.
 - Gemma 4 is CPU-only and not a performance target.
 - CUDA builds for the GPU it finds (`mk/cuda.mk`): `sm_80` (Ampere) and newer, with PTX for the newest so a later GPU still starts. The kernels use `cp.async` and `mma.m16n8k16`, which Turing (`sm_75`) and older lack, so the build refuses those with the reason. On 2026-12-01 the whole CUDA library compiled for `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100` and `sm_120` (CUDA 13.4); every measurement in this README, and every run of the engine, is from one `sm_89` card (RTX 4060 Ti), so how it runs on the others is not measured.
 - Throughput measurements are single-run results and are not machine-gated.
@@ -462,7 +462,7 @@ Correctness gates establish agreement within explicitly defined comparisons. The
 | Quantization parity | 13/13 formats, 0 differences |
 | CPU step vs llama.cpp oracle | 49/50 positions agree |
 | Chat template vs Jinja2 | 32 fixtures, 76 interpreter cases |
-| CUDA kernel battery | 18 tests green |
+| CUDA kernel battery | 19 tests green |
 | CUDA GEMV vs CPU | Within 1e-5 of row sum |
 | CUDA GEMM vs GEMV | Bit-identical |
 | Prefill kernels vs saved logits | 0 of 248320 logits differ |

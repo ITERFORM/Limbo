@@ -51,8 +51,16 @@ public:
 
     // out[t][0, n_embd) for T tokens. x: T rows of n_embd floats, x_stride apart; ids and w: [T][n_used], the router's own
     // layout. False with `err` for a bad shape, an expert id outside [0, n_expert), or a type nothing can decode.
+    //
+    // on_card (optional, [n_expert]): a layer whose experts are split between the card and the host. A pair whose expert has
+    // on_card[e] != 0 is the device's to compute: it is skipped here and adds nothing, so out is the sum over the host's pairs
+    // alone, in selection order, and the caller adds it to what the card computed for the others.
     bool run(const Shape& s, const LayerExperts& L, const float* x, int x_stride, const int32_t* ids, const float* w, int T,
-             float* out, std::string* err = nullptr);
+             float* out, std::string* err = nullptr, const uint8_t* on_card = nullptr);
+
+    // How many of the T * n_used pairs the host computes under on_card (all of them when it is null). A caller that sees none
+    // skips the call, and the upload that would follow it.
+    static int host_pairs(const int32_t* ids, int n_pairs, const uint8_t* on_card, int n_expert);
 
     int threads() const;
     // Bytes of host memory one expert of this layer occupies (gate_up + down), for the planner's accounting.
