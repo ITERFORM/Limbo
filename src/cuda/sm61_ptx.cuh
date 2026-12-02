@@ -1,3 +1,7 @@
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// src/cuda/sm61_ptx.cuh — pre-Ampere (< sm_80) warp-shuffle fallbacks for ldmatrix.m8n8.x2/x4 and mma.m16n8k16.
+// Clean-room provenance: written from scratch directly from NVIDIA's public PTX ISA fragment-layout
+// specification using standard CUDA __shfl_sync, __dp4a, __half22float2, and fmaf intrinsics.
 #pragma once
 #include <cuda_fp16.h>
 #include <cstdint>

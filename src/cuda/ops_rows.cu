@@ -355,15 +355,15 @@ constexpr int kQP = 264;  // halves per row of the staged Q: 256 + 8, so the ldm
 // attention: flags bit 0 = the first window (the running state starts empty), bit 1 = the last (the output is finalised).
 // Between windows the unnormalised numerator lives in `out` and the running (max, sum) in `ml` [row][head][2]; the loop over key
 // blocks is the same one, so the windows give the bits of a single pass. flags = 3, kbase = 0 is the plain kernel.
-template <bool LO, bool PAGED>
-__global__ void __launch_bounds__(64) attention_tc_kernel(const float* q, const __half* kc, const __half* vt,
-                                                           const float* qfull, float* out, int pos0, int T,
-                                                           int n_head, int group, int n_ctx, int vpitch, float scale,
-                                                           int kbase, float* ml, int flags, const int* pt, int vpg) {
+template <bool LO, bool PAGED, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) attention_tc_kernel(const float* q, const __half* kc, const __half* vt,
+                                                                   const float* qfull, float* out, int pos0, int T,
+                                                                   int n_head, int group, int n_ctx, int vpitch, float scale,
+                                                                   int kbase, float* ml, int flags, const int* pt, int vpg) {
     extern __shared__ __align__(16) uint8_t smem[];
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int h = blockIdx.y, kh = h / group;
-    const int t0 = blockIdx.x * 32 + wid * 16;
+    const int t0 = blockIdx.x * (WARPS * 16) + wid * 16;
     if (t0 >= T) return;
     const int64_t qw = static_cast<int64_t>(n_head) * 256, kvw = static_cast<int64_t>(n_head / group) * 256;  // kvw: a K row of every KV head
     __half* sQh = reinterpret_cast<__half*>(smem) + static_cast<size_t>(wid) * 2 * 16 * kQP;
@@ -740,20 +740,40 @@ void attention_rows_window(const float* q, const __half* kwin, const __half* vwi
                            int kbase, int n_rows, int vpitch, int n_head, int n_head_kv, int hd, float scale, int flags, float* ml,
                            cudaStream_t s, bool exact, const int* pt) {
     (void)hd;  // 256
-    constexpr size_t smem = size_t(2) * 2 * 16 * kQP * sizeof(__half);
-    static bool configured = false;
-    if (!configured) {
-        cudaFuncSetAttribute(attention_tc_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        cudaFuncSetAttribute(attention_tc_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        cudaFuncSetAttribute(attention_tc_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        cudaFuncSetAttribute(attention_tc_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        configured = true;
+    constexpr size_t smem4 = size_t(4) * 2 * 16 * kQP * sizeof(__half);
+    constexpr size_t smem2 = size_t(2) * 2 * 16 * kQP * sizeof(__half);
+    static int warps_mode = 0;  // 4 on sm_80+ (>= 67584 B opt-in smem), 2 on <= 64 KB GPUs (sm_61/sm_75)
+    if (warps_mode == 0) {
+        int dev = 0, optin = 49152;
+        if (cudaGetDevice(&dev) == cudaSuccess)
+            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        if (optin >= static_cast<int>(smem4) &&
+            cudaFuncSetAttribute(attention_tc_kernel<true, false, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem4)) == cudaSuccess &&
+            cudaFuncSetAttribute(attention_tc_kernel<false, false, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem4)) == cudaSuccess &&
+            cudaFuncSetAttribute(attention_tc_kernel<true, true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem4)) == cudaSuccess &&
+            cudaFuncSetAttribute(attention_tc_kernel<false, true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem4)) == cudaSuccess) {
+            warps_mode = 4;
+        } else {
+            cudaGetLastError();
+            cudaFuncSetAttribute(attention_tc_kernel<true, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2));
+            cudaFuncSetAttribute(attention_tc_kernel<false, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2));
+            cudaFuncSetAttribute(attention_tc_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2));
+            cudaFuncSetAttribute(attention_tc_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2));
+            cudaGetLastError();
+            warps_mode = 2;
+        }
     }
-    const dim3 grid(static_cast<unsigned>((T + 31) / 32), static_cast<unsigned>(n_head));
     const int vpg = n_head_kv * 256 * 256;
     auto go = [&](auto lo, auto paged) {
-        attention_tc_kernel<decltype(lo)::value, decltype(paged)::value><<<grid, 64, smem, s>>>(q, kwin, vwin, qfull, out, pos0, T, n_head, n_head / n_head_kv,
-                                                                                               n_rows, vpitch, scale, kbase, ml, flags, pt, vpg);
+        if (warps_mode == 4) {
+            const dim3 grid(static_cast<unsigned>((T + 63) / 64), static_cast<unsigned>(n_head));
+            attention_tc_kernel<decltype(lo)::value, decltype(paged)::value, 4><<<grid, 128, smem4, s>>>(
+                q, kwin, vwin, qfull, out, pos0, T, n_head, n_head / n_head_kv, n_rows, vpitch, scale, kbase, ml, flags, pt, vpg);
+        } else {
+            const dim3 grid(static_cast<unsigned>((T + 31) / 32), static_cast<unsigned>(n_head));
+            attention_tc_kernel<decltype(lo)::value, decltype(paged)::value, 2><<<grid, 64, smem2, s>>>(
+                q, kwin, vwin, qfull, out, pos0, T, n_head, n_head / n_head_kv, n_rows, vpitch, scale, kbase, ml, flags, pt, vpg);
+        }
     };
     using T_ = std::true_type;
     using F_ = std::false_type;

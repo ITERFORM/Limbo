@@ -192,7 +192,7 @@ Models do not have to fit entirely in VRAM. Two paths split their experts betwee
 - `qwen4exp` runs a CPU lane for the experts that do not fit: they are evaluated from pinned host memory during the same decode step, under the same placement plan. This is workload placement, not an all-or-nothing offload switch.
 - `inkling2_loop` keeps whole layers' routed experts in host memory and computes them on the CPU (see [Inkling-2](#inkling-2)). It is coarser: a layer's experts are all on the card or all on the CPU, and the looped layers, whose experts are read three times a token, always stay on the card. So a file has a floor: the dense weights, the looped layers' experts, the state and the reserve must fit, and when they do not the load is refused with the number of MiB it is short.
 
-Neither path runs on a GPU older than Ampere (see the limits below).
+Both paths target `sm_80` (Ampere) natively and fall back to warp-shuffle/SIMT emulations on `sm_61`–`sm_75` (see the limits below).
 
 ### Inkling-2
 
@@ -442,7 +442,7 @@ These are measurements from named artifacts, not hardware-independent guarantees
 - Inkling-2 is served with one conversation slot and no recurrent-state checkpoints.
 - An Inkling-2 file that does not fit the card runs its host layers' experts on the CPU: no CUDA graph over such a pass, 14-21 tok/s on the 21.3 GiB Q8_K_XL against 50 for a file that fits, and a cold first request. Only the BF16 and NVFP4 host kernels are specialised; the other weight types decode row by row (correct, gated, slower) and were run on the IQ3_S file only.
 - Gemma 4 is CPU-only and not a performance target.
-- CUDA builds for the GPU it finds (`mk/cuda.mk`): `sm_80` (Ampere) and newer, with PTX for the newest so a later GPU still starts. The kernels use `cp.async` and `mma.m16n8k16`, which Turing (`sm_75`) and older lack, so the build refuses those with the reason. On 2026-12-01 the whole CUDA library compiled for `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100` and `sm_120` (CUDA 13.4); every measurement in this README, and every run of the engine, is from one `sm_89` card (RTX 4060 Ti), so how it runs on the others is not measured.
+- CUDA builds for the GPU it finds (`mk/cuda.mk`): `sm_61` (Pascal) and newer, with PTX for the newest so a later GPU still starts. `sm_80` (Ampere) and newer use native `cp.async`, `ldmatrix`, and `mma.m16n8k16`; `sm_61`–`sm_75` (Pascal/Volta/Turing) compile with synchronous/warp-shuffle fallbacks (`src/cuda/sm61_ptx.cuh`) and runtime opt-in shared-memory selection (48 KB/64 KB), while `< sm_61` is refused with the reason. On 2026-12-01 the whole CUDA library compiled for `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100` and `sm_120` (CUDA 13.4); every measurement in this README, and every run of the engine, is from one `sm_89` card (RTX 4060 Ti), so how it runs on the others is not measured.
 - Throughput measurements are single-run results and are not machine-gated.
 
 Correctness gates establish agreement within explicitly defined comparisons. They do not certify throughput.
@@ -485,7 +485,7 @@ The objective is to expose differences, set explicit acceptance boundaries and m
 
 - Linux.
 - C++20 compiler (`g++` or Clang) and GNU Make.
-- CUDA Toolkit 12 or newer and its `nvcc` for GPU execution, and an NVIDIA GPU of `sm_80` or newer. `nvcc` is found in `CUDA_HOME`, on `PATH`, or under `/usr/local/cuda*` and `/opt/cuda`; the GPU architectures are read from `nvidia-smi`. `make cuda-info` shows what was found and what will be built; `make CUDA_ARCH="86 89"` (or `native`, or `all`) chooses by hand.
+- CUDA Toolkit 12 or newer and its `nvcc` for GPU execution, and an NVIDIA GPU of `sm_61` (Pascal) or newer (`sm_80+` for native tensor-core/async paths; CUDA 12.x is required for `sm_61` as CUDA 13 dropped Pascal). `nvcc` is found in `CUDA_HOME`, on `PATH`, or under `/usr/local/cuda*` and `/opt/cuda`; the GPU architectures are read from `nvidia-smi`. `make cuda-info` shows what was found and what will be built; `make CUDA_ARCH="86 89"` (or `native`, or `all`) chooses by hand.
 - A quantized GGUF of a supported architecture.
 - Optional: Python's `huggingface_hub` for `-hf` downloads; a local llama.cpp build for the oracle and parity tools.
 
