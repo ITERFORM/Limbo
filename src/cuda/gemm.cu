@@ -1311,9 +1311,11 @@ bool gemm(uint32_t type, const void* W, const int8_t* xq, const float* xs, int n
     if (n_in % 256 == 0 && g_pf_frag && dev_max_smem() > 49152 && frag_type(type) && (!gemm_needs_sums(type) || xsum)) {
         const int bm = nt == 3 ? 32 : 64;
         const dim3 grid(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>((T + bm - 1) / bm));
-        if (nt == 1) return accumulate ? dispatch_frag<64, kAcc, 1, 2>(nt, type, a, grid, s) : dispatch_frag<64, kStore, 1, 2>(nt, type, a, grid, s);
-        if (nt == 2) return accumulate ? dispatch_dn<2, 64, kAcc>(type, a, T, n_out, s) : dispatch_dn<2, 64, kStore>(type, a, T, n_out, s);
-        return accumulate ? dispatch_dn<3, 32, kAcc>(type, a, T, n_out, s) : dispatch_dn<3, 32, kStore>(type, a, T, n_out, s);
+        bool ok = false;
+        if (nt == 1) ok = accumulate ? dispatch_frag<64, kAcc, 1, 2>(nt, type, a, grid, s) : dispatch_frag<64, kStore, 1, 2>(nt, type, a, grid, s);
+        else if (nt == 2) ok = accumulate ? dispatch_dn<2, 64, kAcc>(type, a, T, n_out, s) : dispatch_dn<2, 64, kStore>(type, a, T, n_out, s);
+        else ok = accumulate ? dispatch_dn<3, 32, kAcc>(type, a, T, n_out, s) : dispatch_dn<3, 32, kStore>(type, a, T, n_out, s);
+        if (ok) return true;
     }
     if (mmq::ext_group(type)) {
         if (gemm_needs_sums(type) && !xsum) return false;
