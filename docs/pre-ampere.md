@@ -106,10 +106,11 @@ NOT checked: a Turing card; a CUDA 12 toolchain; `sm_61` (CUDA 13 cannot build i
    server should not draft there. A rule like that needs the curve from a real card first.
 5. **FP16 arithmetic on GP104** (REPORTED by NVIDIA's public product specs, not checked here): FP16 runs at 1/64 of FP32 on `sm_61` consumer
    cards. The stand-ins convert to `float` before `fmaf`, which is right; any native `half2` arithmetic added to a kernel would be slow there.
-6. **The "chat 6.7 / 3.7 tok/s" in the 2026-12-03 report** is not a decode rate: it is printed with a time to first token (1.56 s / 2.23 s)
-   and is not stated to exclude the prompt. REPORTED prompt rates on the same run (Qwen3.5-9B, 8K context, 2 slots, Limbo `7636988`): 120.2
-   tok/s on the RTX 2080, 54.9 tok/s on the GTX 1080 for a 4K prompt. For scale only (EST): at 2 x 9e9 operations a token that is about 2.2
-   and 1.0 TFLOP/s of useful arithmetic. Decode needs `bench_decode --ctx-sweep` and `--devbw` to be judged against the card's bandwidth.
+6. **A 2026-12-03 run of this tree (`7636988`)** on an RTX 2080 (Qwen3.5-9B-UD-Q4_K_XL) and a GTX 1080 (Qwen3.5-9B-IQ4_XS), 8K context,
+   2 slots, printed "chat 6.7 tok/s" and "3.7 tok/s" next to times to first token of 1.56 s and 2.23 s. That is not a decode rate: it is not
+   stated to exclude the prompt. The same run's prompt rates, REPORTED and not reproduced here: 120.2 tok/s on the RTX 2080 and 54.9 tok/s
+   on the GTX 1080 for a 4K prompt. For scale only (EST): at 2 x 9e9 operations a token that is about 2.2 and 1.0 TFLOP/s of useful
+   arithmetic. Decode needs `bench_decode --ctx-sweep` and `--devbw` to be judged against the card's bandwidth.
 
 ## 5. Measuring
 
