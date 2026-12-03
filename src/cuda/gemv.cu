@@ -949,7 +949,13 @@ bool dispatch_cols(int C, const uint8_t* W, uint64_t rb, const float* x, int xs,
 
 bool g_tables_ready = false;
 
-bool g_staged = true;
+// LIMBO_GEMV_STAGED=0 turns the staged kernel off (the direct kernel runs instead), 1 or unset leaves it on. Below sm_80 the staged
+// kernel's copy is a synchronous 4-byte load with nothing in flight during the decode: whether it still beats the direct kernel
+// there is a question for a pre-Ampere card, and this lets one be asked without a rebuild.
+bool g_staged = [] {
+    const char* v = std::getenv("LIMBO_GEMV_STAGED");
+    return !(v && *v && std::atoi(v) == 0);
+}();
 bool g_rows2 = true;
 bool g_xs = true;
 // 4 rows a warp (x loads shared by more rows) from g_r4_cols columns on, for matrices of g_r4_rows rows or more
