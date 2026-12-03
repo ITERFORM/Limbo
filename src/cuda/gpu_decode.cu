@@ -99,7 +99,7 @@ bool Gpu::Impl::launch_step(bool head) {
             ops::conv_silu(I.qkv, I.hist[size_t(l)], y.conv, I.conv, c.qkv_w, s);
             ops::head_norm(I.conv, I.qk, 2 * c.n_k_head, c.gdn_head, gdn_eps, gdn_scale, s);
             mark("gdn conv+norm");
-            if (y.alpha.type == F32 && y.beta.type == F32 && c.n_embd <= 2048 && c.dt_rank <= 64)
+            if (y.alpha.type == F32 && y.beta.type == F32 && c.n_embd <= 8192 && c.dt_rank <= 64)
                 ok &= dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), I.xn, c.n_embd, I.alpha,
                                     I.beta, 64, c.dt_rank, c.n_embd, 1, 2, s);
             else if (y.alpha.type == y.beta.type)
