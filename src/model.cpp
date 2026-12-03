@@ -278,12 +278,13 @@ bool Model::build(std::string* err) {
     geo_.has_indexer = has_meta(primary, a, "attention.indexer.top_k");
     if (const gguf::Tensor* t = tensor(-1, "token_embd.weight")) geo_.n_vocab = int(t->ne[1]);
     geo_.n_vocab_unpadded = meta_int(primary, a, "vocab_size_unpadded", 0);
-    // The layers that carry a per-expert scale beside their routed experts. A presence fact of the file:
-    // its quantisation recipe put scales on blk.0..19 and none on blk.20..23, and that does NOT follow the
-    // down projection's type (17 layers are Q2_0 and 7 are NVFP4 here). Read from the inventory, and only
-    // the two .scale roles are allowed to use it -- see the role assertion below.
-    for (int l = 0; l < geo_.n_layer; ++l)
-        if (by_role_.count({l, "ffn_down_exps.scale"})) geo_.scale_l.push_back(l);
+    // The per-expert .scale presence facts of the file, read off the inventory per role -- the two roles
+    // need not coincide (the Q3_K_XL quant puts a gate/up scale on a strict subset of the down-projection
+    // layers). Only the two .scale roles are allowed to use them -- see the role assertion below.
+    for (int l = 0; l < geo_.n_layer; ++l) {
+        if (by_role_.count({l, "ffn_down_exps.scale"})) geo_.down_scale_l.push_back(l);
+        if (by_role_.count({l, "ffn_gate_up_exps.scale"})) geo_.gate_up_scale_l.push_back(l);
+    }
 
     // A declared layer subset: rung 3's PLE tensors are per-layer (blk.1.ple_*) and the metadata says
     // which layers they belong to, so that list is a legal coverage target alongside all/full/linear.
@@ -352,14 +353,14 @@ bool Model::build(std::string* err) {
                 if (n != total[cls]) whole = false;
         }
         const bool ok = global || whole || (!declared_subset.empty() && layers == declared_subset);
-        // Two declared targets beyond whole-class coverage, each tied to the role it belongs to so the
+        // Three declared targets beyond whole-class coverage, each tied to the role it belongs to so the
         // assertion stays sharp for every other role: the layers the file gives attn_res_query (layer 0
-        // has no attention residual to read), and the layers it gives a per-expert scale (a quantisation
-        // fact -- the tensor is either there or not).
+        // has no attention residual to read), the layers it gives each of the two fused roles a per-expert
+        // scale (a quantisation fact -- the tensor is either there or not, per role), and the looped layers.
         const bool declared_role =
             (role == "attn_res_query.weight" && !geo_.attn_res_l.empty() && layers == geo_.attn_res_l) ||
-            ((role == "ffn_down_exps.scale" || role == "ffn_gate_up_exps.scale") && !geo_.scale_l.empty() &&
-             layers == geo_.scale_l) ||
+            (role == "ffn_down_exps.scale" && !geo_.down_scale_l.empty() && layers == geo_.down_scale_l) ||
+            (role == "ffn_gate_up_exps.scale" && !geo_.gate_up_scale_l.empty() && layers == geo_.gate_up_scale_l) ||
             (role.rfind("loop_", 0) == 0 && !geo_.loop_l.empty() && layers == geo_.loop_l);
         const bool ok2 = ok || declared_role;
         if (!ok2) {

@@ -94,7 +94,12 @@ struct Geometry {
     // The layers whose routed-expert down projection is NVFP4: those carry a per-expert .scale tensor
     // beside the weights (and so does their fused gate/up), and no other layer does. A property of the
     // file's quantisation, read from the tensor TYPES -- not from the role map it then constrains.
-    std::vector<int> scale_l;
+    // The per-expert .scale tensor layers of the two fused roles, each read off the file separately --
+    // their presence need not coincide: the Q3_K_XL quant puts a gate/up scale on a strict subset of the
+    // layers it gives a down-projection one. Both are properties of the file, read off the inventory,
+    // and only these two .scale roles are allowed to use them -- see the role assertion.
+    std::vector<int> down_scale_l;
+    std::vector<int> gate_up_scale_l;
     // The looped core's layers (loop_start..loop_end-1): every loop_* role covers exactly these, which is
     // a range the file declares in its own metadata (inkling2_loop.loop.start/end), not a class union.
     std::vector<int> loop_l;
