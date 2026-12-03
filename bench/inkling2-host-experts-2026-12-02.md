@@ -275,7 +275,7 @@ is 72 ms a token), against a few tenths of a millisecond of host arithmetic. The
 slower for A in two of the pairs (13.6 s and 25.1 s of prefill against 1.3 s and 1.2 s): the page cache of the 21 GB file, which
 the build that ran second found warm. That is the order of the runs, not the builds, and is not claimed.
 
-### The CUDA graph in segments: built, tested, and slower here, so off by default
+### The CUDA graph in segments: built, tested; about 5 % faster on a lightly loaded card, half as fast in some runs, so off by default
 
 The pass is captured as one graph more than it has hand-offs (49 where each of the 48 visit slots has one): the copies of the activation
 down, an external event record (`cudaEventRecordWithFlags`, `cudaEventRecordExternal`), a segment break; the CPU waits on that
@@ -284,8 +284,8 @@ each. `tests/cuda_ink_place_test.cu` checks that the graphs were really used (1 
 visit, whole layers on the host included, 0 with `LIMBO_INK_GRAPH=0`) and that the logits through `step`, `step_rows`,
 `prefill_rows` and a window after a piece are the same bits as launch by launch. They are.
 
-They are also slower on this box. Interleaved, IQ3_S, 1 % of the experts on the host (24 split layers, 3 rounds, 2 requests
-each, 64 tokens):
+They did not help on the heavily shared card. Interleaved, IQ3_S, 1 % of the experts on the host (24 split layers, 3 rounds, 2
+requests each, 64 tokens; the same session and load as the tables above):
 
 | | decode |
 |---|---|
@@ -299,11 +299,28 @@ kept) read 11.0 ms between them on the GPU, equal to the CPU's wait of 10.9 ms: 
 long as the same kernels launched one by one. A segment is ~35 kernel nodes and ~14 memcpy nodes. I could not reproduce it
 away from the server: a stand-alone harness with 49 distinct graph instances, 35 to 400 kernels per segment, tiny
 device-to-device memcpy nodes or copy kernels, an external event node, pinned copies down and up, gave the same 4.9-7.2 ms a
-visit for a graph as for launch by launch (the runs varied by that much between repeats, in both modes). **The cause is not known.** The card was shared with a compositor and a video
-player the whole time, which is the one thing a quiet card would change, and it could not be made quiet from here, so
-whether the segments win on a card nothing else uses is unmeasured; the `~15-20 ms a token` this note gave for them before was
-not reproduced. They stay in the tree behind `LIMBO_INK_SEG_GRAPH=1`; without it a pass with experts on the host is launched
-one by one, as before. The test runs with the opt-in on and has a check for the default.
+visit for a graph as for launch by launch (the runs varied by that much between repeats, in both modes). **The cause is not known.**
+
+**A lighter load, the same day (07:00, the shipped `main` binary `9dc222b`).** The card was less busy: `nvidia-smi` read 66 % before
+each start (the browser's GPU process at 53 %, the compositor, the video player) instead of 100 % with the browser at 99 %.
+Interleaved, IQ3_S, `--ctx 4096 --spec off`, 3 rounds, 2 requests each, 64 tokens:
+
+| placement | launch by launch (default) | segmented (`LIMBO_INK_SEG_GRAPH=1`) |
+|---|---|---|
+| 1 % on the host (24 split layers) | 15.6-15.9 tok/s | 16.4, 16.5, 15.9, 15.9, 16.4, and 14.1 once |
+| half of every layer's experts on the host | 12.4-12.7 | 13.1, 13.1, 13.1, 13.3, and **1.8, 1.8** in round 3 (both requests) |
+| all resident (one graph either way; the load read 100 % here) | 13.9-14.7 | 13.8-14.2 |
+
+So when it runs well the segmented graph is worth about 5 % of decode (a token is 63-64 ms launch by launch and 61-63 ms
+segmented: about 2 ms, not the `~15-20 ms` this note gave for it before, which was off by an order of magnitude on this card), the
+prompt pass is the same, and in one run of six the same half-as-fast collapse as in the first session came back, on a card whose
+utilisation reading before the start was the same 66 % as the runs that went well. It is intermittent and tracks something about
+what else is using the card that `nvidia-smi`'s utilisation figure does not show. It also shows how much of the first session's
+absolute rates was the load: the same IQ3_S placements decode 15.9 and 12.5 tok/s at the lighter one, against 3.4 and 2.7 there.
+Whether the segments win on a card nothing else uses is still unmeasured (this one was never idle, and I did not stop the user's
+processes to make it so); a gain of a few percent with an occasional loss of half is not a default, so the segments stay in the
+tree behind `LIMBO_INK_SEG_GRAPH=1` and a pass with experts on the host is launched one by one, as before. The test runs with the
+opt-in on and has a check for the default.
 
 ### The rest of what was listed as not done
 

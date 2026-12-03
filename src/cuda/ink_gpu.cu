@@ -1974,9 +1974,9 @@ bool InkGpu::St::make_state(std::string* err) {
     }
     if (const char* g = std::getenv("LIMBO_INK_GRAPH")) use_graph = std::string(g) != "0";
     // A pass with experts on the host is captured in segments (one graph between two hand-offs) only on request. Bit for bit the same
-    // as launch by launch (cuda_ink_place_test), but on the one machine it was timed on, a desktop GPU the display and a video player
-    // were using at the same time, IQ3_S decode with 24 split layers ran at 1.8 tok/s with the segments and 3.4 launch by launch
-    // (bench/inkling2-host-experts-2026-12-02.md), with the cause not found; on a card nothing else uses it may well be the other way.
+    // as launch by launch (cuda_ink_place_test). Timed on a desktop GPU the display and a video player were also using: about 5 %
+    // faster decode at a lighter load, and in some runs half as fast (IQ3_S, 24 split layers: 1.8 against 3.4 tok/s under a heavy load,
+    // 1.8 against 12.7 in one of three rounds at a lighter one), cause not found (bench/inkling2-host-experts-2026-12-02.md).
     if (any_host) {
         const char* sg = std::getenv("LIMBO_INK_SEG_GRAPH");
         if (!sg || std::string(sg) != "1") use_graph = false;
