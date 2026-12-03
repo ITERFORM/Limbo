@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// Copyright (c) 2026 ITERFORM, Michiel Breur (mwbreur). SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/ink_host_moe_test.cpp — Inkling-2's routed experts on the CPU (src/ink_host_moe.cpp), against a double-precision
 // reference built from independently decoded weights.
 //
@@ -263,6 +263,75 @@ void run_mask_case(const char* name, const Shape& s, uint32_t gu_type, uint32_t 
 
 }  // namespace
 
+
+// Full-range weight bytes (negative int8 codes, every nibble), with each block's fp16 scale fields kept finite: a NaN or an infinity
+// would compare equal to itself bit for bit and prove nothing.
+static void fill_blocks(std::vector<uint8_t>& v, uint32_t ty, uint64_t& rng) {
+    for (uint8_t& b : v) { rng = rng * 6364136223846793005ull + 1442695040888963407ull; b = uint8_t(rng >> 40); }
+    const size_t bs = ty == uint32_t(limbo::Type::Q8_0) ? 34 : ty == uint32_t(limbo::Type::IQ4_XS) ? 136 : 144;
+    for (size_t o = 0; o + bs <= v.size(); o += bs) {
+        v[o + 1] &= 0x3f;
+        if (ty == uint32_t(limbo::Type::Q4_K)) v[o + 3] &= 0x3f;
+    }
+}
+
+void test_fused_quant_dots() {
+    using namespace limbo::inkhost;
+    const uint32_t types[] = {
+        static_cast<uint32_t>(limbo::Type::Q8_0),
+        static_cast<uint32_t>(limbo::Type::IQ4_XS),
+        static_cast<uint32_t>(limbo::Type::Q4_K),
+    };
+    const char* names[] = {"Q8_0", "IQ4_XS", "Q4_K"};
+    const Shape sh{256, 32, 4, 2, 6.0f, 2.5f};   // the last two are the SwiGLU clamp and the routed scale: left 0 every output is 0
+    std::vector<float> x(2 * 256);
+    uint64_t rng = 0x123456789abcdef0ull;
+    auto next_u32 = [&]() { rng = rng * 6364136223846793005ull + 1442695040888963407ull; return uint32_t(rng >> 32); };
+    for (float& v : x) v = (float(int(next_u32() & 255) - 128) / 128.0f);
+    for (int i = 0; i < 256; ++i) x[256 + i] = x[i];
+    const int32_t ids1[2] = {1, 3}, ids2[4] = {1, 3, 1, 3};
+    const float w1[2] = {0.6f, 0.4f}, w2[4] = {0.6f, 0.4f, 0.6f, 0.4f};
+    HostMoe moe(2);
+    for (int ti = 0; ti < 3; ++ti) {
+        const uint32_t ty = types[ti];
+        const uint64_t rb_gu = limbo::type_bytes(ty, uint64_t(sh.n_embd));
+        const uint64_t rb_dn = limbo::type_bytes(ty, uint64_t(sh.n_ff));
+        if (rb_dn == 0 || sh.n_ff % limbo::type_info(ty)->block_elems != 0) {
+            std::vector<uint8_t> gu(size_t(sh.n_expert) * size_t(2 * sh.n_ff) * size_t(rb_gu));
+            fill_blocks(gu, ty, rng);
+            std::vector<uint16_t> dn(size_t(sh.n_expert) * size_t(sh.n_embd) * size_t(sh.n_ff), 0x3c00);
+            LayerExperts L{};
+            L.gate_up = gu.data(); L.down = reinterpret_cast<const uint8_t*>(dn.data());
+            L.gu_type = ty; L.dn_type = static_cast<uint32_t>(limbo::Type::BF16);
+            std::vector<float> out1(256, 0.0f), out2(2 * 256, 0.0f);
+            std::string err;
+            CHECK(moe.run(sh, L, x.data(), 256, ids1, w1, 1, out1.data(), &err), names[ti]);
+            CHECK(moe.run(sh, L, x.data(), 256, ids2, w2, 2, out2.data(), &err), names[ti]);
+            bool eq = std::memcmp(out1.data(), out2.data(), 256 * sizeof(float)) == 0, live = false;
+            for (int i = 0; i < 256; ++i) live = live || out1[size_t(i)] != 0.0f;
+            const std::string lbl = std::string(names[ti]) + ": fused 1-token dot bit-identical to 2-token decode+dot";
+            CHECK(live, (std::string(names[ti]) + ": the outputs compared are not all zero").c_str());
+            CHECK(eq, lbl.c_str());
+        } else {
+            std::vector<uint8_t> gu(size_t(sh.n_expert) * size_t(2 * sh.n_ff) * size_t(rb_gu));
+            std::vector<uint8_t> dn(size_t(sh.n_expert) * size_t(sh.n_embd) * size_t(rb_dn));
+            fill_blocks(gu, ty, rng);
+            fill_blocks(dn, ty, rng);
+            LayerExperts L{};
+            L.gate_up = gu.data(); L.down = dn.data(); L.gu_type = ty; L.dn_type = ty;
+            std::vector<float> out1(256, 0.0f), out2(2 * 256, 0.0f);
+            std::string err;
+            CHECK(moe.run(sh, L, x.data(), 256, ids1, w1, 1, out1.data(), &err), names[ti]);
+            CHECK(moe.run(sh, L, x.data(), 256, ids2, w2, 2, out2.data(), &err), names[ti]);
+            bool eq = std::memcmp(out1.data(), out2.data(), 256 * sizeof(float)) == 0, live = false;
+            for (int i = 0; i < 256; ++i) live = live || out1[size_t(i)] != 0.0f;
+            const std::string lbl = std::string(names[ti]) + ": fused 1-token dot bit-identical to 2-token decode+dot";
+            CHECK(live, (std::string(names[ti]) + ": the outputs compared are not all zero").c_str());
+            CHECK(eq, lbl.c_str());
+        }
+    }
+}
+
 int main() {
     const uint32_t BF = static_cast<uint32_t>(Type::BF16), F16 = static_cast<uint32_t>(Type::F16), F32 = static_cast<uint32_t>(Type::F32);
     Shape small{256, 96, 16, 4, 6.0f, 2.5f};
@@ -365,5 +434,6 @@ int main() {
         CHECK(HostMoe::expert_bytes(real, BF, BF) == uint64_t(2304) * 2304 * 2 + uint64_t(2304) * 1152 * 2,
               "expert_bytes: the BF16 expert of the real layers is 15.19 MiB");
     }
+    test_fused_quant_dots();
     return limbo::test::finish("ink_host_moe");
 }
