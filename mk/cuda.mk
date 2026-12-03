@@ -13,7 +13,8 @@
 #                    native   the GPUs nvidia-smi reports; off when none is visible
 #                    all      the usual set (CUDA_ARCH_DEFAULT), whatever GPU is here
 #   CUDA_ARCH_MIN  61: the oldest architecture the kernels build for. cp.async, ldmatrix and mma.m16n8k16 need sm_80 (Ampere); below
-#                  that the kernels call the stand-ins of src/cuda/sm61_ptx.cuh and copy synchronously. CUDA 13 builds sm_75 and
+#                  that the kernels use Turing's own forms on sm_75 and the stand-ins of src/cuda/sm61_ptx.cuh below it, and copy
+#                  synchronously (docs/pre-ampere.md). CUDA 13 builds sm_75 and
 #                  newer only, so sm_61 and sm_70 need a CUDA 12 toolkit.
 #   NVCCFLAGS      replaces every flag below, the architectures with them.
 #
