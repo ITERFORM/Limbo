@@ -111,6 +111,54 @@ void Gpu::set_prefill_profile(std::vector<std::pair<std::string, double>>* t) { 
 void Gpu::set_decode_profile(std::vector<std::pair<std::string, double>>* t) { p_->dec_prof = t; }
 void Gpu::sync() { cudaStreamSynchronize(p_->stream); }
 
+// GEOMETRY-REFUSAL-BEGIN
+// Why a file's geometry is outside what the kernels are written for: one clause per limit, with the file's own value and the GGUF
+// key it came from. Empty when the geometry is inside. `dense` is qwen35, `q4e` is qwen4exp, anything else is qwen35moe. A clause
+// that divides by a field is asked only once that field is positive, so a malformed file is refused instead of trapping.
+static std::string geometry_refusal(const Cfg& c, int n_ctx, bool dense, bool q4e, int ssm_inner) {
+    std::string why;
+    auto lim = [&](bool bad, const char* key, long long have, const std::string& want) {
+        if (!bad) return;
+        if (!why.empty()) why += "; ";
+        why += std::string(key) + " " + std::to_string(have) + " (" + want + ")";
+    };
+    const int grp_ok = q4e ? 12 : 8;
+    const long long gdn_w = static_cast<long long>(c.n_v_head) * c.gdn_head;
+    lim(c.hd != 256, "attention.key_length", c.hd, "the kernels take 256");
+    lim(c.gdn_head != 128, "ssm.state_size", c.gdn_head, "the kernels take 128");
+    lim(c.conv_k != 4, "ssm.conv_kernel", c.conv_k, "the kernels take 4");
+    lim(c.n_expert > 1024, "expert_count", c.n_expert, "at most 1024");
+    lim(c.n_used > 16, "expert_used_count", c.n_used, "at most 16");
+    lim(c.n_embd % 256 != 0, "embedding_length", c.n_embd, "a multiple of 256");
+    lim(c.n_embd > 16384, "embedding_length", c.n_embd, "at most 16384");
+    lim(!dense && !q4e && c.n_embd != 2048, "embedding_length", c.n_embd, "qwen35moe takes only 2048");
+    lim(c.n_head_kv <= 0, "attention.head_count_kv", c.n_head_kv, "at least 1");
+    lim(c.n_head_kv > 0 && c.n_head % c.n_head_kv != 0, "attention.head_count", c.n_head,
+        "a multiple of head_count_kv " + std::to_string(c.n_head_kv));
+    lim(c.n_head_kv > 0 && c.n_head % c.n_head_kv == 0 && c.n_head / c.n_head_kv > grp_ok, "attention.head_count", c.n_head,
+        "at most " + std::to_string(grp_ok) + " query heads per KV head, head_count_kv is " + std::to_string(c.n_head_kv));
+    lim(c.rope_dim > c.hd, "rope.dimension_count", c.rope_dim, "at most the head width " + std::to_string(c.hd));
+    lim(n_ctx < 1 || n_ctx > 262144, "context", n_ctx, "between 1 and 262144");
+    lim(c.n_k_head <= 0, "ssm.group_count", c.n_k_head, "at least 1");
+    lim(c.n_k_head > 0 && c.n_v_head % c.n_k_head != 0, "ssm.time_step_rank", c.n_v_head,
+        "a multiple of ssm.group_count " + std::to_string(c.n_k_head));
+    lim(c.dt_rank > 256, "ssm.time_step_rank", c.dt_rank, "at most 256");
+    lim(c.n_vocab <= 0, "vocabulary size", c.n_vocab, "at least 1");
+    if (dense) {
+        lim(c.n_ff <= 0 || c.n_ff % 256 != 0, "feed_forward_length", c.n_ff, "a positive multiple of 256");
+        lim(c.n_expert != 0, "expert_count", c.n_expert, "0 for the dense qwen35");
+        lim(gdn_w % 256 != 0, "ssm.inner_size", gdn_w, "a multiple of 256");
+    }
+    if (q4e) {
+        lim(gdn_w != ssm_inner, "ssm.inner_size", ssm_inner, "time_step_rank x state_size = " + std::to_string(gdn_w));
+        lim(c.n_ff_exp < 32 || c.n_ff_exp % 8 != 0, "expert_feed_forward_length", c.n_ff_exp, "at least 32 and a multiple of 8");
+        lim(c.n_ff_shexp < 32 || c.n_ff_shexp % 8 != 0, "expert_shared_feed_forward_length", c.n_ff_shexp,
+            "at least 32 and a multiple of 8");
+    }
+    return why;
+}
+// GEOMETRY-REFUSAL-END
+
 std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err, KvFormat kv_fmt, int pool_pages,
                                bool q4e_mtp) {
     std::unique_ptr<Gpu> g(new Gpu());
@@ -169,15 +217,8 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
     if (dense) I.pf_planes = 2;  // no router to flip on activation rounding: 2 planes (1 part in 16192 of a block's amplitude) is 1.3x faster than 3
     // qwen4exp's q/kv group is 24/2 = 12 (the scorers instantiate G = 8 and 12), its FF widths are 640 (a gemv
     // tail), and the hyper-connection mixers replace the norms the other recipes carry.
-    const int grp_ok = q4e ? 12 : 8;
-    if (c.hd != 256 || c.gdn_head != 128 || c.conv_k != 4 || c.n_expert > 1024 || c.n_used > 16 || c.n_embd % 256 ||
-        c.n_head_kv <= 0 || c.n_head % c.n_head_kv || c.n_head / c.n_head_kv > grp_ok || c.rope_dim > c.hd || n_ctx < 1 ||
-        n_ctx > 262144 || c.n_v_head % c.n_k_head || c.n_embd > 16384 || (!dense && !q4e && c.n_embd != 2048) || c.n_vocab <= 0 ||
-        c.dt_rank > 256 || (dense && (c.n_ff <= 0 || c.n_ff % 256 || c.n_expert != 0 || (c.n_v_head * c.gdn_head) % 256)) ||
-        (q4e && (c.n_v_head * c.gdn_head != geo.ssm_inner || c.n_ff_exp < 32 || c.n_ff_shexp < 32 || c.n_ff_exp % 8 || c.n_ff_shexp % 8))) {
-        if (err)
-            *err = "gpu: geometry outside what the kernels are written for (hd 256, gdn 128, conv 4, at most 12 query heads per KV head, "
-                   "n_embd, n_ff and the delta-net width multiples of 256 or a whole number of blocks, n_ctx <= 262144)";
+    if (const std::string why = geometry_refusal(c, n_ctx, dense, q4e, geo.ssm_inner); !why.empty()) {
+        if (err) *err = "gpu: geometry outside what the kernels are written for, this file has: " + why;
         return nullptr;
     }
     if (q4e) {
