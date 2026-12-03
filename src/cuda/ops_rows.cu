@@ -329,7 +329,7 @@ __global__ void attn_prep_rows_kernel(const float* qfull, const float* kbuf, con
 // for is chosen to make that so.
 __device__ __forceinline__ void ldsm_x4_f16(uint32_t* r, const void* p) {
     const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 #else
     (void)a; emul_ldsm4(r[0], r[1], r[2], r[3], p);
@@ -338,6 +338,8 @@ __device__ __forceinline__ void ldsm_x4_f16(uint32_t* r, const void* p) {
 __device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif __CUDA_ARCH__ >= 750
+    turing_mma_f16(c, a, b0, b1);
 #else
     emul_mma_f16(c, a, b0, b1);
 #endif

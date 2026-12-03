@@ -1,12 +1,33 @@
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
-// src/cuda/sm61_ptx.cuh — stand-ins for ldmatrix, mma.m16n8k16 (f16 inputs, f32 accumulate) and the int8 mma, written with
-// warp shuffles and __dp4a, for the kernels that are built for __CUDA_ARCH__ < 800 (Pascal, Volta, Turing). On sm_80+ the kernels
-// use the instructions themselves and none of this is called.
+// src/cuda/sm61_ptx.cuh — what the tensor-core kernels use below sm_80. Pascal and Volta (__CUDA_ARCH__ < 750) have no ldmatrix and
+// no m16n8 mma: stand-ins for ldmatrix, mma.m16n8k16 (f16 inputs, f32 accumulate) and the int8 mma, written with warp shuffles and
+// __dp4a. Turing (750 <= __CUDA_ARCH__ < 800) has ldmatrix and, as the PTX ISA documents, mma.m16n8k8 (f16) and mma.m8n8k16 (int8):
+// turing_mma_f16 and turing_mma_s8 issue one k16 / one m16 as two of those, with the fragment layouts of the m16n8k16 forms, so the
+// kernels keep one set of fragments. On sm_80+ the kernels use the m16n8k16 instructions themselves and none of this is called.
 // Provenance, as the contributor of these stand-ins states it (PR #1): written from scratch directly from NVIDIA's public PTX ISA
 // fragment-layout specification using standard CUDA __shfl_sync, __dp4a, __half22float2 and fmaf intrinsics.
 #pragma once
 #include <cuda_fp16.h>
 #include <cstdint>
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+// d += A(16x16 f16) * B(16x8 f16), f32: the two k8 halves, A fragments a[0..1] and a[2..3], B fragments b0 and b1.
+__device__ __forceinline__ void turing_mma_f16(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[2]), "r"(a[3]), "r"(b1));
+}
+
+// d = A(16x16 int8) * B(16x8 int8) + c, int32: rows 0-7 (a0, c0 c1 -> d0 d1) and rows 8-15 (a1, c2 c3 -> d2 d3) of one m16 are two m8
+// products over the same B fragment. Integer arithmetic: the same numbers as the m16n8k16 instruction.
+__device__ __forceinline__ void turing_mma_s8(int* d, uint32_t a0, uint32_t a1, uint32_t b0, int c0, int c1, int c2, int c3) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                 : "=r"(d[0]), "=r"(d[1]) : "r"(a0), "r"(b0), "r"(c0), "r"(c1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                 : "=r"(d[2]), "=r"(d[3]) : "r"(a1), "r"(b0), "r"(c2), "r"(c3));
+}
+#endif
 
 __device__ __forceinline__ uint32_t emul_ldsm_mat(const void* p, int m) {
     const int lane = threadIdx.x & 31, grp = lane >> 2, tid = lane & 3;

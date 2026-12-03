@@ -26,7 +26,7 @@ constexpr int kPitch = 40;  // halves per smem row: 32 + 8 so that ldmatrix is c
 
 __device__ __forceinline__ void ldsm4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
     const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
-    #if __CUDA_ARCH__ >= 800
+    #if __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 #else
     (void)a; emul_ldsm4(r0, r1, r2, r3, p);
@@ -34,7 +34,7 @@ __device__ __forceinline__ void ldsm4(uint32_t& r0, uint32_t& r1, uint32_t& r2, 
 }
 __device__ __forceinline__ void ldsm2(uint32_t& r0, uint32_t& r1, const void* p) {
     const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
-    #if __CUDA_ARCH__ >= 800
+    #if __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
 #else
     (void)a; emul_ldsm2(r0, r1, p);
@@ -43,6 +43,8 @@ __device__ __forceinline__ void ldsm2(uint32_t& r0, uint32_t& r1, const void* p)
 __device__ __forceinline__ void mma_f16(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
     #if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif __CUDA_ARCH__ >= 750
+    turing_mma_f16(d, a, b0, b1);
 #else
     emul_mma_f16(d, a, b0, b1);
 #endif
