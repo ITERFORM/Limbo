@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// Copyright (c) 2026 ITERFORM, Michiel Breur (mwbreur). SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
 #include "sm61_ptx.cuh"
 // src/cuda/gemm_mmq.cuh — the shared-memory int8 tensor-core GEMM kernel (mmq_kernel) and the weight decoders it
@@ -35,6 +35,7 @@ constexpr uint32_t kQ4_K = static_cast<uint32_t>(Type::Q4_K);
 constexpr uint32_t kQ5_K = static_cast<uint32_t>(Type::Q5_K);
 constexpr uint32_t kQ2_K = static_cast<uint32_t>(Type::Q2_K);
 constexpr uint32_t kQ3_K = static_cast<uint32_t>(Type::Q3_K);
+constexpr uint32_t kMXFP4 = static_cast<uint32_t>(Type::MXFP4);
 constexpr uint32_t kNVFP4 = static_cast<uint32_t>(Type::NVFP4);
 
 constexpr int kBN = 128;         // weight rows per block (in shared memory)
@@ -50,6 +51,7 @@ __host__ __device__ constexpr int sb_bytes(uint32_t t) {
     return t == kQ8_0 ? 8 * 34 : t == kQ6_K ? 210 : t == kIQ2_S ? 82 : t == kIQ3_S ? 110 : t == kIQ4_XS ? 136
          : t == kIQ3_XXS ? 98 : t == kIQ2_XXS ? 66 : t == kIQ2_XS ? 74 : t == kIQ1_S ? 50 : t == kIQ1_M ? 56
          : t == kIQ4_NL ? 8 * 18 : t == kQ2_0 ? 4 * 18 : t == kQ4_K ? 144 : t == kQ5_K ? 176 : t == kQ2_K ? 84 : t == kQ3_K ? 110
+         : t == kMXFP4 ? 8 * 17
          : t == kNVFP4 ? 4 * 36 : 0;
 }
 // Columns per weight scale.
@@ -112,6 +114,11 @@ __device__ __forceinline__ void k4_scale_min(int j, const uint8_t* q, int& sc, i
         sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
         mn = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
     }
+}
+
+__device__ __forceinline__ float ue8m0_half_mmq(uint8_t e) {
+    if (e < 2) return __uint_as_float(e == 0 ? 0x00200000u : 0x00400000u);
+    return __uint_as_float(static_cast<uint32_t>(e - 1) << 23);
 }
 
 // NVFP4: ggml's UE4M3 sub-block scale, HALVED to match the doubled E2M1 codebook; 0x00 and 0x7F are zero
@@ -259,6 +266,20 @@ __device__ __forceinline__ void decode8q(const uint8_t* sb, int lane, uint32_t& 
         for (int i = 0; i < 4; ++i) {
             o0 |= (static_cast<uint32_t>(tb.tnl[(w0 >> (8 * i + sh4)) & 0xf]) & 0xffu) << (8 * i);
             o1 |= (static_cast<uint32_t>(tb.tnl[(w1 >> (8 * i + sh4)) & 0xf]) & 0xffu) << (8 * i);
+        }
+        lo = o0;
+        hi = o1;
+    } else if constexpr (TY == kMXFP4) {
+        // 32-element blocks of { 1 UE8M0 scale, 16 nibble-packed E2M1 bytes }: low nibbles 0..15, high nibbles 16..31.
+        const int ib = lane >> 2, l4 = lane & 3, sh = (l4 & 2) ? 4 : 0;
+        const uint8_t* p = sb + 17 * ib;
+        scale = ue8m0_half_mmq(p[0]);
+        const uint8_t* qs = p + 1 + ((l4 & 1) ? 8 : 0);
+        uint32_t o0 = 0, o1 = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            o0 |= fp4_code(static_cast<uint32_t>(qs[i]) >> sh) << (8 * i);
+            o1 |= fp4_code(static_cast<uint32_t>(qs[4 + i]) >> sh) << (8 * i);
         }
         lo = o0;
         hi = o1;
@@ -666,7 +687,7 @@ bool run_mmq(const Args& a, int nt, int bm, int mode, dim3 grid, cudaStream_t s)
 __host__ __device__ constexpr int ext_group(uint32_t t) {
     return (t == kIQ3_XXS || t == kIQ2_XXS || t == kIQ2_XS) ? 1
            : (t == kIQ1_S || t == kIQ1_M || t == kIQ4_NL || t == kQ2_0) ? 2
-           : (t == kQ4_K || t == kQ5_K || t == kQ2_K || t == kQ3_K || t == kNVFP4) ? 3 : 0;
+           : (t == kQ4_K || t == kQ5_K || t == kQ2_K || t == kQ3_K || t == kNVFP4 || t == kMXFP4) ? 3 : 0;
 }
 
 }  // namespace limbo::cuda::mmq
