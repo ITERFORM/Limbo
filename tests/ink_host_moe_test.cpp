@@ -332,6 +332,44 @@ void test_fused_quant_dots() {
     }
 }
 
+void test_mxfp4_fused_dot() {
+    using namespace limbo::inkhost;
+    const uint32_t ty = static_cast<uint32_t>(limbo::Type::MXFP4);
+    const Shape sh{256, 32, 4, 2, 6.0f, 2.5f};
+    std::vector<float> x(2 * 256);
+    uint64_t rng = 0x123456789abcdef0ull;
+    auto next_u32 = [&]() { rng = rng * 6364136223846793005ull + 1442695040888963407ull; return uint32_t(rng >> 32); };
+    for (int i = 0; i < 256; ++i) {
+        float v = float(int(next_u32() % 2001) - 1000) * 1e-3f;
+        x[size_t(i)] = v;
+        x[size_t(256 + i)] = v;
+    }
+    auto fill_mxfp4 = [&](std::vector<uint8_t>& v) {
+        for (uint8_t& b : v) b = uint8_t(next_u32() >> 24);
+        for (size_t o = 0; o + 17 <= v.size(); o += 17) v[o] = uint8_t(118 + (v[o] & 15));
+    };
+    HostMoe moe(1);
+    const int32_t ids1[2] = {0, 1}, ids2[4] = {0, 1, 0, 1};
+    const float w1[2] = {0.6f, 0.4f}, w2[4] = {0.6f, 0.4f, 0.6f, 0.4f};
+    const uint64_t rb_gu = limbo::type_bytes(ty, uint64_t(sh.n_embd));
+    const uint64_t rb_dn = limbo::type_bytes(ty, uint64_t(sh.n_ff));
+    std::vector<uint8_t> gu(size_t(sh.n_expert) * size_t(2 * sh.n_ff) * size_t(rb_gu));
+    std::vector<uint8_t> dn(size_t(sh.n_expert) * size_t(sh.n_embd) * size_t(rb_dn));
+    fill_mxfp4(gu);
+    fill_mxfp4(dn);
+    LayerExperts L{};
+    L.gate_up = gu.data(); L.down = dn.data(); L.gu_type = ty; L.dn_type = ty;
+    std::vector<float> out1(256, 0.0f), out2(2 * 256, 0.0f);
+    std::string err;
+    CHECK(moe.run(sh, L, x.data(), 256, ids1, w1, 1, out1.data(), &err), "MXFP4: 1-token fused run");
+    CHECK(moe.run(sh, L, x.data(), 256, ids2, w2, 2, out2.data(), &err), "MXFP4: 2-token decode+dot run");
+    bool live = false;
+    for (int i = 0; i < 256; ++i) live = live || out1[size_t(i)] != 0.0f;
+    CHECK(live, "MXFP4: outputs compared are not all zero");
+    CHECK(std::memcmp(out1.data(), out2.data(), 256 * sizeof(float)) == 0,
+          "MXFP4: fused 1-token dot bit-identical to 2-token decode+dot");
+}
+
 int main() {
     const uint32_t BF = static_cast<uint32_t>(Type::BF16), F16 = static_cast<uint32_t>(Type::F16), F32 = static_cast<uint32_t>(Type::F32);
     Shape small{256, 96, 16, 4, 6.0f, 2.5f};
@@ -435,5 +473,6 @@ int main() {
               "expert_bytes: the BF16 expert of the real layers is 15.19 MiB");
     }
     test_fused_quant_dots();
+    test_mxfp4_fused_dot();
     return limbo::test::finish("ink_host_moe");
 }
