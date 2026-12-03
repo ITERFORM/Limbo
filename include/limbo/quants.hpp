@@ -109,5 +109,8 @@ bool supported(uint32_t type);
 
 // Decodes n elements of `type` from src into dst. false when the type is not implemented.
 bool dequant_row(uint32_t type, const uint8_t* src, float* dst, uint64_t n);
+// The scalar reference decoder, one plain loop per format. dequant_row gives exactly these bits (the AVX2 forms of the grid and nibble
+// formats are held to it by tests/quants_test.cpp); it is here so a test can say so.
+bool dequant_row_ref(uint32_t type, const uint8_t* src, float* dst, uint64_t n);
 
 }  // namespace limbo::quants

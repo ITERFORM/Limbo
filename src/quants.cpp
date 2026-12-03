@@ -10,6 +10,8 @@
 
 #include "limbo/types.hpp"
 
+#include <immintrin.h>
+
 #include <algorithm>
 #include <cmath>
 
@@ -456,6 +458,396 @@ void deq_nvfp4(const uint8_t* src, float* dst, uint64_t n) {
     }
 }
 
+
+// ---- AVX2 forms of the grid and nibble formats --------------------------------------------------
+// The scalar decoders above are the reference; these produce the same BITS, not "close": every value is one float multiply of an exactly
+// converted integer by a scale computed with the scalar code's own expression (copied, not rearranged), and a sign flip, which is exact.
+// Compiled for "avx2" only, never with "fma", so the compiler has no multiply-add to contract. A row costs a few hundred ns instead of
+// ~10 us for the grid formats: on a host expert the decode, not the dot after it, is what the CPU spends (docs/inkling2.md). The unit
+// test (tests/quants_test.cpp) holds every one of them to dequant_row_ref bit for bit on random blocks.
+#define LIMBO_AVX2 __attribute__((target("avx2")))
+
+bool have_avx2() {
+    static const bool v = (__builtin_cpu_init(), __builtin_cpu_supports("avx2") != 0);
+    return v;
+}
+
+// db * float(b[j]) for the eight bytes in the low half of `b8`.
+LIMBO_AVX2 inline __m256 mag8(__m256 db, __m128i b8) { return _mm256_mul_ps(db, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b8))); }
+
+// Bit j of `signs` negates lane j.
+LIMBO_AVX2 inline __m256 flip8(__m256 v, unsigned signs) {
+    const __m256i bit = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i m = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(int(signs)), bit), bit);
+    return _mm256_xor_ps(v, _mm256_castsi256_ps(_mm256_and_si256(m, _mm256_set1_epi32(int(0x80000000u)))));
+}
+
+LIMBO_AVX2 inline __m128i grid8(uint64_t g) { return _mm_cvtsi64_si128(static_cast<long long>(g)); }
+LIMBO_AVX2 inline __m128i grid4x2(uint32_t g1, uint32_t g2) { return grid8(uint64_t(g1) | (uint64_t(g2) << 32)); }
+
+LIMBO_AVX2 void deq_iq2_s_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    for (uint64_t b = 0; b < n; b += 256, src += 82) {
+        const float d = scale_at(src);
+        const uint8_t* qs = src + 2;
+        const uint8_t* qh = qs + 64;
+        const uint8_t* signs = qs + 32;
+        const uint8_t* scales = qh + 8;
+        float* out = dst + b;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const float dl0 = d * (0.5f + float(scales[ib32] & 0xf)) * 0.25f;
+            const float dl1 = d * (0.5f + float(scales[ib32] >> 4)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const __m256 dl = _mm256_set1_ps((l / 2 == 0) ? dl0 : dl1);
+                const unsigned idx = unsigned(qs[l]) | ((unsigned(qh[ib32]) << (8 - 2 * l)) & 0x300u);
+                _mm256_storeu_ps(out, flip8(mag8(dl, grid8(kIq2sGrid[idx])), signs[l]));
+                out += 8;
+            }
+            qs += 4;
+            signs += 4;
+        }
+    }
+}
+
+LIMBO_AVX2 void deq_iq3_s_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    for (uint64_t b = 0; b < n; b += 256, src += 110) {
+        const float d = scale_at(src);
+        const uint8_t* qs = src + 2;
+        const uint8_t* qh = qs + 64;
+        const uint8_t* signs = qh + 8;
+        const uint8_t* scales = signs + 32;
+        float* out = dst + b;
+        for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+            const float db1 = d * (1.f + 2.f * float(scales[ib32 / 2] & 0xf));
+            const float db2 = d * (1.f + 2.f * float(scales[ib32 / 2] >> 4));
+            for (int pass = 0; pass < 2; ++pass) {
+                const __m256 db = _mm256_set1_ps(pass == 0 ? db1 : db2);
+                for (int l = 0; l < 4; ++l) {
+                    const unsigned i1 = unsigned(qs[2 * l + 0]) | ((unsigned(qh[pass]) << (8 - 2 * l)) & 256u);
+                    const unsigned i2 = unsigned(qs[2 * l + 1]) | ((unsigned(qh[pass]) << (7 - 2 * l)) & 256u);
+                    _mm256_storeu_ps(out, flip8(mag8(db, grid4x2(kIq3sGrid[i1], kIq3sGrid[i2])), signs[l]));
+                    out += 8;
+                }
+                qs += 8;
+                signs += 4;
+            }
+            qh += 2;
+        }
+    }
+}
+
+LIMBO_AVX2 void deq_iq2_xxs_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    for (uint64_t b = 0; b < n; b += 256, src += 66) {
+        const float d = scale_at(src);
+        const uint8_t* qs = src + 2;
+        float* out = dst + b;
+        for (int ib32 = 0; ib32 < 8; ++ib32, qs += 8) {
+            const uint32_t idx_word = rd32(qs), sign_word = rd32(qs + 4);
+            const __m256 db = _mm256_set1_ps(d * (0.5f + float(sign_word >> 28)) * 0.25f);
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t grid = kIq2xxsGrid[(idx_word >> (8 * l)) & 0xff];
+                _mm256_storeu_ps(out, flip8(mag8(db, grid8(grid)), kSignsIq2xs[(sign_word >> (7 * l)) & 127]));
+                out += 8;
+            }
+        }
+    }
+}
+
+LIMBO_AVX2 void deq_iq2_xs_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    for (uint64_t b = 0; b < n; b += 256, src += 74) {
+        const float d = scale_at(src);
+        const uint8_t* qs = src + 2;
+        const uint8_t* scales = src + 66;
+        float* out = dst + b;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const float db[2] = {d * (0.5f + float(scales[ib32] & 0xf)) * 0.25f, d * (0.5f + float(scales[ib32] >> 4)) * 0.25f};
+            for (int l = 0; l < 4; ++l) {
+                const unsigned q = rd16(qs + 2 * (4 * ib32 + l));
+                _mm256_storeu_ps(out, flip8(mag8(_mm256_set1_ps(db[l / 2]), grid8(kIq2xsGrid[q & 511])), kSignsIq2xs[q >> 9]));
+                out += 8;
+            }
+        }
+    }
+}
+
+LIMBO_AVX2 void deq_iq3_xxs_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    for (uint64_t b = 0; b < n; b += 256, src += 98) {
+        const float d = scale_at(src);
+        const uint8_t* qs = src + 2;
+        const uint8_t* tail = qs + 64;
+        float* out = dst + b;
+        for (int ib32 = 0; ib32 < 8; ++ib32, qs += 8) {
+            const uint32_t word = rd32(tail + 4 * ib32);
+            const __m256 db = _mm256_set1_ps(d * (0.5f + float(word >> 28)) * 0.5f);
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t signs = kSignsIq2xs[(word >> (7 * l)) & 127];
+                _mm256_storeu_ps(out, flip8(mag8(db, grid4x2(kIq3xxsGrid[qs[2 * l + 0]], kIq3xxsGrid[qs[2 * l + 1]])), signs));
+                out += 8;
+            }
+        }
+    }
+}
+
+// IQ4_NL: the 16 nibble codes of the low halves through the value table, then the high halves; d * float(int8).
+LIMBO_AVX2 void deq_iq4_nl_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4NlValues));
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    for (uint64_t b = 0; b < n; b += 32, src += 18) {
+        const __m256 d = _mm256_set1_ps(scale_at(src));
+        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m0f));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
+        _mm256_storeu_ps(dst + b + 0, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo))));
+        _mm256_storeu_ps(dst + b + 8, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)))));
+        _mm256_storeu_ps(dst + b + 16, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi))));
+        _mm256_storeu_ps(dst + b + 24, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)))));
+    }
+}
+
+// Q2_0: element j is code (qs[j / 4] >> 2 * (j % 4)) & 3, i.e. bits 2j.. of the little-endian 16 bits holding its eight neighbours.
+LIMBO_AVX2 void deq_q2_0_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    const __m256i shifts = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i three = _mm256_set1_epi32(3), one = _mm256_set1_epi32(1);
+    for (uint64_t b = 0; b < n; b += 64, src += 18) {
+        const __m256 d = _mm256_set1_ps(scale_at(src));
+        const uint8_t* qs = src + 2;
+        for (int m = 0; m < 8; ++m) {
+            const __m256i code = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(int(rd16(qs + 2 * m))), shifts), three);
+            _mm256_storeu_ps(dst + b + 8 * m, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(code, one)), d));
+        }
+    }
+}
+
+// IQ1_S: dl * (grid_i8 + delta), the grid byte signed.
+LIMBO_AVX2 void deq_iq1_s_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    for (uint64_t b = 0; b < n; b += 256, src += 50) {
+        const float d = scale_at(src);
+        const uint8_t* qs = src + 2;
+        const uint8_t* qh = src + 34;
+        float* out = dst + b;
+        for (int ib = 0; ib < 8; ++ib, qs += 4) {
+            const unsigned h = rd16(qh + 2 * ib);
+            const __m256 dl = _mm256_set1_ps(d * float(2 * ((h >> 12) & 7) + 1));
+            const __m256 delta = _mm256_set1_ps((h & 0x8000) ? -kIq1Delta : kIq1Delta);
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t grid = kIq1sGrid[unsigned(qs[l]) | (((h >> (3 * l)) & 7) << 8)];
+                const __m256 g = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(grid8(grid)));
+                _mm256_storeu_ps(out, _mm256_mul_ps(dl, _mm256_add_ps(g, delta)));
+                out += 8;
+            }
+        }
+    }
+}
+
+
+// 16 unsigned bytes (values < 256) to floats, two vectors.
+LIMBO_AVX2 inline void u8x16_to_f(__m128i b, __m256& lo, __m256& hi) {
+    lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b));
+    hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(b, 8)));
+}
+LIMBO_AVX2 inline void i8x16_to_f(__m128i b, __m256& lo, __m256& hi) {
+    lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b));
+    hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b, 8)));
+}
+// d * x - m over 16 values, the scalar code's multiply and then subtract.
+LIMBO_AVX2 inline void store_dm16(float* out, __m128i bytes, float d, float m) {
+    __m256 lo, hi;
+    u8x16_to_f(bytes, lo, hi);
+    const __m256 dv = _mm256_set1_ps(d), mv = _mm256_set1_ps(m);
+    _mm256_storeu_ps(out, _mm256_sub_ps(_mm256_mul_ps(dv, lo), mv));
+    _mm256_storeu_ps(out + 8, _mm256_sub_ps(_mm256_mul_ps(dv, hi), mv));
+}
+LIMBO_AVX2 inline void store_d16(float* out, __m256 lo, __m256 hi, float d) {
+    const __m256 dv = _mm256_set1_ps(d);
+    _mm256_storeu_ps(out, _mm256_mul_ps(dv, lo));
+    _mm256_storeu_ps(out + 8, _mm256_mul_ps(dv, hi));
+}
+LIMBO_AVX2 inline __m128i ld16(const uint8_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); }
+
+LIMBO_AVX2 void deq_q8_0_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    for (uint64_t i = 0; i < n; i += 32, src += 34) {
+        const float d = scale_at(src);
+        __m256 a, b, c, e;
+        i8x16_to_f(ld16(src + 2), a, b);
+        i8x16_to_f(ld16(src + 18), c, e);
+        store_d16(dst + i, a, b, d);
+        store_d16(dst + i + 16, c, e, d);
+    }
+}
+
+LIMBO_AVX2 void deq_q2_k_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    const __m128i three = _mm_set1_epi8(3);
+    for (uint64_t b = 0; b < n; b += 256, src += 84) {
+        const uint8_t* scales = src;
+        const uint8_t* q = src + 16;
+        const float d = scale_at(src + 80);
+        const float dmin = scale_at(src + 82);
+        float* out = dst + b;
+        int is = 0;
+        for (int half = 0; half < 2; ++half) {
+            for (int j = 0, shift = 0; j < 4; ++j, shift += 2) {
+                const uint8_t sc0 = scales[is++];
+                store_dm16(out, _mm_and_si128(_mm_srli_epi16(ld16(q), shift), three), d * float(sc0 & 0xF), dmin * float(sc0 >> 4));
+                out += 16;
+                const uint8_t sc1 = scales[is++];
+                store_dm16(out, _mm_and_si128(_mm_srli_epi16(ld16(q + 16), shift), three), d * float(sc1 & 0xF), dmin * float(sc1 >> 4));
+                out += 16;
+            }
+            q += 32;
+        }
+    }
+}
+
+LIMBO_AVX2 void deq_q3_k_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    const __m128i three = _mm_set1_epi8(3), four = _mm_set1_epi8(4), zero = _mm_setzero_si128();
+    for (uint64_t b = 0; b < n; b += 256, src += 110) {
+        const uint8_t* hm = src;
+        const uint8_t* q = src + 32;
+        const float d_all = scale_at(src + 108);
+        int8_t scales[16];
+        q3_k_scales(src + 96, scales);
+        float* out = dst + b;
+        int is = 0;
+        uint8_t m = 1;
+        for (int half = 0; half < 2; ++half) {
+            for (int j = 0, shift = 0; j < 4; ++j, shift += 2, m <<= 1) {
+                const __m128i mm = _mm_set1_epi8(char(m));
+                for (int g = 0; g < 2; ++g) {   // the two 16-lane groups of the step, each with its own scale
+                    const __m128i q2 = _mm_and_si128(_mm_srli_epi16(ld16(q + 16 * g), shift), three);
+                    const __m128i unset = _mm_cmpeq_epi8(_mm_and_si128(ld16(hm + 16 * g), mm), zero);   // bit clear: the value is 4 lower
+                    __m256 lo, hi;
+                    i8x16_to_f(_mm_sub_epi8(q2, _mm_and_si128(unset, four)), lo, hi);
+                    store_d16(out, lo, hi, d_all * float(scales[is++] - 32));
+                    out += 16;
+                }
+            }
+            q += 32;
+        }
+    }
+}
+
+LIMBO_AVX2 void deq_q4_k_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    for (uint64_t b = 0; b < n; b += 256, src += 144) {
+        const float d = scale_at(src);
+        const float dmin = scale_at(src + 2);
+        const uint8_t* scales = src + 4;
+        const uint8_t* q = src + 16;
+        int is = 0;
+        float* out = dst + b;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc, mn;
+            k4_scale_min(is + 0, scales, &sc, &mn);
+            const float d1 = d * float(sc), m1 = dmin * float(mn);
+            k4_scale_min(is + 1, scales, &sc, &mn);
+            const float d2 = d * float(sc), m2 = dmin * float(mn);
+            for (int h = 0; h < 2; ++h) {
+                const __m128i bytes = ld16(q + 16 * h);
+                store_dm16(out + 16 * h, _mm_and_si128(bytes, m0f), d1, m1);
+                store_dm16(out + 32 + 16 * h, _mm_and_si128(_mm_srli_epi16(bytes, 4), m0f), d2, m2);
+            }
+            out += 64;
+            q += 32;
+            is += 2;
+        }
+    }
+}
+
+LIMBO_AVX2 void deq_q5_k_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    const __m128i m0f = _mm_set1_epi8(0x0f), sixteen = _mm_set1_epi8(16), zero = _mm_setzero_si128();
+    for (uint64_t b = 0; b < n; b += 256, src += 176) {
+        const float d = scale_at(src);
+        const float dmin = scale_at(src + 2);
+        const uint8_t* scales = src + 4;
+        const uint8_t* qh = src + 16;
+        const uint8_t* ql = src + 48;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        float* out = dst + b;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc, mn;
+            k4_scale_min(is + 0, scales, &sc, &mn);
+            const float d1 = d * float(sc), m1 = dmin * float(mn);
+            k4_scale_min(is + 1, scales, &sc, &mn);
+            const float d2 = d * float(sc), m2 = dmin * float(mn);
+            const __m128i mu1 = _mm_set1_epi8(char(u1)), mu2 = _mm_set1_epi8(char(u2));
+            for (int h = 0; h < 2; ++h) {
+                const __m128i bytes = ld16(ql + 16 * h), high = ld16(qh + 16 * h);
+                const __m128i b1 = _mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(high, mu1), zero), sixteen);   // bit set: +16
+                const __m128i b2 = _mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(high, mu2), zero), sixteen);
+                store_dm16(out + 16 * h, _mm_add_epi8(_mm_and_si128(bytes, m0f), b1), d1, m1);
+                store_dm16(out + 32 + 16 * h, _mm_add_epi8(_mm_and_si128(_mm_srli_epi16(bytes, 4), m0f), b2), d2, m2);
+            }
+            out += 64;
+            ql += 32;
+            is += 2;
+            u1 = uint8_t(u1 << 2);
+            u2 = uint8_t(u2 << 2);
+        }
+    }
+}
+
+LIMBO_AVX2 void deq_q6_k_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    const __m128i m0f = _mm_set1_epi8(0x0f), three = _mm_set1_epi8(3), thirty2 = _mm_set1_epi8(32);
+    for (uint64_t b = 0; b < n; b += 256, src += 210) {
+        const uint8_t* ql = src;
+        const uint8_t* qh = src + 128;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(src + 192);
+        const float d = scale_at(src + 208);
+        float* out = dst + b;
+        for (int half = 0; half < 2; ++half) {
+            for (int g = 0; g < 2; ++g) {   // l = 16 g .. 16 g + 15, one scale index each
+                const __m128i a = ld16(ql + 16 * g), c = ld16(ql + 32 + 16 * g), h = ld16(qh + 16 * g);
+                const __m128i h0 = _mm_slli_epi16(_mm_and_si128(h, three), 4);
+                const __m128i h1 = _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(h, 2), three), 4);
+                const __m128i h2 = _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(h, 4), three), 4);
+                const __m128i h3 = _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(h, 6), three), 4);
+                const __m128i q1 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(a, m0f), h0), thirty2);
+                const __m128i q2 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(c, m0f), h1), thirty2);
+                const __m128i q3 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(a, 4), m0f), h2), thirty2);
+                const __m128i q4 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(c, 4), m0f), h3), thirty2);
+                __m256 lo, hi;
+                i8x16_to_f(q1, lo, hi);
+                store_d16(out + 16 * g + 0, lo, hi, d * float(sc[g + 0]));
+                i8x16_to_f(q2, lo, hi);
+                store_d16(out + 16 * g + 32, lo, hi, d * float(sc[g + 2]));
+                i8x16_to_f(q3, lo, hi);
+                store_d16(out + 16 * g + 64, lo, hi, d * float(sc[g + 4]));
+                i8x16_to_f(q4, lo, hi);
+                store_d16(out + 16 * g + 96, lo, hi, d * float(sc[g + 6]));
+            }
+            out += 128;
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+    }
+}
+
+LIMBO_AVX2 void deq_iq4_xs_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4NlValues));
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    for (uint64_t b = 0; b < n; b += 256, src += 136) {
+        const float d = scale_at(src);
+        const uint16_t scales_h = rd16(src + 2);
+        const uint8_t* scales_l = src + 4;
+        const uint8_t* qs = src + 8;
+        float* out = dst + b;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = int((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf) | (int((scales_h >> (2 * ib)) & 3) << 4);
+            const __m256 dl = _mm256_set1_ps(d * float(ls - 32));
+            const __m128i q = ld16(qs);
+            const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m0f));
+            const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
+            _mm256_storeu_ps(out + 0, _mm256_mul_ps(dl, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo))));
+            _mm256_storeu_ps(out + 8, _mm256_mul_ps(dl, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)))));
+            _mm256_storeu_ps(out + 16, _mm256_mul_ps(dl, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi))));
+            _mm256_storeu_ps(out + 24, _mm256_mul_ps(dl, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)))));
+            out += 32;
+            qs += 16;
+        }
+    }
+}
+
 }  // namespace
 
 bool supported(uint32_t type) {
@@ -487,6 +879,31 @@ bool supported(uint32_t type) {
 }
 
 bool dequant_row(uint32_t type, const uint8_t* src, float* dst, uint64_t n) {
+    if (have_avx2()) {
+        const bool whole256 = n % 256 == 0;
+        switch (static_cast<Type>(type)) {
+            case Type::IQ2_XXS: if (whole256) { deq_iq2_xxs_avx2(src, dst, n); return true; } break;
+            case Type::IQ2_XS: if (whole256) { deq_iq2_xs_avx2(src, dst, n); return true; } break;
+            case Type::IQ2_S: if (whole256) { deq_iq2_s_avx2(src, dst, n); return true; } break;
+            case Type::IQ3_XXS: if (whole256) { deq_iq3_xxs_avx2(src, dst, n); return true; } break;
+            case Type::IQ3_S: if (whole256) { deq_iq3_s_avx2(src, dst, n); return true; } break;
+            case Type::IQ1_S: if (whole256) { deq_iq1_s_avx2(src, dst, n); return true; } break;
+            case Type::IQ4_NL: if (n % 32 == 0) { deq_iq4_nl_avx2(src, dst, n); return true; } break;
+            case Type::IQ4_XS: if (whole256) { deq_iq4_xs_avx2(src, dst, n); return true; } break;
+            case Type::Q8_0: if (n % 32 == 0) { deq_q8_0_avx2(src, dst, n); return true; } break;
+            case Type::Q2_K: if (whole256) { deq_q2_k_avx2(src, dst, n); return true; } break;
+            case Type::Q3_K: if (whole256) { deq_q3_k_avx2(src, dst, n); return true; } break;
+            case Type::Q4_K: if (whole256) { deq_q4_k_avx2(src, dst, n); return true; } break;
+            case Type::Q5_K: if (whole256) { deq_q5_k_avx2(src, dst, n); return true; } break;
+            case Type::Q6_K: if (whole256) { deq_q6_k_avx2(src, dst, n); return true; } break;
+            case Type::Q2_0: if (n % 64 == 0) { deq_q2_0_avx2(src, dst, n); return true; } break;
+            default: break;
+        }
+    }
+    return dequant_row_ref(type, src, dst, n);
+}
+
+bool dequant_row_ref(uint32_t type, const uint8_t* src, float* dst, uint64_t n) {
     switch (static_cast<Type>(type)) {
         case Type::F32: deq_f32(src, dst, n); return true;
         case Type::F16: deq_f16(src, dst, n); return true;

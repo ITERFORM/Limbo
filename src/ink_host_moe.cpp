@@ -137,6 +137,31 @@ LIMBO_AVX2 void deq_nvfp4_avx2(const uint8_t* src, float* dst, uint64_t n) {
     }
 }
 
+// An NVFP4 row dotted with x, the decode folded into the dot. The weights are the floats deq_nvfp4_avx2 writes (a lookup and one multiply,
+// exact), met by the two accumulators dot_f32_avx2 keeps: one 16-element sub-block is one of its iterations (the low nibbles are the
+// first 8 lanes, the high nibbles the next 8), so this is dot_f32(decoded row, x) bit for bit, without the row going out to memory
+// as 4 bytes an element and coming back. Used where one token reads the row: decode and verify; where several share it, decoding once
+// and dotting each is cheaper. n a multiple of 64.
+LIMBO_AVX2 float dot_nvfp4_avx2(const uint8_t* src, const float* x, int n) {
+    const float* scale = ue4m3_table();
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (int b = 0; b < n; b += 64, src += 36) {
+        for (int s = 0; s < 4; ++s) {
+            const __m128i q = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 4 + 8 * s));
+            const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m0f));
+            const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
+            const __m256 d = _mm256_set1_ps(scale[src[s]]);
+            const __m256 w0 = _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)));
+            const __m256 w1 = _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)));
+            a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + b + 16 * s), a0);
+            a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + b + 16 * s + 8), a1);
+        }
+    }
+    return hsum(_mm256_add_ps(a0, a1));
+}
+
 inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 constexpr int kRowBlock = 64;   // rows per task: ~300 KB of bf16 weights, long enough to amortise the hand-off
@@ -311,8 +336,14 @@ bool HostMoe::run(const Shape& s, const LayerExperts& L, const float* x, int x_s
                                   const float* in, size_t in_stride_of_slot, bool in_is_x, float* o, size_t o_stride, int worker) {
         float* buf = P.rowbuf[size_t(worker)].data();
         const int s0 = P.start[size_t(ex)], s1 = P.start[size_t(ex) + 1];
+        const bool fuse = !bf && s1 - s0 == 1 && type == static_cast<uint32_t>(Type::NVFP4) && have_avx2() && k % 64 == 0;
         for (int r = r0; r < r1; ++r) {
             const uint8_t* row = base + uint64_t(r) * row_bytes;
+            if (fuse) {
+                const float* v = in_is_x ? in + size_t(P.order[size_t(s0)] / nu) * size_t(x_stride) : in + size_t(s0) * in_stride_of_slot;
+                o[size_t(s0) * o_stride + size_t(r)] = dot_nvfp4_avx2(row, v, k);
+                continue;
+            }
             const float* dec = nullptr;
             if (!bf) {
                 decode_row(type, row, buf, uint64_t(k));

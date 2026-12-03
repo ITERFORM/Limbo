@@ -44,6 +44,7 @@ public:
     int n_split_layers() const;  // layers whose experts are split between the card and the host
     int n_host_experts() const;  // routed experts on the host, over every layer (a whole host layer counts all of its)
     int n_ctx() const;
+    int n_graph_segments() const;  // CUDA graph segments the decode pass (with the head) was captured as: 1 with nothing on the host, one more per host hand-off; 0 before the first step or when it runs launch by launch
     int n_slots() const;   // the visit slots (each with its own K/V cache and conv history)
 
     // Queues one whole forward pass of `token` at position `pos` (positions in order from 0 after reset()).

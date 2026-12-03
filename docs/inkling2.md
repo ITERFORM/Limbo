@@ -412,8 +412,8 @@ Measured on this box (RTX 4060 Ti 16 GB, Q8_K_XL): the defaults (ctx 65,536, DSp
 desktop using the card; see the end of "Placement by expert"); at `--ctx 2048` five layers move and the same file decodes 20.6 tok/s and prefills a
 2,006-token prompt at 81.9 tok/s; the first request after the start is cold (the page cache fills from disk). The
 all-resident IQ2_XXS is 50 tok/s, so this is a way to run a file that does not fit, not a way to make it fast: fewer host
-layers is faster, so a smaller `--ctx` or `--kv q8` is the first knob. Numbers, the gate table and what is not done
-(a CUDA graph in segments between the hand-offs, a fused NVFP4 host dot): `bench/inkling2-host-experts-2026-12-02.md`.
+layers is faster, so a smaller `--ctx` or `--kv q8` is the first knob. Numbers, the gate table, the host kernels and the
+segmented graph (off by default, `LIMBO_INK_SEG_GRAPH=1`): `bench/inkling2-host-experts-2026-12-02.md`.
 
 **Placement by expert.** Whole layers were the coarse grain: a layer is 128 experts and the router picks 8 per token, so moving
 a whole layer also moves the experts picked most often, and the looped layers (6..17, each visited three times a token)
@@ -496,7 +496,14 @@ only to a few percent; the verify pass is the cleaner signal: 261-279 ms whole-l
 217-223 with a same-prompt profile, and 275-300 with another prompt's profile, no better than whole layers. At `--ctx 2048` and a 1,904-token
 prompt the prompt pass is faster (82.5 against 78.3 tok/s: the split layers' experts mostly run on the card) and decode is
 level. Placing by expert lowers the floor and the cost of a given shortfall; it does not make a card that already ran the
-file faster in any way that matters, and a profile is a refinement, not the point. Not done: a CUDA graph in segments between
-the hand-offs (any host layer disables the graph and costs ~15-20 ms a token on the IQ3_S file, which is the next lever), a
-fused NVFP4 host dot, and the same planner for `qwen4exp`.
+file faster in any way that matters, and a profile is a refinement, not the point.
+
+**Host kernels, and a graph in segments.** The host's row decoders have AVX2 forms that give the scalar code's bits (IQ3_S 16x,
+the IQ2 types 21-23x, K-quants 4-8x faster a row) and NVFP4's dot is fused (1.9x); a 39-token prompt piece with half of every
+layer's experts on the host takes 0.7 s instead of 2.5, decode moves a few percent (a hand-off a visit dominates it). The pass
+can also be captured as one graph per stretch between two hand-offs, `LIMBO_INK_SEG_GRAPH=1`: bit for bit the same logits as
+launching one by one, and on the one card it was timed on (shared with a compositor and a video player) half as fast on IQ3_S
+(1.8 against 3.4 tok/s), cause unknown, so a pass with host experts is launched one by one unless asked. `qwen4exp` places per
+expert already, by its own slot cache (`docs/flash-next.md` 6.5), so the planner is not ported to it. Measurements and what was
+not shown (an idle card, a real 8 GB card): `bench/inkling2-host-experts-2026-12-02.md`, "Host kernels and segmented graphs".
 

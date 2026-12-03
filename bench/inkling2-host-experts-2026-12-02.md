@@ -92,13 +92,12 @@ plus the F32 copies of the small BF16 tensors) and 873 MiB for the reserve, the 
   quality (only that a reply came back), an actual 8 GB card (its context and display take memory this simulation does
   not), and any GPU older than Ampere, which the kernels do not build for (`mk/cuda.mk`).
 
-## What is not done
+## What was open at this point
 
-- A CUDA graph in segments between the hand-offs (the pass minus the host layers, captured piecewise).
-- A fused NVFP4 dot on the host (today a row is decoded to floats, then dotted with each token's activation; the BF16 layers
-  take a direct AVX2 dot).
-- The generic path for the other weight types (IQ1_S / IQ2 / IQ3 / K-quants) decodes a row at a time through
-  `quants::dequant_row`: correct and gated, a few times slower than BF16. Only the Q8_K_XL and IQ3_S files were run with it.
+Three things were open when the whole-layer version above was written: a CUDA graph in segments between the hand-offs, a fused
+NVFP4 dot on the host, and host kernels for the other weight types (the generic path decoded a row at a time through
+`quants::dequant_row`, a few times slower than BF16). All three were taken up on 2026-12-03; what came of each, measured, is
+the last section of this note ("Host kernels and segmented graphs").
 
 ## Placement by expert (2026-12-02, later the same day)
 
@@ -219,12 +218,102 @@ per-run routing profiles on the IQ3_S file over 116 tokens: `LIMBO_INK_PLANES=1`
 the host) flips ~159 routes and moves a 32-token piece's last-row logits by 0.87; the host placements flip ~15 and move it by
 0.13; the whole-layer path flips the same cells; three planes flip none (2.2e-3).
 
-### What is not done
+## Host kernels and segmented graphs (2026-12-03)
 
-- A CUDA graph in segments between the hand-offs: any host layer drops the graph, ~15-20 ms a token on the IQ3_S file.
-- A fused NVFP4 host dot, and host kernels for the IQ3_S / IQ2 / K-quant types beyond the generic row path.
-- The same planner for `qwen4exp`, and a measurement on a real 8 GB card (this is a simulation by holding memory).
-- Nothing left unchecked in the gates: the kernels were mutation-checked, and so was the host share's add on the GPU path.
-  Skipping the add for one-row decode, for 8-row `step_rows` and for prompt pieces (a temporary switch, removed) turned
-  `cuda_ink_place_test` red on exactly the path it broke (6, 9 and 5 failed checks: the greedy token and the logit bars of
-  `step`, `step_rows` and `prefill_rows` respectively); the same binary unmutated passed.
+Same machine (RTX 4060 Ti 16 GB, CUDA 13.4.92, 32 GB RAM). Builds: **A** is the build installed on the box, `6e9ab26`
+(per-expert placement, before this work); **B** is branch `ink-host-perf` on top of it. Server runs are interleaved A, B, A, B
+in one session on 2026-12-03 with the same flags (`--ctx 4096 --spec off`), 64 greedy tokens per request, two requests per
+start (the Q8_K_XL rows read the second, the first one pays for the page cache). **The GPU was not idle for any of them:** the display compositor, a browser
+and a video player were using it (`nvidia-smi` read 100 % utilisation before every start, the browser's GPU process 99 % of the
+SMs), so the absolute rates are those of a shared card, are not comparable with the rates above (other days, other load), and
+only the A-against-B pairs mean anything. One request of the first A/B ran at 16 tok/s on A with the tiny-share placement, as
+fast as the all-resident control (13.8-13.9 tok/s); it did not recur and I do not know why.
+
+### Host decoders and the fused NVFP4 dot
+
+`quants::dequant_row` had one plain loop per format. The grid and nibble formats now have AVX2 forms that produce exactly the
+scalar bits (the scale expression of the scalar code is copied term for term, no FMA contraction is allowed to change it, the
+kernels are compiled for `avx2` without `fma`); `quants::dequant_row_ref` keeps the scalar code as the reference the test
+compares against. Single thread, a 2,304-element row, best of five passes (a throwaway harness, not in the tree, over 512
+random rows per type; it counted 0 of 512 rows with a differing non-NaN value for every type):
+
+| type | scalar ns/row | AVX2 ns/row | factor |
+|---|---|---|---|
+| IQ3_S | 9,746 | 598 | 16.3x |
+| IQ3_XXS | 8,950 | 460 | 19.5x |
+| IQ2_XXS / IQ2_XS / IQ2_S | 9,736 / 10,044 / 10,545 | 421 / 472 / 475 | 23.1x / 21.3x / 22.2x |
+| IQ1_S | 1,918 | 529 | 3.6x |
+| IQ4_NL / IQ4_XS | 1,154 / 1,161 | 238 / 228 | 4.8x / 5.1x |
+| Q2_0 | 2,000 | 300 | 6.7x |
+| Q2_K / Q3_K / Q4_K / Q5_K / Q6_K | 1,432 / 1,958 / 1,319 / 1,850 / 2,222 | 342 / 338 / 310 / 373 / 292 | 4.2x / 5.8x / 4.3x / 5.0x / 7.6x |
+| Q8_0 | 991 | 223 | 4.5x |
+| NVFP4 (decode alone) | 1,655 | 1,655 | 1.0x (not changed) |
+
+NVFP4 is the Q8_K_XL file's expert type, and its decode was already vectorised. What changed is the dot: `HostMoe` decoded
+a row to floats and then dotted it with each token's activation; the fused kernel dots the nibbles directly, with the same
+two accumulators `dot_f32_avx2` uses, so the sum is the same bits. In a standalone copy of the kernel (`nvfp4fuse`, 40
+repetitions): 393 against 204 ns per 2,304-element row (1.93x) and 194 against 103 ns per 1,152 (1.88x), bits identical.
+
+Gates: `tests/quants_test.cpp` compares `dequant_row` with the scalar reference over 15 formats with finite scales, bit for bit,
+and was mutation-checked (a deliberately wrong AVX2 form turned it red, 1 failed check; the unmutated binary passed);
+`tests/ink_host_moe_test.cpp` runs the fused and the unfused NVFP4 dot (one token against two identical ones) and demands the
+same bits (mutated: 4 failed checks; unmutated: passed). Corrupt files with a NaN or infinite scale may differ in the NaN's payload bits between the two forms; nothing
+reads a NaN's payload.
+
+End to end, A against B (default flags, no segmented graphs):
+
+| scenario | prompt pass, 39 tokens | decode |
+|---|---|---|
+| IQ3_S file, half of every layer's experts on the host (`LIMBO_INK_HOST_EXPERTS=0.5`), 3 rounds, 6 requests per build | A 2.48-2.62 s (14.9-15.7 tok/s); B 0.71-0.77 s (50-55 tok/s): **3.4x** | A 2.7 tok/s; B 2.8-2.9 |
+| IQ3_S file, 1 % on the host (a hand-off in every visit, almost no host work), 2 rounds | A 0.61-0.63 s; B 0.57-0.62 s | A 3.4-3.5; B 3.4-3.5 |
+| Q8_K_XL (21 GB, the BF16 layers whole on the host, the NVFP4 ones split), 2 rounds, second request | A 1.21-1.23 s; B 1.18-1.19 s | A 6.2; B 6.2-6.3 |
+
+So the decoders pay where the host does real work on many rows at once, the prompt pass; decode moves by a few percent on the
+half-on-host placement and not at all on the others, because a token's 48 visits cost a hand-off each and a hand-off costs
+about 6 ms on this shared card (the tiny-share case: 18.3 s for 64 tokens is 286 ms a token, 6 ms a visit; the resident control
+is 72 ms a token), against a few tenths of a millisecond of host arithmetic. The first request after a start of Q8_K_XL is
+slower for A in two of the pairs (13.6 s and 25.1 s of prefill against 1.3 s and 1.2 s): the page cache of the 21 GB file, which
+the build that ran second found warm. That is the order of the runs, not the builds, and is not claimed.
+
+### The CUDA graph in segments: built, tested, and slower here, so off by default
+
+The pass is captured as one graph more than it has hand-offs (49 where each of the 48 visit slots has one): the copies of the activation
+down, an external event record (`cudaEventRecordWithFlags`, `cudaEventRecordExternal`), a segment break; the CPU waits on that
+event, does its share, and launches the next segment. A capture that fails runs the pass launch by launch, never half of
+each. `tests/cuda_ink_place_test.cu` checks that the graphs were really used (1 segment resident, 49 with a hand-off in every
+visit, whole layers on the host included, 0 with `LIMBO_INK_GRAPH=0`) and that the logits through `step`, `step_rows`,
+`prefill_rows` and a window after a piece are the same bits as launch by launch. They are.
+
+They are also slower on this box. Interleaved, IQ3_S, 1 % of the experts on the host (24 split layers, 3 rounds, 2 requests
+each, 64 tokens):
+
+| | decode |
+|---|---|
+| A (installed) | 3.4-3.6 tok/s |
+| B, launch by launch (the default) | 3.4-3.5 |
+| B, segmented graphs | **1.8-1.9** |
+
+Per hand-off the graph costs 11.3 ms against 5.9. A timed event before and one after each segment's launch (a throwaway, not
+kept) read 11.0 ms between them on the GPU, equal to the CPU's wait of 10.9 ms: not launch overhead (the launch call returns in
+17-23 us), not the host's work (a memset of the zero result: the share is tiny), but the segment itself running about twice as
+long as the same kernels launched one by one. A segment is ~35 kernel nodes and ~14 memcpy nodes. I could not reproduce it
+away from the server: a stand-alone harness with 49 distinct graph instances, 35 to 400 kernels per segment, tiny
+device-to-device memcpy nodes or copy kernels, an external event node, pinned copies down and up, gave the same 4.9-7.2 ms a
+visit for a graph as for launch by launch (the runs varied by that much between repeats, in both modes). **The cause is not known.** The card was shared with a compositor and a video
+player the whole time, which is the one thing a quiet card would change, and it could not be made quiet from here, so
+whether the segments win on a card nothing else uses is unmeasured; the `~15-20 ms a token` this note gave for them before was
+not reproduced. They stay in the tree behind `LIMBO_INK_SEG_GRAPH=1`; without it a pass with experts on the host is launched
+one by one, as before. The test runs with the opt-in on and has a check for the default.
+
+### The rest of what was listed as not done
+
+- **The same planner for `qwen4exp`.** Not an open item: `qwen4exp` already places per expert, by another mechanism (a slab per
+  layer filled by decayed routing frequency, resident experts computed on the card, the rest on the CPU lane, with its own
+  gates; `src/cuda/gpu_q4e.cu:318`, `docs/flash-next.md` 6.3-6.5). The inkling planner is a static choice per run from a
+  routing profile; it does not replace that cache, and nothing was run to compare them.
+- **A real 8 GB card.** Not measured and not measurable here: this box has one GPU, a 16 GB card. The simulation by holding
+  memory remains the only evidence, and it does not take what a display and a context take on a real 8 GB card.
+- **Mutation checks.** Nothing left unchecked in the gates: the kernels were mutation-checked, and so was the host share's add
+  on the GPU path. Skipping the add for one-row decode, for 8-row `step_rows` and for prompt pieces (a temporary switch,
+  removed) turned `cuda_ink_place_test` red on exactly the path it broke (6, 9 and 5 failed checks: the greedy token and the
+  logit bars of `step`, `step_rows` and `prefill_rows` respectively); the same binary unmutated passed.

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -225,6 +226,43 @@ int main() {
         bool z_ok = true;
         for (float v : zb) z_ok = z_ok && v == 0.0f;
         CHECK(z_ok, "an all-zero block stays zero");
+    }
+    {
+        // The AVX2 forms of the grid and nibble formats give the scalar decoders' bits, not just close values: random blocks (every index,
+        // sign and scale pattern comes up), the f16 scale kept finite, compared as raw words so a -0 against a +0 would show.
+        struct Fmt {
+            uint32_t type;
+            const char* name;
+            int elems, bytes;
+            int f16_at[2];   // byte offsets of the block's f16 scales (-1: none)
+        };
+        const Fmt fmts[] = {{16, "IQ2_XXS", 256, 66, {0, -1}},  {17, "IQ2_XS", 256, 74, {0, -1}},  {18, "IQ3_XXS", 256, 98, {0, -1}},
+                            {19, "IQ1_S", 256, 50, {0, -1}},    {20, "IQ4_NL", 32, 18, {0, -1}},   {21, "IQ3_S", 256, 110, {0, -1}},
+                            {22, "IQ2_S", 256, 82, {0, -1}},    {42, "Q2_0", 64, 18, {0, -1}},     {23, "IQ4_XS", 256, 136, {0, -1}},
+                            {8, "Q8_0", 32, 34, {0, -1}},       {10, "Q2_K", 256, 84, {80, 82}},   {11, "Q3_K", 256, 110, {108, -1}},
+                            {12, "Q4_K", 256, 144, {0, 2}},     {13, "Q5_K", 256, 176, {0, 2}},    {14, "Q6_K", 256, 210, {208, -1}}};
+        uint32_t seed = 12345;
+        const auto rnd = [&] {
+            seed = seed * 1664525u + 1013904223u;
+            return uint8_t(seed >> 24);
+        };
+        for (const Fmt& f : fmts) {
+            const int blocks = 2304 / f.elems * 24;   // 24 rows of 2304
+            std::vector<uint8_t> src(size_t(blocks) * size_t(f.bytes));
+            for (auto& b : src) b = rnd();
+            for (int k = 0; k < blocks; ++k)
+                for (int at : f.f16_at)
+                    if (at >= 0) src[size_t(k) * size_t(f.bytes) + size_t(at) + 1] &= 0xBF;   // f16 scale: exponent below 16, so finite
+            std::vector<float> fast(size_t(blocks) * size_t(f.elems)), ref(fast.size());
+            bool ok = true;
+            for (int row = 0; row < 24; ++row) {
+                const size_t off = size_t(row) * (2304 / size_t(f.elems)) * size_t(f.bytes), eo = size_t(row) * 2304;
+                ok = limbo::quants::dequant_row(f.type, src.data() + off, fast.data() + eo, 2304) &&
+                     limbo::quants::dequant_row_ref(f.type, src.data() + off, ref.data() + eo, 2304) && ok;
+            }
+            CHECK(ok && std::memcmp(fast.data(), ref.data(), fast.size() * sizeof(float)) == 0,
+                  (std::string(f.name) + ": dequant_row (AVX2 where the CPU has it) gives dequant_row_ref's bits on random blocks").c_str());
+        }
     }
     return limbo::test::finish("quants");
 }

@@ -413,6 +413,24 @@ struct InkGpu::St {
     // kernels at the slots (a host expert's pair at some slot with weight exactly 0), the CPU computes the pairs whose
     // expert is on the host, and its sum is added to the card's. That reaches the looped layers too: their hand-offs happen
     // on each of their three visits, which the planner prices. See limbo/ink_placement.hpp.
+    // A decode pass is captured as CUDA graphs. With nothing on the host it is one graph. A pass with host hand-offs is cut at each of
+    // them: a segment ends after the copies down and the event that marks them (an external event node, so the host can wait on it
+    // while the graph runs on), the CPU computes the host experts while the card finishes the segment, and the next segment begins with
+    // the copy up and the add. N hand-offs are N + 1 graph launches and N host waits, instead of every launch of the pass one by one.
+    struct Seg {
+        cudaGraphExec_t g = nullptr;
+        cudaEvent_t ev = nullptr;   // recorded inside the segment, after the copies down (nullptr: no hand-off follows)
+        int phys = -1;              // the layer whose host share is computed after this segment
+        int T = 0;                  // rows of that hand-off
+        bool whole = false;         // every expert of the layer is on the host (HostLayer::on), not a split layer's share
+    };
+    struct SegGraph {
+        std::vector<Seg> seg;
+    };
+    SegGraph* seg_cap = nullptr;       // set while a pass is being captured in segments
+    cudaEvent_t seg_cur_ev = nullptr;  // the event of the segment being captured
+    bool seg_bad = false;              // a segment of the pass being captured did not make it
+
     struct HostLayer {
         bool on = false;                          // every routed expert of the layer is on the host
         bool part = false;                        // some are on the card, the rest on the host
@@ -447,6 +465,12 @@ struct InkGpu::St {
     void profile_save();
     bool host_begin(int phys, const float* mixed, const int32_t* ids, const float* w, int T);
     bool host_finish_add(int phys, int T, float* out);
+    bool seg_break(int phys, int T, bool whole);
+    bool mark_segment();
+    bool capture_segs(SegGraph& sg, const std::function<bool()>& body);
+    bool run_segs(SegGraph& sg);
+    bool host_work(const Seg& sg);
+    void release_segs(SegGraph& sg);
     bool count_routes(int phys, const int32_t* ids, int n) {
         return !profiling || ink::count_experts(ids, n, d_counts + size_t(phys) * size_t(n_expert), stream);
     }
@@ -571,7 +595,7 @@ struct InkGpu::St {
         return cpy2(conv_rec + size_t(il) * InkGpu::kRows * nch + off, nch, src, src_stride, size_t(width), T);
     }
     bool upload_rows(const int32_t* tokens, int T, int pos0);
-    cudaGraphExec_t graph_rows[InkGpu::kRows][3] = {};
+    SegGraph sg_rows[InkGpu::kRows][3];
 
     // The prompt pass (prefill_rows): the products of a piece of up to kPiece tokens on the int8 tensor cores
     // (`planes` activation planes, limbo/cuda/gemm.hpp), the experts grouped (every expert's weights read once per
@@ -657,7 +681,7 @@ struct InkGpu::St {
     // reach it through device memory, so one capture serves every position. copied: recorded after each
     // upload from a pinned staging buffer, waited on before the buffer is written again.
     float* d_tau = nullptr;   // [n_ctx] the global layers' position factor
-    cudaGraphExec_t graph[2] = {nullptr, nullptr};
+    SegGraph sg_step[2];
     cudaEvent_t copied = nullptr;
     bool use_graph = true;
     bool pass(bool head);   // the decode pass after the uploads: what the graphs hold
@@ -1326,16 +1350,30 @@ bool InkGpu::St::host_begin(int phys, const float* mixed, const int32_t* ids, co
     return cudaMemcpyAsync(hx, mixed, t * es * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
            cudaMemcpyAsync(hids, ids, t * nu * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
            cudaMemcpyAsync(hw, w, t * nu * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
-           cudaEventRecord(host_ev, stream) == cudaSuccess;
+           (seg_cap ? mark_segment() : cudaEventRecord(host_ev, stream) == cudaSuccess);
+}
+
+// While a pass is captured in segments: the event that tells the host the copies down are done, as an external event node of the graph
+// (a plain cudaEventRecord inside a capture is a dependency, not something the host can wait on).
+bool InkGpu::St::mark_segment() {
+    if (!seg_cur_ev && cudaEventCreateWithFlags(&seg_cur_ev, cudaEventDisableTiming) != cudaSuccess) return false;
+    return cudaEventRecordWithFlags(seg_cur_ev, stream, cudaEventRecordExternal) == cudaSuccess;
 }
 
 bool InkGpu::St::host_finish_add(int phys, int T, float* out) {
     const HostLayer& H = host[static_cast<size_t>(phys)];
     if (!H.part || !host_moe || T < 1 || T > InkGpu::kPiece) return false;
+    const size_t es = size_t(n_embd), t = size_t(T);
+    if (seg_cap) {
+        // Captured: the graph ends here (host_work computes between launches); the next segment adds the host's share, which
+        // host_work leaves in hout (zeros when the card had every expert of every row).
+        return seg_break(phys, T, false) &&
+               cudaMemcpyAsync(d_hshare, hout, t * es * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+               ink::add_into(out, d_hshare, t * es, stream);
+    }
     // The event comes after the copies and before the card's kernels, and the stream is in order: this returns once the copies are
     // done, and everything before them (the previous layer's upload from hout included) is done with.
     if (cudaEventSynchronize(host_ev) != cudaSuccess) return false;
-    const size_t es = size_t(n_embd), t = size_t(T);
     if (inkhost::HostMoe::host_pairs(hids, T * n_expert_used, H.on_card.data(), n_expert) == 0) return true;   // the card had every expert
     std::string herr;
     const inkhost::Shape sh{n_embd, n_ff_exp, n_expert, n_expert_used, situ_beta, situ_lin_beta};
@@ -1343,6 +1381,93 @@ bool InkGpu::St::host_finish_add(int phys, int T, float* out) {
     if (!herr.empty()) std::fprintf(stderr, "InkGpu: the host experts of layer %d: %s\n", phys, herr.c_str());
     return ran && cudaMemcpyAsync(d_hshare, hout, t * es * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
            ink::add_into(out, d_hshare, t * es, stream);
+}
+
+// Cuts the capture at a hand-off: the segment so far becomes an executable graph with the hand-off that follows it, and a new capture
+// starts on the same stream for the rest of the pass.
+bool InkGpu::St::seg_break(int phys, int T, bool whole) {
+    cudaGraph_t cg = nullptr;
+    Seg sg;
+    sg.ev = seg_cur_ev;
+    sg.phys = phys;
+    sg.T = T;
+    sg.whole = whole;
+    seg_cur_ev = nullptr;
+    const bool ended = cudaStreamEndCapture(stream, &cg) == cudaSuccess && cg;
+    const bool inst = ended && cudaGraphInstantiate(&sg.g, cg, 0) == cudaSuccess;
+    if (cg) cudaGraphDestroy(cg);
+    if (inst) {
+        seg_cap->seg.push_back(sg);
+    } else {
+        if (sg.ev) cudaEventDestroy(sg.ev);
+        seg_bad = true;
+    }
+    // Capture starts again whether or not this segment made it: the rest of the pass must not run for real (the caller runs the whole
+    // pass launch by launch when the capture fails, and a pass that had half run already would run twice).
+    const bool again = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
+    if (!again) seg_bad = true;
+    return inst && again;
+}
+
+void InkGpu::St::release_segs(SegGraph& sg) {
+    for (Seg& s : sg.seg) {
+        if (s.g) cudaGraphExecDestroy(s.g);
+        if (s.ev) cudaEventDestroy(s.ev);
+    }
+    sg.seg.clear();
+}
+
+// Captures `body` (a whole pass) as segments. False: the capture failed, nothing is kept, and the caller runs the pass launch by launch.
+bool InkGpu::St::capture_segs(SegGraph& sg, const std::function<bool()>& body) {
+    release_segs(sg);
+    seg_cap = &sg;
+    seg_bad = false;
+    cudaGraph_t cg = nullptr;
+    bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
+    const bool ran = ok && body();
+    Seg last;
+    ok = cudaStreamEndCapture(stream, &cg) == cudaSuccess && cg && ok && ran && !seg_bad && cudaGraphInstantiate(&last.g, cg, 0) == cudaSuccess;
+    if (cg) cudaGraphDestroy(cg);
+    seg_cap = nullptr;
+    if (seg_cur_ev) {
+        cudaEventDestroy(seg_cur_ev);
+        seg_cur_ev = nullptr;
+    }
+    cudaGetLastError();
+    if (!ok) {
+        if (last.g) cudaGraphExecDestroy(last.g);
+        release_segs(sg);
+        return false;
+    }
+    sg.seg.push_back(last);
+    return true;
+}
+
+// The CPU's half of a hand-off, run between two segments: the host experts of the layer whose copies down the segment just made.
+bool InkGpu::St::host_work(const Seg& sg) {
+    const HostLayer& H = host[static_cast<size_t>(sg.phys)];
+    const size_t es = size_t(n_embd);
+    if (!sg.whole && inkhost::HostMoe::host_pairs(hids, sg.T * n_expert_used, H.on_card.data(), n_expert) == 0) {
+        std::memset(hout, 0, size_t(sg.T) * es * sizeof(float));   // the card had every expert of every row: the next segment adds zeros
+        return true;
+    }
+    std::string herr;
+    const inkhost::Shape sh{n_embd, n_ff_exp, n_expert, n_expert_used, situ_beta, situ_lin_beta};
+    const bool ran = host_moe->run(sh, H.ex, hx, n_embd, hids, hw, sg.T, hout, &herr, sg.whole ? nullptr : H.on_card.data());
+    if (!herr.empty()) std::fprintf(stderr, "InkGpu: the host experts of layer %d: %s\n", sg.phys, herr.c_str());
+    return ran;
+}
+
+// Replays a captured pass: a graph, then (if a hand-off follows) the wait for its copies and the CPU's work, and the next graph.
+bool InkGpu::St::run_segs(SegGraph& sg) {
+    bool ok = true;
+    for (const Seg& s : sg.seg) {
+        if (cudaGraphLaunch(s.g, stream) != cudaSuccess) return false;
+        if (s.phys < 0) continue;
+        if (cudaEventSynchronize(s.ev) != cudaSuccess) return false;
+        ok = host_work(s) && ok;
+    }
+    return ok;
 }
 
 // The routing profile at the end of a run: this run's counts added to the ones loaded, written aside and renamed.
@@ -1374,8 +1499,13 @@ bool InkGpu::St::host_experts(int phys, const float* mixed, const int32_t* ids, 
     const size_t es = size_t(n_embd), nu = size_t(n_expert_used), t = size_t(T);
     bool ok = cudaMemcpyAsync(hx, mixed, t * es * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
               cudaMemcpyAsync(hids, ids, t * nu * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
-              cudaMemcpyAsync(hw, w, t * nu * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
-              cudaStreamSynchronize(stream) == cudaSuccess;
+              cudaMemcpyAsync(hw, w, t * nu * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+    if (seg_cap) {
+        // Captured: the graph ends after the copies down; host_work computes the layer between launches and the next segment uploads it.
+        return ok && mark_segment() && seg_break(phys, T, true) &&
+               cudaMemcpyAsync(out, hout, t * es * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    }
+    ok = ok && cudaStreamSynchronize(stream) == cudaSuccess;
     std::string herr;
     const inkhost::Shape sh{n_embd, n_ff_exp, n_expert, n_expert_used, situ_beta, situ_lin_beta};
     ok = ok && host_moe->run(sh, H.ex, hx, n_embd, hids, hw, T, hout, &herr);
@@ -1613,8 +1743,7 @@ bool InkGpu::St::load(const model::Model& m, std::string* err) {
         W.dn_expert_bytes = uint64_t(n_embd) * type_bytes(W.down.type, uint64_t(n_ff_exp));
     }
     if (any_host) {
-        // The hand-off buffers, pinned: the copies down and up run on the stream, and a pass with a host hand-off in it
-        // cannot be captured into a graph, so it runs launch by launch.
+        // The hand-off buffers, pinned: the copies down and up run on the stream; the CPU's work sits between graph segments.
         const size_t rows = size_t(InkGpu::kPiece), es = size_t(n_embd), nu = size_t(n_expert_used);
         host_moe.reset(new inkhost::HostMoe());
         if (cudaMallocHost(reinterpret_cast<void**>(&hx), rows * es * sizeof(float)) != cudaSuccess ||
@@ -1622,7 +1751,6 @@ bool InkGpu::St::load(const model::Model& m, std::string* err) {
             cudaMallocHost(reinterpret_cast<void**>(&hw), rows * nu * sizeof(float)) != cudaSuccess ||
             cudaMallocHost(reinterpret_cast<void**>(&hids), rows * nu * sizeof(int32_t)) != cudaSuccess)
             return fail("out of pinned host memory for the expert hand-off");
-        use_graph = false;
         if (any_part) {
             // a split layer's host share comes back into d_hshare and is added to the card's; host_ev marks the copies down
             d_hshare = alloc_f(rows * es);
@@ -1845,7 +1973,14 @@ bool InkGpu::St::make_state(std::string* err) {
             return fail("upload failed");
     }
     if (const char* g = std::getenv("LIMBO_INK_GRAPH")) use_graph = std::string(g) != "0";
-    if (any_host) use_graph = false;   // a host hand-off inside a pass cannot be captured, whatever the environment says
+    // A pass with experts on the host is captured in segments (one graph between two hand-offs) only on request. Bit for bit the same
+    // as launch by launch (cuda_ink_place_test), but on the one machine it was timed on, a desktop GPU the display and a video player
+    // were using at the same time, IQ3_S decode with 24 split layers ran at 1.8 tok/s with the segments and 3.4 launch by launch
+    // (bench/inkling2-host-experts-2026-12-02.md), with the cause not found; on a card nothing else uses it may well be the other way.
+    if (any_host) {
+        const char* sg = std::getenv("LIMBO_INK_SEG_GRAPH");
+        if (!sg || std::string(sg) != "1") use_graph = false;
+    }
     if (const char* a = std::getenv("LIMBO_INK_ATTN")) attn_rows = std::string(a) == "rows";
     reset();
     return true;
@@ -1856,11 +1991,9 @@ InkGpu::St::~St() {
     profile_save();   // before the counts go
     for (void* p : allocs) cudaFree(p);
     if (host_ev) cudaEventDestroy(host_ev);
-    for (cudaGraphExec_t& g : graph)
-        if (g) cudaGraphExecDestroy(g);
-    for (auto& gr : graph_rows)
-        for (cudaGraphExec_t& g : gr)
-            if (g) cudaGraphExecDestroy(g);
+    for (SegGraph& sg : sg_step) release_segs(sg);
+    for (auto& gr : sg_rows)
+        for (SegGraph& sg : gr) release_segs(sg);
     if (copied) cudaEventDestroy(copied);
     if (pinned) cudaFreeHost(pinned);
     if (R.pinned) cudaFreeHost(R.pinned);
@@ -1896,22 +2029,11 @@ bool InkGpu::St::step(int32_t token, int pos, bool head) {
     bool ok = cudaMemcpyAsync(d_token, pinned, sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
               cudaMemcpyAsync(d_pos, pinned + 1, sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
               cudaEventRecord(copied, stream) == cudaSuccess;
-    cudaGraphExec_t& g = graph[head ? 1 : 0];
-    if (use_graph && !g) {
-        // One capture per head flag; a pass that fails to capture runs uncaptured from then on.
-        cudaGraph_t cg = nullptr;
-        bool cap = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
-        const bool body = cap && pass(head);
-        cap = cudaStreamEndCapture(stream, &cg) == cudaSuccess && cap && body &&
-              cudaGraphInstantiate(&g, cg, 0) == cudaSuccess;
-        if (cg) cudaGraphDestroy(cg);
-        cudaGetLastError();
-        if (!cap) {
-            use_graph = false;
-            g = nullptr;
-        }
-    }
-    ok = (use_graph ? cudaGraphLaunch(g, stream) == cudaSuccess : pass(head)) && ok;
+    SegGraph& sg = sg_step[head ? 1 : 0];
+    // One capture per head flag (in segments when a layer has experts on the host); a pass that fails to capture runs uncaptured from
+    // then on.
+    if (use_graph && sg.seg.empty() && !capture_segs(sg, [&] { return pass(head); })) use_graph = false;
+    ok = (use_graph ? run_segs(sg) : pass(head)) && ok;
     if (head) head_ran = true;
     next_pos = pos + 1;
     return ok;
@@ -2173,18 +2295,9 @@ bool InkGpu::St::step_rows(const int32_t* tokens, int T, int pos0, bool head, in
     bool ok = upload_rows(tokens, T, pos0);
     // One capture per (rows, head): the pass reads its tokens and positions from R.d_tok / R.d_pos.
     const int hm = head_mode >= 0 ? head_mode : (head ? 1 : 0);
-    cudaGraphExec_t& g = graph_rows[T - 1][hm];
-    if (use_graph && !g) {
-        cudaGraph_t cg = nullptr;
-        bool cap = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
-        const bool body = cap && rows_body(T, hm);
-        cap = cudaStreamEndCapture(stream, &cg) == cudaSuccess && cap && body &&
-              cudaGraphInstantiate(&g, cg, 0) == cudaSuccess;
-        if (cg) cudaGraphDestroy(cg);
-        cudaGetLastError();
-        if (!cap) g = nullptr;
-    }
-    ok = (g ? cudaGraphLaunch(g, stream) == cudaSuccess : rows_body(T, hm)) && ok;
+    SegGraph& sg = sg_rows[T - 1][hm];
+    if (use_graph && sg.seg.empty()) capture_segs(sg, [&] { return rows_body(T, hm); });
+    ok = (!sg.seg.empty() ? run_segs(sg) : rows_body(T, hm)) && ok;
     if (hm == 1) head_ran = true;
     next_pos = pos0 + T;
     return ok;
@@ -2549,11 +2662,9 @@ void InkGpu::St::set_capture(bool on, const int* visits) {
         tap_il[k] = il;
     }
     // the captured passes change: every graph is captured again
-    for (cudaGraphExec_t& g : graph)
-        if (g) { cudaGraphExecDestroy(g); g = nullptr; }
-    for (auto& gr : graph_rows)
-        for (cudaGraphExec_t& g : gr)
-            if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (SegGraph& sg : sg_step) release_segs(sg);
+    for (auto& gr : sg_rows)
+        for (SegGraph& sg : gr) release_segs(sg);
 }
 
 bool InkGpu::St::verify(const int32_t* tokens, int T, int pos0, int32_t* out, float* logits_out) {
@@ -2618,6 +2729,7 @@ int InkGpu::n_host_experts() const {
     return n;
 }
 int InkGpu::n_ctx() const { return st_->n_ctx; }
+int InkGpu::n_graph_segments() const { return int(st_->sg_step[1].seg.size()); }
 int InkGpu::n_slots() const { return st_->n_slot; }
 
 bool InkGpu::step(int32_t token, int pos, bool head) { return st_->step(token, pos, head); }

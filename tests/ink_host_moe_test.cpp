@@ -300,6 +300,36 @@ int main() {
               "nvfp4: a single block decodes the same");
     }
     Shape small64{256, 128, 16, 4, 6.0f, 2.5f};
+    {
+        // One token reading an expert takes the fused row dot, two tokens sharing it decode the row once and dot each. The same token in
+        // both must come out with the same bits: the fused kernel is the decode followed by the dot, not an approximation of it.
+        std::mt19937 rng(4242);
+        const Shape& s = small64;
+        const std::vector<uint8_t> gu = make_weights(NV, size_t(2 * s.n_ff) * size_t(s.n_embd) * size_t(s.n_expert), rng);
+        const std::vector<uint8_t> dn = make_weights(NV, size_t(s.n_embd) * size_t(s.n_ff) * size_t(s.n_expert), rng);
+        LayerExperts L;
+        L.gate_up = gu.data();
+        L.down = dn.data();
+        L.gu_type = L.dn_type = NV;
+        std::uniform_real_distribution<float> xd(-1.0f, 1.0f), wd(0.05f, 0.4f);
+        std::vector<float> x(size_t(2) * size_t(s.n_embd));
+        for (int j = 0; j < s.n_embd; ++j) x[size_t(j)] = x[size_t(s.n_embd) + size_t(j)] = xd(rng);
+        std::vector<int32_t> ids(size_t(2) * size_t(s.n_used));
+        std::vector<float> w(ids.size());
+        for (int i = 0; i < s.n_used; ++i) {
+            ids[size_t(i)] = ids[size_t(s.n_used) + size_t(i)] = (i * 5 + 3) % s.n_expert;
+            w[size_t(i)] = w[size_t(s.n_used) + size_t(i)] = wd(rng);
+        }
+        std::vector<float> alone(size_t(s.n_embd)), twin(size_t(2) * size_t(s.n_embd));
+        std::string err;
+        HostMoe m(4);
+        CHECK(m.run(s, L, x.data(), s.n_embd, ids.data(), w.data(), 1, alone.data(), &err) &&
+                  m.run(s, L, x.data(), s.n_embd, ids.data(), w.data(), 2, twin.data(), &err),
+              "nvfp4: one token alone and two tokens sharing every expert both run");
+        CHECK(std::memcmp(alone.data(), twin.data(), alone.size() * sizeof(float)) == 0 &&
+                  std::memcmp(alone.data(), twin.data() + s.n_embd, alone.size() * sizeof(float)) == 0,
+              "nvfp4: the fused row dot (one token per expert) gives the bits of decode-once-then-dot (two tokens per expert)");
+    }
     run_case({"nvfp4 decode (T=1)", small64, NV, NV, 1, 256, true, 2e-5});
     run_case({"nvfp4 piece (T=29, experts shared by tokens)", small64, NV, NV, 29, 256, true, 2e-5});
     run_case({"mixed: nvfp4 gate_up, bf16 down", small64, NV, BF, 6, 256, true, 2e-5});

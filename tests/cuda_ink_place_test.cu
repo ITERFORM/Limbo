@@ -69,7 +69,7 @@ int32_t argmax_of(const float* v, int n) {
 
 struct Run {
     std::vector<float> step, rows, piece, window;   // as in cuda_ink_host_test
-    int host_layers = -1, split_layers = -1, host_experts = -1, n_slots = 0;
+    int host_layers = -1, split_layers = -1, host_experts = -1, n_slots = 0, segments = -1;
     bool ok = true;
 };
 
@@ -96,6 +96,7 @@ bool run_all(cu::InkGpu& g, Run& r, const char* which) {
     stage("prefill_rows (16 tokens, no head)", g.prefill_rows(kTokens, 16, 0, false));
     stage("step_rows after a prompt piece", g.step_rows(kTokens + 16, 4, 16, true) && g.read_logits(r.window.data()));
     g.sync();
+    r.segments = g.n_graph_segments();
     return r.ok;
 }
 
@@ -151,9 +152,14 @@ void compare(const Run& resident, const Run& other, int nv, const std::string& l
 
 // A run under one placement: the env that selects it, then a fresh InkGpu over the same model.
 bool run_with(limbo::model::Model& m, const char* fraction, const std::string& profile, Run& out, const char* which, std::string* err,
-              const char* planes = nullptr) {
+              const char* planes = nullptr, const char* graph = nullptr, bool seg_graph = true) {
     if (planes) ::setenv("LIMBO_INK_PLANES", planes, 1);
     else ::unsetenv("LIMBO_INK_PLANES");
+    if (graph) ::setenv("LIMBO_INK_GRAPH", graph, 1);
+    else ::unsetenv("LIMBO_INK_GRAPH");
+    // A pass with experts on the host is captured in segments only on request (LIMBO_INK_SEG_GRAPH=1): the runs here ask unless told not to.
+    if (seg_graph) ::setenv("LIMBO_INK_SEG_GRAPH", "1", 1);
+    else ::unsetenv("LIMBO_INK_SEG_GRAPH");
     ::setenv("LIMBO_INK_HOST_LAYERS", "none", 1);
     ::unsetenv("LIMBO_INK_HOST_EXPERTS");
     if (fraction) {
@@ -165,6 +171,8 @@ bool run_with(limbo::model::Model& m, const char* fraction, const std::string& p
     if (!g) return false;
     run_all(*g, out, which);
     ::unsetenv("LIMBO_INK_PLANES");
+    ::unsetenv("LIMBO_INK_GRAPH");
+    ::unsetenv("LIMBO_INK_SEG_GRAPH");
     return true;   // the card is freed when g goes
 }
 
@@ -210,7 +218,7 @@ int main() {
     const auto prof = [&](const char* name) { return (dir / (std::string(name) + ".ink-routing")).string(); };
 
     // Every run counts its routes into its own profile (LIMBO_INK_PROFILE), so the routes can be compared, not just the logits.
-    Run resident, coarse, quarter, three, all, again;
+    Run resident, coarse, quarter, three, all, again, quarter_eager, all_eager, quarter_default;
     if (!run_with(*m, nullptr, prof("resident"), resident, "resident", &err) ||
         !run_with(*m, nullptr, prof("coarse"), coarse, "planes 1", &err, "1") ||
         !run_with(*m, "0.25", prof("quarter"), quarter, "quarter", &err) ||
@@ -222,15 +230,38 @@ int main() {
     // the card); it must run the same, and its own counts are added to the file.
     std::filesystem::copy_file(prof("quarter"), prof("quarter1"));   // the first start's counts alone, before the second adds its own
     const bool again_ok = run_with(*m, "0.25", prof("quarter"), again, "quarter, placed by the profile", &err);
+    // The same placements with every launch made one by one (no CUDA graph): the segmented graphs must not change a bit.
+    const bool eager_ok = run_with(*m, "0.25", prof("quarter_eager"), quarter_eager, "quarter, launch by launch", &err, nullptr, "0") &&
+                          run_with(*m, "1", prof("all_eager"), all_eager, "all, launch by launch", &err, nullptr, "0") &&
+                          // ... and the default, with no request for segments: a host placement runs launch by launch
+                          run_with(*m, "0.25", prof("quarter_default"), quarter_default, "quarter, default (no segments requested)", &err, nullptr, nullptr, false);
     ::unsetenv("LIMBO_INK_HOST_LAYERS");
     ::unsetenv("LIMBO_INK_HOST_EXPERTS");
     ::unsetenv("LIMBO_INK_PROFILE");
-    if (!again_ok) {
+    if (!again_ok || !eager_ok) {
         std::printf("FAIL InkGpu: %s\n", err.c_str());
         return limbo::test::finish("cuda_ink_place");
     }
 
-    CHECK(resident.ok && coarse.ok && quarter.ok && three.ok && all.ok && again.ok, "every entry point ran under every placement");
+    CHECK(resident.ok && coarse.ok && quarter.ok && three.ok && all.ok && again.ok && quarter_eager.ok && all_eager.ok && quarter_default.ok,
+          "every entry point ran under every placement");
+    {
+        const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+        const auto bits = [&](const Run& g, const Run& e) { return same(g.step, e.step) && same(g.rows, e.rows) && same(g.piece, e.piece) && same(g.window, e.window); };
+        // ... and the graphs were really used: a bit-for-bit match with launch by launch means nothing if the capture failed and fell back to it.
+        std::printf("     graph segments of the decode pass: resident %d, quarter %d, all on the host %d (visit slots %d); launch by launch: %d, %d\n", resident.segments,
+                    quarter.segments, all.segments, resident.n_slots, quarter_eager.segments, all_eager.segments);
+        CHECK(resident.segments == 1, "the resident pass is one graph");
+        CHECK(quarter.segments == quarter.n_slots + 1 && all.segments == all.n_slots + 1,
+              "a pass with a host hand-off in every visit is captured as one more segment than it has visits");
+        CHECK(quarter_eager.segments == 0 && all_eager.segments == 0, "LIMBO_INK_GRAPH=0 captures nothing");
+        CHECK(quarter_default.segments == 0 && bits(quarter_default, quarter_eager),
+              "without LIMBO_INK_SEG_GRAPH=1 a host placement is not captured, and runs as launch by launch does");
+        CHECK(bits(quarter, quarter_eager), "split layers: the segmented graphs give the logits of launch-by-launch, bit for bit (step, step_rows, prefill_rows)");
+        CHECK(bits(all, all_eager), "whole host layers: the segmented graphs give the logits of launch-by-launch, bit for bit (step, step_rows, prefill_rows)");
+    }
     CHECK(resident.host_layers == 0 && resident.split_layers == 0 && resident.host_experts == 0, "the resident pass keeps every expert on the card");
     CHECK(quarter.split_layers == n_layer && quarter.host_layers == 0 && quarter.host_experts == n_layer * (n_expert / 4),
           "a quarter: every layer is split, the looped ones too, and a quarter of every layer's experts is on the host");
