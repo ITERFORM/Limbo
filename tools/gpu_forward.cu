@@ -92,6 +92,20 @@ std::vector<std::string> split_csv(const std::string& s) {
     return out;
 }
 
+// The file an oracle capture was taken from (the "model" of its first line), by file name; empty when the line has none.
+std::string oracle_model(const std::string& path) {
+    std::ifstream in(path);
+    std::string line;
+    if (!std::getline(in, line)) return {};
+    const size_t k = line.find("\"model\":\"");
+    if (k == std::string::npos) return {};
+    const size_t b = k + 9, e = line.find('"', b);
+    if (e == std::string::npos) return {};
+    const std::string full = line.substr(b, e - b);
+    const size_t sl = full.find_last_of('/');
+    return sl == std::string::npos ? full : full.substr(sl + 1);
+}
+
 // "greedy":[1,2,3] out of one oracle line.
 std::vector<int32_t> oracle_greedy(const std::string& path, const std::string& name) {
     std::ifstream in(path);
@@ -421,6 +435,7 @@ int main(int argc, char** argv) {
                     ref->trace().on = false;
                     ref->trace().all_pos = false;
                     std::printf("-- layer by layer at position %d (residual stream after each layer, GPU vs CPU; routed experts)\n", pos);
+                    int flips = 0, first_flip = -1;
                     const auto& lo = ref->trace().l_out_pos[static_cast<size_t>(pos)];
                     const auto& mo = ref->trace().moe_pos[static_cast<size_t>(pos)];
                     for (size_t l = 0; l < gtrace.size() && l < lo.size(); ++l) {
@@ -430,34 +445,43 @@ int main(int argc, char** argv) {
                             num += (double(gtrace[l][i]) - double(lo[l][i])) * (double(gtrace[l][i]) - double(lo[l][i]));
                             den += double(lo[l][i]) * double(lo[l][i]);
                         }
-                        // experts: the CPU's ids/weights (8 + 8) against the GPU's, and how close the 8th and 9th
-                        // router logits are on the GPU (a near tie is where summation order can flip the choice)
+                        // experts: the CPU's ids/weights (n_used + n_used) against the GPU's, and how close the last chosen and the first
+                        // unchosen router logit are on the GPU (a near tie is where summation order can flip the choice). n_used and the
+                        // expert count come from the traces: the CPU's holds 2 * n_used values, the GPU's 2 * n_used + n_expert.
                         std::string ex = "no moe trace";
-                        if (l < mo.size() && mo[l].size() >= 16 && l < gmoe.size() && gmoe[l].size() >= 16 + 256) {
-                            std::vector<int> cid(8), gid(8);
+                        const size_t nu = l < mo.size() ? mo[l].size() / 2 : 0;
+                        if (nu >= 1 && l < gmoe.size() && gmoe[l].size() > 2 * nu + nu) {
+                            std::vector<int> cid(nu), gid(nu);
                             double wd = 0;
-                            for (int i = 0; i < 8; ++i) {
-                                cid[static_cast<size_t>(i)] = static_cast<int>(mo[l][static_cast<size_t>(i)]);
-                                gid[static_cast<size_t>(i)] = static_cast<int>(gmoe[l][static_cast<size_t>(i)]);
+                            for (size_t i = 0; i < nu; ++i) {
+                                cid[i] = static_cast<int>(mo[l][i]);
+                                gid[i] = static_cast<int>(gmoe[l][i]);
                             }
                             std::vector<int> cs = cid, gs = gid;
                             std::sort(cs.begin(), cs.end());
                             std::sort(gs.begin(), gs.end());
-                            std::vector<float> lg(gmoe[l].begin() + 16, gmoe[l].end());
+                            std::vector<float> lg(gmoe[l].begin() + static_cast<std::ptrdiff_t>(2 * nu), gmoe[l].end());
                             std::sort(lg.begin(), lg.end(), std::greater<float>());
                             if (cs == gs)
-                                for (int i = 0; i < 8; ++i)
-                                    for (int j = 0; j < 8; ++j)
-                                        if (cid[static_cast<size_t>(i)] == gid[static_cast<size_t>(j)])
-                                            wd = std::max(wd, std::fabs(double(mo[l][static_cast<size_t>(8 + i)]) - double(gmoe[l][static_cast<size_t>(8 + j)])));
+                                for (size_t i = 0; i < nu; ++i)
+                                    for (size_t j = 0; j < nu; ++j)
+                                        if (cid[i] == gid[j]) wd = std::max(wd, std::fabs(double(mo[l][nu + i]) - double(gmoe[l][nu + j])));
                             char b[200];
-                            std::snprintf(b, sizeof b, "experts %s, max|dw| %.1e, gpu logit gap 8th-9th %.2e", cs == gs ? (cid == gid ? "same" : "same set, order differs") : "SET DIFFERS", wd,
-                                          double(lg[7]) - double(lg[8]));
+                            std::snprintf(b, sizeof b, "experts %s, max|dw| %.1e, gpu logit gap %zu-th/%zu-th %.2e", cs == gs ? (cid == gid ? "same" : "same set, order differs") : "SET DIFFERS", wd,
+                                          nu, nu + 1, double(lg[nu - 1]) - double(lg[nu]));
                             ex = b;
+                        }
+                        if (ex.find("SET DIFFERS") != std::string::npos) {
+                            ++flips;
+                            if (first_flip < 0) first_flip = static_cast<int>(l);
                         }
                         std::printf("   layer %2zu  max|d| %.3e  rel L2 %.3e  (%s)  %s\n", l, mx, std::sqrt(num / std::max(den, 1e-30)),
                                     (l % 4 == 3) ? "attention" : "gdn", ex.c_str());
                     }
+                    std::printf("   routing: the GPU chose a different expert set than the CPU in %d of %zu layers%s\n", flips, gtrace.size(),
+                                first_flip >= 0 ? (", the first at layer " + std::to_string(first_flip) +
+                                                   " (the residual error steps up there: a flipped expert is a change of the layer's update, not rounding)").c_str()
+                                                : "");
                 }
 
                 if (pos == n_prompt - 1) cpu_last.assign(cl, cl + nv);
@@ -690,7 +714,14 @@ int main(int argc, char** argv) {
                 std::printf("   vs the CPU's greedy: first %zu tokens %s\n", n,
                             first == n ? "identical" : ("differ first at index " + std::to_string(first)).c_str());
             }
-            const std::vector<int32_t> og = oracle_greedy(oracle_dir + "/rung1-" + name + ".jsonl", name);
+            const std::string oracle_path = oracle_dir + "/rung1-" + name + ".jsonl";
+            const std::string o_model = oracle_model(oracle_path);
+            const size_t m_sl = model_path.find_last_of('/');
+            const std::string m_name = m_sl == std::string::npos ? model_path : model_path.substr(m_sl + 1);
+            // a capture of another model's output says nothing about this one: say so, do not compare
+            const std::vector<int32_t> og = (!o_model.empty() && o_model != m_name) ? std::vector<int32_t>() : oracle_greedy(oracle_path, name);
+            if (!o_model.empty() && o_model != m_name)
+                std::printf("   oracle capture rung1-%s.jsonl is of %s, not of %s: not compared\n", name.c_str(), o_model.c_str(), m_name.c_str());
             if (!og.empty()) {
                 const size_t n = std::min(og.size(), gen.size());
                 size_t first = n;
