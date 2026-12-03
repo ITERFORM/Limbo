@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// Copyright (c) 2026 ITERFORM, Michiel Breur (mwbreur). SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/ink_host_moe.cpp — Inkling-2's routed experts on the CPU (include/limbo/ink_host_moe.hpp).
 //
 // The work is three passes over what the router picked, each split into tasks a small persistent pool runs:
@@ -158,6 +158,34 @@ LIMBO_AVX2 float dot_nvfp4_avx2(const uint8_t* src, const float* x, int n) {
             a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + b + 16 * s), a0);
             a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + b + 16 * s + 8), a1);
         }
+    }
+    return hsum(_mm256_add_ps(a0, a1));
+}
+
+// OCP MXFP4 (quants.cpp deq_mxfp4): 32 elements in 17 bytes (1 UE8M0 shared exponent + 16 nibble-packed E2M1 bytes).
+// kMxfp4Code holds the doubled E2M1 codebook, so the UE8M0 scale 2^(e - 127) is halved to 2^(e - 128).
+inline float ue8m0_to_f32_half_moe(uint8_t e) {
+    if (e < 2) return e == 0 ? std::ldexp(1.0f, -128) : std::ldexp(1.0f, -127);
+    const uint32_t bits = uint32_t(e - 1) << 23;
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+LIMBO_AVX2 float dot_mxfp4_avx2(const uint8_t* src, const float* x, int n) {
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (int b = 0; b < n; b += 32, src += 17) {
+        const __m256 vd = _mm256_set1_ps(ue8m0_to_f32_half_moe(src[0]));
+        const __m128i qs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 1));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(qs, m0f));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(qs, 4), m0f));
+        const float* xp = x + b;
+        a0 = _mm256_fmadd_ps(_mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo))), _mm256_loadu_ps(xp + 0), a0);
+        a1 = _mm256_fmadd_ps(_mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)))), _mm256_loadu_ps(xp + 8), a1);
+        a0 = _mm256_fmadd_ps(_mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi))), _mm256_loadu_ps(xp + 16), a0);
+        a1 = _mm256_fmadd_ps(_mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)))), _mm256_loadu_ps(xp + 24), a1);
     }
     return hsum(_mm256_add_ps(a0, a1));
 }
@@ -336,12 +364,13 @@ bool HostMoe::run(const Shape& s, const LayerExperts& L, const float* x, int x_s
                                   const float* in, size_t in_stride_of_slot, bool in_is_x, float* o, size_t o_stride, int worker) {
         float* buf = P.rowbuf[size_t(worker)].data();
         const int s0 = P.start[size_t(ex)], s1 = P.start[size_t(ex) + 1];
-        const bool fuse = !bf && s1 - s0 == 1 && type == static_cast<uint32_t>(Type::NVFP4) && have_avx2() && k % 64 == 0;
+        const bool fuse_nv = !bf && s1 - s0 == 1 && type == static_cast<uint32_t>(Type::NVFP4) && have_avx2() && k % 64 == 0;
+        const bool fuse_mx = !bf && s1 - s0 == 1 && type == static_cast<uint32_t>(Type::MXFP4) && have_avx2() && k % 32 == 0;
         for (int r = r0; r < r1; ++r) {
             const uint8_t* row = base + uint64_t(r) * row_bytes;
-            if (fuse) {
+            if (fuse_nv || fuse_mx) {
                 const float* v = in_is_x ? in + size_t(P.order[size_t(s0)] / nu) * size_t(x_stride) : in + size_t(s0) * in_stride_of_slot;
-                o[size_t(s0) * o_stride + size_t(r)] = dot_nvfp4_avx2(row, v, k);
+                o[size_t(s0) * o_stride + size_t(r)] = fuse_nv ? dot_nvfp4_avx2(row, v, k) : dot_mxfp4_avx2(row, v, k);
                 continue;
             }
             const float* dec = nullptr;
