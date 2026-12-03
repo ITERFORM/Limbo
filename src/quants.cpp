@@ -38,7 +38,6 @@ void deq_bf16(const uint8_t* src, float* dst, uint64_t n) {
     }
 }
 
-// ---- Q8_0 --------------------------------------------------------------------------------------
 // ---- Q5_0 --------------------------------------------------------------------------------------
 void deq_q5_0(const uint8_t* src, float* dst, uint64_t n) {
     for (uint64_t i = 0; i < n; i += 32, src += 22) {
@@ -55,6 +54,7 @@ void deq_q5_0(const uint8_t* src, float* dst, uint64_t n) {
     }
 }
 
+// ---- Q8_0 --------------------------------------------------------------------------------------
 void deq_q8_0(const uint8_t* src, float* dst, uint64_t n) {
     for (uint64_t i = 0; i < n; i += 32, src += 34) {
         const float d = scale_at(src);
