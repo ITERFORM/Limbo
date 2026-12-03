@@ -65,10 +65,11 @@ __global__ void __launch_bounds__(256) rmsnorm_k(const float* __restrict__ x, co
     }
 }
 
-// F32 rows: y[c][r] = W[r, :] . x[c], one block per (row, matrix), 128 threads, each thread four float4 of the row and the
+// F32 rows: y[c][r] = W[r, :] . x[c], one block per (row, matrix), 128 threads, each thread P float4 of the row and the
 // same of every column; the per-column sums go through a fixed tree (warp shuffles, then the four warps in order).
-// grid (n_out, n_z), n_in = 2048.
-template <int C>
+// grid (n_out, n_z). P = 4 takes n_in <= 2048 (Qwen3.6-35B-A3B's router and delta-net alpha/beta: unchanged), P = 8 up to 4096
+// and P = 16 up to 8192 (Qwen3.8-27B-MoE's router is 5120 wide).
+template <int C, int P>
 __global__ void __launch_bounds__(128) f32_cols_k(const float* __restrict__ W0, const float* __restrict__ W1, const float* __restrict__ x,
                                                  int x_stride, float* y0, float* y1, int y_stride, int n_in) {
     __shared__ float sm[C][4];
@@ -78,15 +79,15 @@ __global__ void __launch_bounds__(128) f32_cols_k(const float* __restrict__ W0, 
     const int row = blockIdx.x;
     const float* wr = W + static_cast<int64_t>(row) * n_in;
     const int nv = n_in / 4;
-    float4 wv[4];
+    float4 wv[P];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) wv[i] = t + i * 128 < nv ? __ldg(reinterpret_cast<const float4*>(wr) + t + i * 128) : make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int i = 0; i < P; ++i) wv[i] = t + i * 128 < nv ? __ldg(reinterpret_cast<const float4*>(wr) + t + i * 128) : make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
     for (int c = 0; c < C; ++c) {
         const float4* xc = reinterpret_cast<const float4*>(x + static_cast<int64_t>(c) * x_stride);
         float a = 0.f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < P; ++i) {
             const int j = t + i * 128;
             if (j < nv) {
                 const float4 xv = __ldg(xc + j);
@@ -135,8 +136,8 @@ __global__ void __launch_bounds__(32) topk_k(const float* __restrict__ logits, i
     const float inv = s > 0.f ? 1.0f / s : 0.0f;
 #pragma unroll
     for (int i = 0; i < P; ++i) v[i] *= inv;
-    float chosen[16];
-    int cid[16];
+    float chosen[32];
+    int cid[32];
     for (int r = 0; r < k; ++r) {
         float bv = -2.0f;
         int bi = INT_MAX;
@@ -193,25 +194,35 @@ bool rmsnorm(const float* x, const float* w, float* y, int n, float eps, int T, 
     return true;
 }
 
+namespace {
+template <int P>
+void f32_cols_launch(int C, dim3 grid, const float* W0, const float* W1, const float* x, int x_stride, float* y0, float* y1, int y_stride,
+                     int n_in, cudaStream_t s) {
+    switch (C) {
+        case 1: f32_cols_k<1, P><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
+        case 2: f32_cols_k<2, P><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
+        case 3: f32_cols_k<3, P><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
+        case 4: f32_cols_k<4, P><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
+        case 5: f32_cols_k<5, P><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
+        case 6: f32_cols_k<6, P><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
+        case 7: f32_cols_k<7, P><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
+        default: f32_cols_k<8, P><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
+    }
+}
+}  // namespace
+
 bool f32_cols(const float* W0, const float* W1, const float* x, int x_stride, float* y0, float* y1, int y_stride, int n_out, int n_in, int C,
               int n_z, cudaStream_t s) {
-    if (n_in % 4 != 0 || n_in > 2048 || C < 1 || C > kMaxRows || n_z < 1 || n_z > 2) return false;
+    if (n_in % 4 != 0 || n_in > 8192 || C < 1 || C > kMaxRows || n_z < 1 || n_z > 2) return false;
     const dim3 grid(static_cast<unsigned>(n_out), static_cast<unsigned>(n_z));
-    switch (C) {
-        case 1: f32_cols_k<1><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
-        case 2: f32_cols_k<2><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
-        case 3: f32_cols_k<3><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
-        case 4: f32_cols_k<4><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
-        case 5: f32_cols_k<5><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
-        case 6: f32_cols_k<6><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
-        case 7: f32_cols_k<7><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
-        default: f32_cols_k<8><<<grid, 128, 0, s>>>(W0, W1, x, x_stride, y0, y1, y_stride, n_in); break;
-    }
+    if (n_in <= 2048) f32_cols_launch<4>(C, grid, W0, W1, x, x_stride, y0, y1, y_stride, n_in, s);
+    else if (n_in <= 4096) f32_cols_launch<8>(C, grid, W0, W1, x, x_stride, y0, y1, y_stride, n_in, s);
+    else f32_cols_launch<16>(C, grid, W0, W1, x, x_stride, y0, y1, y_stride, n_in, s);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool topk(const float* logits, int n, int k, int T, int32_t* ids, float* wts, cudaStream_t s) {
-    if (n > 512 || k < 1 || k > 16 || T < 1) return false;
+    if (n > 512 || k < 1 || k > 32 || T < 1) return false;
     if (n <= 256) topk_k<8><<<T, 32, 0, s>>>(logits, n, k, ids, wts);
     else topk_k<16><<<T, 32, 0, s>>>(logits, n, k, ids, wts);   // qwen4exp's MTP layer routes over 512
     return cudaGetLastError() == cudaSuccess;

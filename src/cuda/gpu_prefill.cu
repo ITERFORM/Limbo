@@ -31,8 +31,11 @@ bool Gpu::Impl::ensure_prefill(int cap) {
     }
     const size_t E = size_t(c.n_embd), vn = size_t(c.n_v_head) * c.gdn_head, qw = size_t(c.n_head) * c.hd,
                  kvw = size_t(c.n_head_kv) * c.hd, T = size_t(cap), pairs = T * size_t(c.n_used);
-    // the widest activation row a product reads (K of act_quant): the planes, their scales and the K-quants' sums are sized by it
-    const size_t kmax = std::max({E, vn, qw, size_t(c.n_ff), size_t(c.n_ff_exp), size_t(c.n_ff_shexp), size_t(4096)});
+    // the widest activation row a product reads (K of act_quant): the planes, their scales and the K-quants' sums are sized by it. The
+    // routed experts' hidden rows are T x n_used of n_ff_exp, i.e. n_used * n_ff_exp per token: 4096 for Qwen3.6-35B-A3B (8 x 512, the
+    // floor below), 9728 for Qwen3.8-27B-MoE (19 x 512)
+    const size_t kmax = std::max({E, vn, qw, size_t(c.n_ff), size_t(c.n_ff_exp), size_t(c.n_ff_shexp), size_t(c.n_used) * size_t(c.n_ff_exp),
+                                  size_t(4096)});
     const size_t n_ffw = std::max(size_t(c.n_ff_shexp), size_t(c.n_ff));  // the shared expert's width, or the dense FFN's
     struct Carve {
         float** dst;
@@ -269,10 +272,11 @@ bool Gpu::Impl::run_chunk(const int32_t* toks, int T, int pos0, int df_r0) {
             }
             continue;
         }
+        ok &= sums({&y.sgate, &y.sup, &y.ge, &y.ue}, P.post, E);  // the K-quants' minimum term (Q4_K, Q5_K, Q2_K) needs the block sums
         mark("moe norm+quant");
         fork(kFork2);  // the shared expert beside the router and the routed experts
-        ok &= gemm(y.sgate.type, y.sgate.p, P.xq, P.xs, nt, T, P.gs, c.n_ff_shexp, E, false, s2);
-        ok &= gemm(y.sup.type, y.sup.p, P.xq, P.xs, nt, T, P.us, c.n_ff_shexp, E, false, s2);
+        ok &= gemm(y.sgate.type, y.sgate.p, P.xq, P.xs, nt, T, P.gs, c.n_ff_shexp, E, false, s2, P.xsum);
+        ok &= gemm(y.sup.type, y.sup.p, P.xq, P.xs, nt, T, P.us, c.n_ff_shexp, E, false, s2, P.xsum);
         ops::swiglu(P.gs, P.us, P.hs, T * c.n_ff_shexp, s2);
         ops::shexp_gate_rows(y.shgate, P.post, P.sg, E, T, s2);
         if (!par) mark("shexp gate/up");
@@ -283,14 +287,16 @@ bool Gpu::Impl::run_chunk(const int32_t* toks, int T, int pos0, int df_r0) {
         ok &= moe_build(P.ids, T, c.n_expert, c.n_used, P.L, s);
         mark("topk+lists");
         ok &= moe_gate_up(y.ge.type, y.ge.p, y.ue.p, y.ge_bytes, P.xq, P.xs, nt, T, pairs, P.L, c.n_expert, P.h,
-                          c.n_ff_exp, E, s);
+                          c.n_ff_exp, E, s, P.xsum);
         mark("moe gate/up");
         if (par) cudaStreamWaitEvent(s, ev.e[kShared], 0);  // the shared expert has read xq; h quant overwrites it
-        ok &= act_quant(P.h, pairs, c.n_ff_exp, nt, P.xq, P.xs, s);
+        ok &= gemm_needs_sums(y.de.type) ? act_quant_sums(P.h, pairs, c.n_ff_exp, nt, P.xq, P.xs, P.xsum, s)
+                                         : act_quant(P.h, pairs, c.n_ff_exp, nt, P.xq, P.xs, s);
         mark("h quant");
-        ok &= moe_down(y.de.type, y.de.p, y.de_bytes, P.xq, P.xs, nt, pairs, P.L, c.n_expert, P.dn, E, c.n_ff_exp, s);
+        ok &= moe_down(y.de.type, y.de.p, y.de_bytes, P.xq, P.xs, nt, pairs, P.L, c.n_expert, P.dn, E, c.n_ff_exp, s, P.xsum);
         mark("moe down");
         ok &= act_quant(P.hs, T, c.n_ff_shexp, nt, P.xq, P.xs, s);
+        ok &= sums({&y.sdown}, P.hs, c.n_ff_shexp);
         ok &= mm(y.sdown, P.shared, E, c.n_ff_shexp, false);
         mark("shexp down");
         ops::moe_combine_rows(P.x, P.dn, P.L.pos_of, P.wts, P.shared, P.sg, E, c.n_used, T, s);

@@ -128,10 +128,11 @@ static std::string geometry_refusal(const Cfg& c, int n_ctx, bool dense, bool q4
     lim(c.gdn_head != 128, "ssm.state_size", c.gdn_head, "the kernels take 128");
     lim(c.conv_k != 4, "ssm.conv_kernel", c.conv_k, "the kernels take 4");
     lim(c.n_expert > 1024, "expert_count", c.n_expert, "at most 1024");
-    lim(c.n_used > 16, "expert_used_count", c.n_used, "at most 16");
+    // qwen4exp keeps its predicted ids in [n_layer][16] buffers; the qwen35moe kernels take up to 32 experts a token
+    lim(c.n_used > (q4e ? 16 : 32), "expert_used_count", c.n_used, q4e ? "at most 16" : "at most 32");
     lim(c.n_embd % 256 != 0, "embedding_length", c.n_embd, "a multiple of 256");
     lim(c.n_embd > 16384, "embedding_length", c.n_embd, "at most 16384");
-    lim(!dense && !q4e && c.n_embd != 2048, "embedding_length", c.n_embd, "qwen35moe takes only 2048");
+    lim(!dense && !q4e && c.n_embd != 2048 && c.n_embd != 5120, "embedding_length", c.n_embd, "qwen35moe is checked at 2048 and 5120 only");
     lim(c.n_head_kv <= 0, "attention.head_count_kv", c.n_head_kv, "at least 1");
     lim(c.n_head_kv > 0 && c.n_head % c.n_head_kv != 0, "attention.head_count", c.n_head,
         "a multiple of head_count_kv " + std::to_string(c.n_head_kv));
@@ -347,8 +348,10 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
                 y.qkv = put(need(l, "attn_qkv.weight"), false);
                 y.gate = put(need(l, "attn_gate.weight"), false);
                 y.out = put(need(l, "ssm_out.weight"), false);
-                y.alpha = put(need(l, "ssm_alpha.weight"), dense);  // the 27B stores them BF16: F32 on the device, as rung 1's file has them
-                y.beta = put(need(l, "ssm_beta.weight"), dense);
+                // F32 on the device whatever the file stores (the 27B: BF16; Qwen3.8-27B-MoE: Q4_K), as rung 1's file has them: the batched
+                // prefill reads them with gemm_f32, and a file whose are F32 already is loaded exactly as before
+                y.alpha = put(need(l, "ssm_alpha.weight"), true);
+                y.beta = put(need(l, "ssm_beta.weight"), true);
                 y.conv = reinterpret_cast<const float*>(put(need(l, "ssm_conv1d.weight"), true).p);
                 y.dtb = reinterpret_cast<const float*>(put(need(l, "ssm_dt.bias"), true).p);
                 y.ssm_a = reinterpret_cast<const float*>(put(need(l, "ssm_a"), true).p);
@@ -543,7 +546,7 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
         bool able = dense ? (c.n_embd % 256 == 0 && c.n_ff % 256 == 0 && c.n_vocab > 0 && (c.n_head * c.hd) % 128 == 0 &&
                              (c.n_v_head * c.gdn_head) % 128 == 0)
                           : c.n_embd % 128 == 0 && c.n_ff_exp % 128 == 0 && c.n_ff_shexp % 128 == 0 && c.n_expert <= 1024 &&
-                    c.n_used == 8 && c.n_vocab > 0 && (c.n_head * c.hd) % 128 == 0 && (c.n_v_head * c.gdn_head) % 128 == 0 &&
+                    c.n_used >= 1 && c.n_used <= 32 && c.n_vocab > 0 && (c.n_head * c.hd) % 128 == 0 && (c.n_v_head * c.gdn_head) % 128 == 0 &&
                     c.n_ff_exp % 64 == 0;
         const uint32_t f32 = static_cast<uint32_t>(Type::F32);
         for (int l = 0; l < c.n_layer_main && able; ++l) {

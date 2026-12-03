@@ -565,7 +565,7 @@ __global__ void router_topk_rows_kernel(const float* logits, int n, int k, int32
     __shared__ float sm[32];
     __shared__ float sv[32];
     __shared__ int si[32];
-    __shared__ float chosen[16];
+    __shared__ float chosen[32];
     const float* lg = logits + static_cast<int64_t>(blockIdx.x) * n;
     int32_t* idt = ids + static_cast<int64_t>(blockIdx.x) * k;
     float* wt = wts + static_cast<int64_t>(blockIdx.x) * k;

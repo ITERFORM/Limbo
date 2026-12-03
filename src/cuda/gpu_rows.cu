@@ -392,7 +392,7 @@ bool Gpu::Impl::launch_rows(int T, bool wb) {
             conv_rows_k<<<(c.qkv_w + 255) / 256, 256, 0, s>>>(qkv, c.qkv_w, I.hist[size_t(l)], y.conv, cv, c.qkv_w, c.qkv_w, T, wb);
             head_norm_rows_k<<<dim3(unsigned(2 * c.n_k_head), unsigned(T)), 128, 0, s>>>(cv, c.qkv_w, qkn, qkn_w, c.gdn_head, gdn_eps,
                                                                                           gdn_scale);
-            if (y.alpha.type == F32 && y.beta.type == F32 && E <= 2048) {
+            if (y.alpha.type == F32 && y.beta.type == F32 && E <= 8192) {
                 ok &= dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), rw.xn, E, al, be, 64,
                                     c.dt_rank, E, T, 2, s);
             } else {

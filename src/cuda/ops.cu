@@ -237,7 +237,7 @@ __global__ void router_topk_kernel(const float* logits, int n, int k, int32_t* i
     __shared__ float sm[32];
     __shared__ float sv[32];
     __shared__ int si[32];
-    __shared__ float chosen[16];
+    __shared__ float chosen[32];
     float m = -FLT_MAX;
     for (int i = threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, logits[i]);
     m = block_max(m, sm);
