@@ -124,17 +124,6 @@ __global__ void add_kernel(float* __restrict__ out, const float* __restrict__ a,
     if (i < n) out[i] = a[i] + b[i];
 }
 
-// The f16 K/V cache row of position pos (src/step.cpp's f32_to_f16: round to nearest even, as __float2half).
-__global__ void store_kv_kernel(const float* __restrict__ k, const float* __restrict__ v, __half* __restrict__ kc,
-                                __half* __restrict__ vc, const int* __restrict__ d_pos, int kvw, int cap) {
-    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
-    const size_t row = size_t(d_pos[0] % cap);   // a sliding slot is a ring; a global slot's cap is n_ctx
-    if (i < kvw) {
-        kc[row * kvw + i] = __float2half(k[i]);
-        vc[row * kvw + i] = __float2half(v[i]);
-    }
-}
-
 // The sink fold into the bias table: table[d][h] = rel_bias[d] . r_h - sink[h] for d < extent, the pad row
 // zero (src/step.cpp's table build). The gemv wrote the products transposed ([h][extent]).
 __global__ void bias_fold_kernel(const float* __restrict__ sc, const float* __restrict__ sink,
