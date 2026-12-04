@@ -263,10 +263,13 @@ bool Gpu::Impl::ensure_q4e_pf() {
     qpf.hs = f(B * ns);
     qpf.shared = f(B * e);
     qpf.sg = f(B);
-    const size_t kmax = std::max({e, qw, vn, nff, ew});
-    qpf.xq = dalloc<int8_t>(3 * std::max(B * kmax, pairs * nff));
-    qpf.xs = f(std::max(B * kmax, pairs * nff) / 32 + 64);
-    qpf.xsum = f(std::max(B * kmax, pairs * nff) / 16 + 64);
+    // the widest activation a quantised product reads, hc x n_embd included (the hyper-connection read of a file that
+    // ships those weights quantised): the quantiser's scratch below is sized by it
+    const size_t kmax = std::max({e, pitch, qw, vn, nff, ns, ew});
+    qpf.qelems = std::max(B * kmax, pairs * nff);
+    qpf.xq = dalloc<int8_t>(3 * qpf.qelems);
+    qpf.xs = f(qpf.qelems / 32 + 64);
+    qpf.xsum = f(qpf.qelems / 16 + 64);
     qpf.lists.cnt = dalloc<int32_t>(size_t(cc.n_expert));
     qpf.lists.start = dalloc<int32_t>(size_t(cc.n_expert) + 1);
     qpf.lists.list_tok = dalloc<int32_t>(pairs);
@@ -347,6 +350,7 @@ bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int
         return gemm_f32(reinterpret_cast<const float*>(w.p), x, y, T, n_out, n_in, s);
     if (gemm_supported(w.type) && n_in % 128 == 0 && xs == n_in && ys == n_out) {
         const int nt = q4e_pf_planes();
+        if (size_t(T) * size_t(n_in) > qpf.qelems) return false;   // a width the scratch was not sized for: refuse, do not write past it
         if (!act_quant_sums(x, T, n_in, nt, qpf.xq, qpf.xs, qpf.xsum, s)) return false;
         return gemm(w.type, w.p, qpf.xq, qpf.xs, nt, T, y, n_out, n_in, false, s, qpf.xsum);
     }

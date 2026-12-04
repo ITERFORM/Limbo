@@ -128,7 +128,7 @@ void fill_blocks(std::mt19937& rng, uint32_t type, uint8_t* p, size_t nblocks, s
 
 void test_synthetic(Isa isa) {
     std::mt19937 rng(7);
-    const uint32_t types[] = {12, 13, 14, 11, 10, 22, 21, 23, 18, 20, 42};
+    const uint32_t types[] = {12, 13, 14, 11, 10, 22, 21, 23, 18, 20, 42, 16, 17, 19, 29};
     for (uint32_t t : types) {
         const TypeInfo* ti = type_info(t);
         const int K = 1024;   // a multiple of every block
