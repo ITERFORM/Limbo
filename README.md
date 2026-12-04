@@ -507,7 +507,7 @@ Additional targets: `make oracle` builds the measurement tools against the opera
 limbo -hf agentionai/Signal-3.8-27B-GGUF:IQ3_S
 ```
 
-`-hf org/repo[:QUANT]` looks in `LIMBO_MODEL_DIRS` (default `~/models`) and the Hugging Face cache first and downloads only what is missing, the matching drafter from the zoo included. Limbo then plans the fit from the free VRAM: drafter, K/V format, context, MTP block, slots and checkpoints. The scripts in `scripts/serve/` start each measured model; `models.json` records how each one fits and what it measured.
+`-hf org/repo[:QUANT]` (or `-hf org/repo/path/file.gguf` to name the file) looks in `LIMBO_MODEL_DIRS` (default `~/models`) and the Hugging Face cache first and downloads only what is missing, the matching drafter from the zoo included. Limbo then plans the fit from the free VRAM: drafter, K/V format, context, MTP block, slots and checkpoints. The scripts in `scripts/serve/` start each measured model; `models.json` records how each one fits and what it measured.
 
 With explicit settings:
 

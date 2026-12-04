@@ -19,6 +19,7 @@
 // the PLE table). Model::open takes them in order and joins them.
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -154,8 +155,16 @@ public:
 private:
     Model() = default;
     bool build(std::string* err);
+    // Registers one tensor under its role. A fused pair (qwen4exp) is registered as its two halves instead.
+    bool add(const gguf::Tensor& t, std::string* err);
+    void claim(const gguf::Tensor& t);
 
     std::vector<std::unique_ptr<gguf::File>> files_;
+    struct View {
+        std::string name;
+        gguf::Tensor t;
+    };
+    std::deque<View> views_;   // the halves of fused tensors; a deque, so their addresses stay put
     std::vector<const gguf::Tensor*> tensors_;
     std::map<std::pair<int, std::string>, const gguf::Tensor*> by_role_;
     std::map<std::string, const gguf::Tensor*> by_name_;
