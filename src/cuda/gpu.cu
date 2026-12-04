@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM, Michiel Breur (mwbreur). SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu.cu — the rung-1 forward pass on the device. See include/limbo/cuda/gpu.hpp.
 //
 // The order of operations is src/step.cpp's (itself the oracle's graph, bench/rung1-graph-spec.md):
@@ -322,21 +322,9 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
     };
     auto hc_mod = [&](int l, const std::string& base, Layer::Hc* out, bool inject = true) {
         out->norm = reinterpret_cast<const float*>(put(need(l, (base + "_norm.weight").c_str()), true).p);
+        out->down = put(need(l, (base + "_down.weight").c_str()), false);
         out->up = put(need(l, (base + "_up.weight").c_str()), false);
-        if (inject && !m.tensor(l, (base + "_down.weight").c_str()) && m.tensor(l, (base + "_down_inject.weight").c_str())) {
-            const gguf::Tensor* t = need(l, (base + "_down_inject.weight").c_str());
-            auto w = put(t, false);
-            out->down = w;
-            out->inject = w;
-            if (w.p && t) {
-                const uint64_t hc_n = t->ne[0] / uint64_t(geo.n_embd);
-                const uint64_t off = (t->ne[1] - hc_n) * type_bytes(t->type, t->ne[0]);
-                out->inject.p = static_cast<const uint8_t*>(w.p) + off;
-            }
-        } else {
-            out->down = put(need(l, (base + "_down.weight").c_str()), false);
-            if (inject) out->inject = put(need(l, (base + "_inject.weight").c_str()), false);
-        }
+        if (inject) out->inject = put(need(l, (base + "_inject.weight").c_str()), false);
     };
     auto traverse = [&]() {
         I.L.assign(static_cast<size_t>(c.n_layer_main), Layer());
@@ -431,33 +419,11 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
                 y.iqn = reinterpret_cast<const float*>(put(need(l, "indexer.q_norm.weight"), true).p);
                 y.ikn = reinterpret_cast<const float*>(put(need(l, "indexer.k_norm.weight"), true).p);
             } else {
-                if (!m.tensor(l, "attn_qkv.weight") && m.tensor(l, "attn_qkv_gate.weight")) {
-                    const gguf::Tensor* t = need(l, "attn_qkv_gate.weight");
-                    auto w = put(t, false);
-                    y.qkv = w;
-                    y.gate = w;
-                    if (w.p && t) {
-                        const uint64_t off = (t->ne[1] - uint64_t(geo.ssm_inner)) * type_bytes(t->type, t->ne[0]);
-                        y.gate.p = static_cast<const uint8_t*>(w.p) + off;
-                    }
-                } else {
-                    y.qkv = put(need(l, "attn_qkv.weight"), false);
-                    y.gate = put(need(l, "attn_gate.weight"), false);
-                }
+                y.qkv = put(need(l, "attn_qkv.weight"), false);
+                y.gate = put(need(l, "attn_gate.weight"), false);
                 y.out = put(need(l, "ssm_out.weight"), false);
-                if (!m.tensor(l, "ssm_alpha.weight") && m.tensor(l, "ssm_beta_alpha.weight")) {
-                    const gguf::Tensor* t = need(l, "ssm_beta_alpha.weight");
-                    auto w = put(t, false);
-                    y.beta = w;
-                    y.alpha = w;
-                    if (w.p && t) {
-                        const uint64_t off = (t->ne[1] / 2) * type_bytes(t->type, t->ne[0]);
-                        y.alpha.p = static_cast<const uint8_t*>(w.p) + off;
-                    }
-                } else {
-                    y.alpha = put(need(l, "ssm_alpha.weight"), false);
-                    y.beta = put(need(l, "ssm_beta.weight"), false);
-                }
+                y.alpha = put(need(l, "ssm_alpha.weight"), false);
+                y.beta = put(need(l, "ssm_beta.weight"), false);
                 y.conv = reinterpret_cast<const float*>(put(need(l, "ssm_conv1d.weight"), true).p);
                 y.dtb = reinterpret_cast<const float*>(put(need(l, "ssm_dt.bias"), true).p);
                 y.ssm_a = reinterpret_cast<const float*>(put(need(l, "ssm_a"), true).p);
