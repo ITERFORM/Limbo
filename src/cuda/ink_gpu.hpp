@@ -72,8 +72,21 @@ public:
     // set_capture(true, visits): every pass also writes its rows' features to features() -- [row][4][n_embd]: the
     // inputs of the three visits (indices in the visit sequence) and the final norm output -- and the exact batched
     // pass records what a verify window needs to roll back. Recaptures the pass graphs.
-    void set_capture(bool on, const int* visits);
+    bool set_capture(bool on, const int* visits);   // false when refused: never capture while LoopCD is on
     const float* features() const;
+    // LoopCD-Hidden (docs/inkling2.md A.1): the loop's guided output. The pass's output is pulled toward
+    // the reference state -- the state after loop iteration `ref_iter` (1-based; ref_iter = 1: the first core
+    // pass) -- by omega:
+    //
+    //   h' = h_R + omega * (h_R - h_ref), omega >= 0
+    //
+    // (Eq. 2 of the LoopCD-Hidden paper). omega = 0 is off: the result is bit-identical to the plain loop.
+    // The guided output differs from the plain loop: speculation (the draft model) must be refused while
+    // LoopCD is on -- the draft path requires capture (verify() refuses when features are refused), and
+    // capture is refused while LoopCD is on.
+    bool set_loopcd(float omega, int ref_iter = 1);
+    bool loopcd() const;   // omega > 0
+    int loopcd_ref_iter() const;
     // verify: the exact batched pass over tokens[0..T) at pos0.. with every row's head; out[t] is row t's greedy token
     // (step()'s bits). commit(n) keeps the first n rows (the state is then at pos0 + n): the short-conv histories
     // roll back to row n - 1, the K/V rows past it are overwritten when those positions are read again.

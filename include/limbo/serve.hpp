@@ -408,8 +408,14 @@ struct MainOptions {
     std::string draft_model;    // --draft-model / --dflash: the DFlash2 drafter (a directory with config.json and model.safetensors, or the .safetensors file)
     bool no_draft = false;      // --draft-model none: not even the zoo's
     std::vector<std::string> draft_alts;   // the zoo's smaller quants of the drafter, best first (the backend fits the best one)
+    float loopcd_omega = 0.0f;   // --loopcd-omega OMEGA: the LoopCD-Hidden hidden-state guidance (0: off)
+    int loopcd_ref_iter = 1;     // --loopcd-ref-iter K: the loop iteration whose h_r the guidance references (1 = the first pass)
     Config cfg;
 };
+
+// The LoopCD-Hidden knob (docs/inkling2.md): the largest omega the flag line accepts. Above this the
+// blend stops being a guidance ratio and becomes a model choice, so it is refused outright.
+constexpr float kLoopcdOmegaMax = 4.0;
 
 struct MainSpec {
     const char* prog = "limbo_serve";

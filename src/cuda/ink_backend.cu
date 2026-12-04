@@ -50,7 +50,13 @@ InkBackend::~InkBackend() = default;
 
 std::unique_ptr<InkBackend> InkBackend::open(const std::vector<std::string>& shards, int n_ctx,
                                              uint64_t min_free_bytes, std::string* err, uint64_t reserve_bytes,
-                                             const std::string& draft_model, int draft_k, bool kv_q8) {
+                                             const std::string& draft_model, int draft_k, bool kv_q8,
+                                             float loopcd_omega, int loopcd_ref_iter) {
+    if (!draft_model.empty() && loopcd_omega != 0.0f) {
+        // The draft reads the captured features; capture is refused while LoopCD is on, so the draft is refused too.
+        if (err) *err = "LoopCD-Hidden is on, which refuses capture (the captured features the draft reads); the draft is refused together with it";
+        return nullptr;
+    }
     if (!draft_model.empty()) {
         // the drafter's weights, its context caches and scratch stay free when the target fits its context
         struct stat sb {};
@@ -72,6 +78,14 @@ std::unique_ptr<InkBackend> InkBackend::open(const std::vector<std::string>& sha
         return nullptr;
     }
     std::unique_ptr<InkBackend> b(new InkBackend());
+    // LoopCD-Hidden: the guided pass replaces the unguided one. A refusal here is a hard refusal of the load:
+    // the user asked for guidance and the engine refused it.
+    if ((loopcd_omega != 0.0f || loopcd_ref_iter != 1) &&
+        !gpu->set_loopcd(loopcd_omega, loopcd_ref_iter)) {
+        if (err) *err = "LoopCD-Hidden refused (omega " + std::to_string(loopcd_omega) + ", ref_iter " +
+                         std::to_string(loopcd_ref_iter) + ")";
+        return nullptr;
+    }
     b->st_->model = std::move(m);   // the device pass may read host-resident experts from this mapping from now on
     if (!draft_model.empty()) {
         std::unique_ptr<InkDraft> d = InkDraft::open(draft_model, *gpu, 32768, &e);

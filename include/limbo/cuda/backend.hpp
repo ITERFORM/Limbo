@@ -242,11 +242,17 @@ public:
     // inkling2_loop pass, the card has less than min_free_bytes free, or a CUDA call fails.
     // n_ctx <= 0 fits the context to the card (InkGpu::open), keeping reserve_bytes free.
     // draft_model: Inkling-2's DSpark drafter (dspark-Inkling-2-Mini-*.gguf); speculative decoding then drafts up to
+    // draft_model: Inkling-2's DSpark drafter (dspark-Inkling-2-Mini-*.gguf); speculative decoding then drafts up to
     // draft_k tokens a cycle and checks them in one exact pass (src/cuda/ink_draft.cu). Its device memory is kept
     // free before the context is fitted.
+    // loopcd_omega: the LoopCD-Hidden hidden-state guidance, in [0..kLoopcdOmegaMax]; 0 (the default) is off.
+    // When 0 is not the value, the guided output may be refused: capture (the captured features the draft reads)
+    // is refused while LoopCD is on, so a draft model is refused together with it.
     static std::unique_ptr<InkBackend> open(const std::vector<std::string>& shards, int n_ctx,
-                                            uint64_t min_free_bytes, std::string* err, uint64_t reserve_bytes = 0,
-                                            const std::string& draft_model = {}, int draft_k = 3, bool kv_q8 = false);
+                                            uint64_t min_free_bytes, std::string* err,
+                                            uint64_t reserve_bytes = 0, const std::string& draft_model = {},
+                                            int draft_k = 3, bool kv_q8 = false,
+                                            float loopcd_omega = 0.0f, int loopcd_ref_iter = 1);
     ~InkBackend() override;
 
     int n_vocab() const override;
