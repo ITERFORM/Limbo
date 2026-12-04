@@ -427,6 +427,7 @@ Benchmark artifacts:
 - [GPU performance, 2026-11-19](bench/w1-gpu-perf-2026-11-19.md)
 - [Speculative decoding](bench/ngram-2026-11-22.md)
 - [Long context](bench/long-context-2026-11-21.md)
+- [Inkling-2: the zoo's drafter against LoopCD-Hidden](bench/inkling2-loopcd-vs-dspark-2026-12-04.md) (harness, results pending)
 - [Inkling-2 decode](bench/inkling2-decode-tune-2026-11-24.md)
 - [Inkling-2 memory account](bench/inkling2-budget-2026-11-23.md)
 - [Inkling-2 host-resident experts (a file bigger than the card)](bench/inkling2-host-experts-2026-12-02.md)
@@ -507,7 +508,7 @@ Additional targets: `make oracle` builds the measurement tools against the opera
 limbo -hf agentionai/Signal-3.8-27B-GGUF:IQ3_S
 ```
 
-`-hf org/repo[:QUANT]` looks in `LIMBO_MODEL_DIRS` (default `~/models`) and the Hugging Face cache first and downloads only what is missing, the matching drafter from the zoo included. Limbo then plans the fit from the free VRAM: drafter, K/V format, context, MTP block, slots and checkpoints. The scripts in `scripts/serve/` start each measured model; `models.json` records how each one fits and what it measured.
+`-hf org/repo[:QUANT]` (or `-hf org/repo/path/file.gguf` to name the file) looks in `LIMBO_MODEL_DIRS` (default `~/models`) and the Hugging Face cache first and downloads only what is missing, the matching drafter from the zoo included. Limbo then plans the fit from the free VRAM: drafter, K/V format, context, MTP block, slots and checkpoints. The scripts in `scripts/serve/` start each measured model; `models.json` records how each one fits and what it measured.
 
 With explicit settings:
 

@@ -1583,7 +1583,7 @@ void usage(const MainSpec& spec) {
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
                  "                   [--checkpoints 8] [--checkpoint-gap 64] [--preserve-thinking on|off]\n"
                  "                   [--slots 1 (alias --sessions)] [--vram-reserve-mib 768]%s\n",
-                 spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4] [--prefill-planes 2]\n                   [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K]\n                   [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K]" : "");
+                 spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4] [--prefill-planes 2]\n                   [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K]\n                   [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)]" : "");
 }
 
 }  // namespace
@@ -1627,6 +1627,8 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (spec.gpu && is("--draft-quant") && (v = val())) o.draft_quant = v;
         else if (spec.gpu && is("--draft-vocab") && (v = val())) o.draft_vocab = std::atoi(v);
         else if (spec.gpu && is("--draft-k") && (v = val())) o.draft_k = std::atoi(v);
+        else if (spec.gpu && is("--loopcd-omega") && (v = val())) o.loopcd_omega = std::atof(v);
+        else if (spec.gpu && is("--loopcd-ref-iter") && (v = val())) o.loopcd_ref_iter = std::atoi(v);
         else if (is("--checkpoints") && (v = val())) o.cfg.checkpoints = std::atoi(v);
         else if (is("--checkpoint-gap") && (v = val())) o.cfg.checkpoint_gap = std::atoi(v);
         else if ((is("--slots") || is("--sessions")) && (v = val())) o.cfg.slots = std::atoi(v);
@@ -1649,6 +1651,15 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     if (spec.gpu && o.spec != "auto" && o.spec != "mtp" && o.spec != "ngram" && o.spec != "dflash" && o.spec != "dspark" &&
         o.spec != "off") {
         std::fprintf(stderr, "%s: --spec takes auto, mtp, ngram, dflash, dspark or off, not %s\n", spec.prog, o.spec.c_str());
+        return 2;
+    }
+    if (spec.gpu && (o.loopcd_omega < 0.0f || o.loopcd_omega > kLoopcdOmegaMax)) {
+        std::fprintf(stderr, "%s: --loopcd-omega takes 0..%.1f (0: off), not %g\n", spec.prog, kLoopcdOmegaMax,
+                     o.loopcd_omega);
+        return 2;
+    }
+    if (spec.gpu && o.loopcd_ref_iter < 1) {
+        std::fprintf(stderr, "%s: --loopcd-ref-iter takes a loop iteration of at least 1, not %d\n", spec.prog, o.loopcd_ref_iter);
         return 2;
     }
     if (!have_model || o.ngram_n < 0 || o.ngram_n == 1 || o.ngram_n > 64 || o.ngram_max < 0 || o.ngram_max > 7 || (o.ctx > 0 && o.ctx < 16) || (o.ctx == 0 && !spec.gpu) || o.threads < 1 || o.port < 0 || o.port > 65535 || o.min_free_gb < 0 || o.cfg.checkpoints < 0 ||

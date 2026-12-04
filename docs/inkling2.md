@@ -508,3 +508,48 @@ so a pass with host experts is launched one by one unless asked. `qwen4exp` plac
 expert already, by its own slot cache (`docs/flash-next.md` 6.5), so the planner is not ported to it. Measurements and what was
 not shown (an idle card, a real 8 GB card): `bench/inkling2-host-experts-2026-12-02.md`, "Host kernels and segmented graphs".
 
+
+## A.1. LoopCD-Hidden: states and coda layers
+
+LoopCD-Hidden is the reference paper's **Appendix A.1** (States and coda layers), transcribed for the inkling2_loop pass.
+The paper's setting: a looped layer stack with a recurrent core and a coda of layers after the loop. The core's state
+after the last loop iteration is h_R (the final state); the reference h_1 is the state after the first iteration. The
+guided state is
+
+    h' = h_R + omega * (h_R - h_ref)
+
+and it is applied **before the coda layers**, so the layers after the loop run on the guided state. With
+`--loopcd-ref-iter 1` (the default) the reference is the state after the FIRST core pass (the paper's h_1); the flag
+generalizes the reference to any loop iteration K, so the reference is captured after the K-th core pass.
+
+**How it is realized.** `InkGpu::St::set_loopcd(omega, ref_iter)` enables the knob. The pass's own state is captured
+after the ref_iter-th core pass — a stream-ordered copy of `cur` into the reference slab (`h1`, the state after the
+ref_iter-th pass) — and after the loop finishes, `loopcd_blend_kernel` applies h' = h_R + omega * (h_R - h_ref) in
+place, on every pass — decode (`pass()`), the row-batched verify pass (`rows_body`) and the prompt pass
+(`prefill_rows`). Each pass's guided state is what the coda layers read.
+
+The omega is refused above `kLoopcdOmegaMax` (4.0, `include/limbo/serve.hpp`): above that the blend stops being a
+guidance ratio and becomes a model choice — the pass's output would leave the neighborhood of the un-guided one and
+become something else, so the flag is refused outright. `--loopcd-omega 0` (the default) is off and every path is the
+raw pass output.
+
+**Refusal and graphs.** Capture (the captured features the draft model reads, `set_capture`) is refused while LoopCD is
+on: the blend is applied to the pass's output after the capture's tap, so a captured feature stream would be
+inconsistent with the guided output. `set_capture` returns false while LoopCD is on; `set_loopcd` forces capture off,
+clears the taps and releases the capture graphs. The blend and the h_ref capture happen inside the pass, so a segment
+graph (`LIMBO_INK_SEG_GRAPH=1`) records them inside the segment like any other stream-ordered op.
+
+**Coverage.** The guidance is applied to every pass that runs the loop: the decode pass (`InkGpu::St::pass`), the
+verify/verify-rows path (`rows_body`) and the prompt path (`prefill_rows`). The slab is `kPiece` rows of `n_embd`
+(kPiece 512 rows of n_embd), allocated in `set_loopcd` when LoopCD is on. The coda always
+reads the blended output, so the guidance is a guidance ratio throughout, on both the token pass and the prompt pass.
+
+**Cost.** One extra copy (n_embd) per pass plus one blend kernel over the pass's output. For the row-batched
+passes the copy and the blend scale with T: kPiece rows of n_embd, i.e. up to 512 x 4096 floats = 8 MiB of
+scratch slab per pass, allocated once when LoopCD is on.
+
+**Refusals and boundaries.** Capture is refused (the captured features the draft reads), and the blend above
+`kLoopcdOmegaMax` is refused by the flag line. `--loopcd-ref-iter` below 1 is refused.
+
+The LoopCD-Hidden guidance is the one knob whose model choice is refused outright above omega 4.0, because above that
+the blend is no longer a guidance — it is a different model, and a flag line cannot carry a model choice.

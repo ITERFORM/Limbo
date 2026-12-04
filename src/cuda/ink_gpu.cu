@@ -112,6 +112,13 @@ __global__ void sigmoid_gate_kernel(float* __restrict__ v, const float* __restri
     if (i < n) v[i] = v[i] * (1.0f / (1.0f + expf(-g[i])));
 }
 
+// LoopCD-Hidden (docs/inkling2.md A.1): h' = h + omega * (h - ref) -- the paper's Eq. 2. In place: x is the
+// pass's output, ref the state after the reference pass; omega == 0 is never called (the caller skips it).
+__global__ void loopcd_blend_kernel(float* __restrict__ x, const float* __restrict__ ref, int n, float omega) {
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) x[i] = x[i] + omega * (x[i] - ref[i]);
+}
+
 __global__ void add_kernel(float* __restrict__ out, const float* __restrict__ a, const float* __restrict__ b, int n) {
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n) out[i] = a[i] + b[i];
@@ -524,6 +531,9 @@ struct InkGpu::St {
         int32_t* ids = nullptr;
         int32_t* ids_g = nullptr;   // a split layer's card share: the router's ids as slots (place_remap) ...
         float* moe_wg = nullptr;    // ... and their weights, 0 for a pair whose expert is on the host
+        // LoopCD-Hidden's reference-state slab for the row-batched passes (rows_body / prefill_rows):
+        // kPiece rows of n_embd, allocated in set_loopcd when LoopCD is on.
+        float *h1 = nullptr;
     } R;
     // The products of step_rows with gemv()'s bits per row: gemv_cols in pieces of kRows, the exact tail kernel for
     // F32 rows shorter than a super-block.
@@ -551,6 +561,11 @@ struct InkGpu::St {
     // The draft model's view (InkGpu::set_capture): the features of every row a pass reads -- the inputs of three
     // visits and the final norm output -- and the verify window's rollback state.
     bool capture = false;
+    // LoopCD-Hidden (docs/inkling2.md A.1): the pass's output is pulled toward the reference state -- the state
+    // after the ref_iter-th core pass -- by omega: h' = h_R + omega * (h_R - h_ref). h1 holds the reference.
+    float loopcd_omega = 0.0f;
+    int loopcd_ref_iter = 1;
+    float* h1 = nullptr;
     int tap_il[3] = {-1, -1, -1};
     float* feats = nullptr;          // [kPiece][4][n_embd]
     float* logits_rows = nullptr;    // [kRows][n_vocab]
@@ -580,7 +595,8 @@ struct InkGpu::St {
                 k_, v_, kc_of(il), vc_of(il), pos, kvw, cap);
         return cudaGetLastError() == cudaSuccess;
     }
-    void set_capture(bool on, const int* visits);
+    bool set_capture(bool on, const int* visits);
+    bool set_loopcd(float omega, int ref_iter);
     bool verify(const int32_t* tokens, int T, int pos0, int32_t* out, float* logits_out = nullptr);
     bool commit(int n);
     bool tap(int il, const float* src, int T) {
@@ -1804,6 +1820,7 @@ bool InkGpu::St::make_state(std::string* err) {
     l_out = alloc_f(size_t(n_slot) * es);
 
     cur = alloc_f(es);
+    h1 = alloc_f(es);
     inpSA = alloc_f(es);
     prelude = alloc_f(es);
     bank_out = alloc_f(es);
@@ -2053,6 +2070,7 @@ bool InkGpu::St::pass(bool head) {
     // Every pass starts from the prelude output; its bank reads the previous pass's core blocks after the
     // first core block, plus the previous pass's output, through the layer's own message queries.
     const int core = loop_end - loop_start;
+    const bool loopcd_on = loopcd_omega > 0.0f;
     for (int pass = 0; pass < loop_count; ++pass) {
         int bank_n = 0;
         if (pass > 0) {
@@ -2084,7 +2102,17 @@ bool InkGpu::St::pass(bool head) {
             ok = ink::mix(bank, L[static_cast<size_t>(ip)].msg_query, msgs, bank_n + 1, n_embd, 4, stream) && ok;
             ok = tap(il, cur, 1) && visit(il, ip, pos, msgs, nb) && ok;
         }
+        // LoopCD-Hidden: capture the reference state after the ref_iter-th loop pass (Eq. 2's h_ref).
+        if (loopcd_on && pass == loopcd_ref_iter - 1)
+            ok = cudaMemcpyAsync(h1, cur, es * sizeof(float), cudaMemcpyDeviceToDevice, stream) == cudaSuccess && ok;
     }
+
+    // LoopCD-Hidden: pull the pass's output toward the reference state before the coda (Eq. 2).
+    if (loopcd_omega > 0.0f) {
+        loopcd_blend_kernel<<<(n_embd + 255) / 256, 256, 0, stream>>>(cur, h1, n_embd, loopcd_omega);
+        ok = cudaGetLastError() == cudaSuccess && ok;
+    }
+
     for (int il = loop_end; il < n_layer; ++il) ok = tap(il, cur, 1) && visit(il, il, pos, nullptr, nb) && ok;
 
     if (head || capture) {
@@ -2323,6 +2351,7 @@ bool InkGpu::St::rows_body(int T, int head) {
     ok = cpy(R.prelude, R.cur, size_t(T) * es) && ok;
 
     const int core = loop_end - loop_start;
+    const bool loopcd_on = loopcd_omega > 0.0f;
     for (int pass = 0; pass < loop_count; ++pass) {
         int bank_n = 0;
         if (pass > 0) {
@@ -2351,6 +2380,15 @@ bool InkGpu::St::rows_body(int T, int head) {
             }
             ok = tap(il, R.cur, T) && visit_rows(il, ip, pos0, T, true, nb) && ok;
         }
+        // LoopCD-Hidden: capture the reference state after the ref_iter-th loop pass (Eq. 2's h_ref).
+        if (loopcd_on && pass == loopcd_ref_iter - 1)
+            ok = cpy(R.h1, R.cur, size_t(T) * es) && ok;
+    }
+    // LoopCD-Hidden: pull the pass's output toward the reference state (Eq. 2).
+    if (loopcd_omega > 0.0f) {
+        loopcd_blend_kernel<<<(unsigned(size_t(T) * es + 255) / 256), 256, 0, stream>>>(R.cur, R.h1, int(T * size_t(es)),
+                                                                                       loopcd_omega);
+        ok = cudaGetLastError() == cudaSuccess && ok;
     }
     for (int il = loop_end; il < n_layer; ++il) ok = tap(il, R.cur, T) && visit_rows(il, il, pos0, T, false, nb) && ok;
 
@@ -2598,6 +2636,7 @@ bool InkGpu::St::prefill_rows(const int32_t* tokens, int T, int pos0, bool head)
     ok = cpy(R.prelude, R.cur, size_t(T) * es) && ok;
 
     const int core = loop_end - loop_start;
+    const bool loopcd_on = loopcd_omega > 0.0f;
     for (int pass = 0; pass < loop_count; ++pass) {
         int bank_n = 0;
         if (pass > 0) {
@@ -2619,6 +2658,15 @@ bool InkGpu::St::prefill_rows(const int32_t* tokens, int T, int pos0, bool head)
                  ok;
             ok = tap(il, R.cur, T) && visit_piece(il, ip, T, true, nb) && ok;
         }
+        // LoopCD-Hidden: capture the reference state after the ref_iter-th loop pass (Eq. 2's h_ref).
+        if (loopcd_on && pass == loopcd_ref_iter - 1)
+            ok = cpy(R.h1, R.cur, size_t(T) * es) && ok;
+    }
+    // LoopCD-Hidden: pull the pass's output toward the reference state (Eq. 2).
+    if (loopcd_omega > 0.0f) {
+        loopcd_blend_kernel<<<(unsigned(size_t(T) * es + 255) / 256), 256, 0, stream>>>(R.cur, R.h1, int(T * size_t(es)),
+                                                                                       loopcd_omega);
+        ok = cudaGetLastError() == cudaSuccess && ok;
     }
     for (int il = loop_end; il < n_layer; ++il) ok = tap(il, R.cur, T) && visit_piece(il, il, T, false, nb) && ok;
 
@@ -2646,7 +2694,8 @@ bool InkGpu::St::prefill_rows(const int32_t* tokens, int T, int pos0, bool head)
 }
 
 // The draft model's taps: visits are indices in the visit sequence (prelude, the loop's passes, coda).
-void InkGpu::St::set_capture(bool on, const int* visits) {
+bool InkGpu::St::set_capture(bool on, const int* visits) {
+    if (on && loopcd_omega > 0.0f) return false;   // never capture while LoopCD is on
     if (stream) cudaStreamSynchronize(stream);
     capture = on;
     const int core = loop_end - loop_start;
@@ -2665,6 +2714,29 @@ void InkGpu::St::set_capture(bool on, const int* visits) {
     for (SegGraph& sg : sg_step) release_segs(sg);
     for (auto& gr : sg_rows)
         for (SegGraph& sg : gr) release_segs(sg);
+    return true;
+}
+
+bool InkGpu::St::set_loopcd(float omega, int ref_iter) {
+    if (!(omega >= 0.0f)) return false;
+    if (ref_iter < 1 || ref_iter > loop_count) return false;
+    if (stream) cudaStreamSynchronize(stream);
+    // LoopCD-Hidden's reference-state slab for the row-batched passes, kPiece rows of n_embd.
+    if (omega > 0.0f && !R.h1) {
+        R.h1 = static_cast<float*>(alloc(size_t(InkGpu::kPiece) * size_t(n_embd) * sizeof(float)));
+        if (!R.h1) return false;
+    }
+    loopcd_omega = omega;
+    loopcd_ref_iter = ref_iter;
+    if (loopcd_omega > 0.0f && capture) {
+        capture = false;   // capture is refused while LoopCD is on
+        for (int k = 0; k < 3; ++k) tap_il[k] = -1;
+    }
+    // the pass changed: every graph is captured again
+    for (SegGraph& sg : sg_step) release_segs(sg);
+    for (auto& gr : sg_rows)
+        for (SegGraph& sg : gr) release_segs(sg);
+    return true;
 }
 
 bool InkGpu::St::verify(const int32_t* tokens, int T, int pos0, int32_t* out, float* logits_out) {
@@ -2739,7 +2811,10 @@ bool InkGpu::step_rows(const int32_t* tokens, int T, int pos0, bool head) {
 bool InkGpu::prefill_rows(const int32_t* tokens, int T, int pos0, bool head) {
     return st_->prefill_rows(tokens, T, pos0, head);
 }
-void InkGpu::set_capture(bool on, const int* visits) { st_->set_capture(on, visits); }
+bool InkGpu::set_capture(bool on, const int* visits) { return st_->set_capture(on, visits); }
+bool InkGpu::set_loopcd(float omega, int ref_iter) { return st_->set_loopcd(omega, ref_iter); }
+bool InkGpu::loopcd() const { return st_->loopcd_omega > 0.0f; }
+int InkGpu::loopcd_ref_iter() const { return st_->loopcd_ref_iter; }
 const float* InkGpu::features() const { return st_->feats; }
 bool InkGpu::verify(const int32_t* tokens, int T, int pos0, int32_t* out, float* logits_out) {
     return st_->verify(tokens, T, pos0, out, logits_out);

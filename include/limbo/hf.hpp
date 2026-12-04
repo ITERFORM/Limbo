@@ -2,6 +2,7 @@
 // include/limbo/hf.hpp -- a model by its Hugging Face name, and the drafters that belong to it.
 //
 //   limbo -hf org/repo[:QUANT]
+//   limbo -hf org/repo/path/file.gguf
 //
 // The GGUF is looked up in the local model folders (LIMBO_MODEL_DIRS, colon-separated, default ~/models: a file of the same
 // name anywhere below them), then in the Hugging Face cache, and downloaded into the cache only when neither has it (after a
@@ -22,9 +23,9 @@ class File;
 
 namespace limbo::hf {
 
-// "org/repo[:QUANT]" -> the local path of the model's GGUF (its first shard; every shard present). QUANT picks the file whose
+// "org/repo[:QUANT]" or "org/repo/path/file.gguf" (an "hf://" prefix is dropped) -> the local path of the model's GGUF (its first shard; every shard present). QUANT picks the file whose
 // name ends in it (IQ3_XXS, Q4_K_M, IQ1_M, ...); a file that adds "-mtp" (the same weights with their MTP block) is preferred.
-// Without QUANT the repo must hold one model file, or one that is already here.
+// Without QUANT the repo must hold one model file, or one that is already here. A "-PLE-" lookup table is never the model.
 bool model(const std::string& spec, std::string* path, std::string* err);
 
 // One named file of a repo (a drafter GGUF), or a whole small repo (a safetensors drafter: its directory).

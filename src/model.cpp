@@ -29,6 +29,18 @@ bool split_name(std::string_view name, int* layer, std::string_view* role) {
     return true;
 }
 
+// llama.cpp's newer qwen4exp conversion writes four weight pairs as one tensor each, the two stacked along the rows
+// (ne[1]), first part first (its create_merged). The engine asks for the parts by their own names.
+struct Fused {
+    std::string_view role, first, second;
+};
+constexpr Fused kQ4eFused[] = {
+    {"attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight"},
+    {"ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight"},
+    {"hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight"},
+    {"hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight"},
+};
+
 int meta_int(const gguf::File& f, const std::string& arch, const char* suffix, int fallback) {
     const std::string key = arch + "." + suffix;
     if (auto v = f.get_int(key)) return int(*v);
@@ -127,6 +139,59 @@ std::unique_ptr<Model> Model::open(const std::vector<std::string>& given, std::s
     }
     if (!m->build(err)) return nullptr;
     return m;
+}
+
+void Model::claim(const gguf::Tensor& t) {
+    tensors_.push_back(&t);
+    total_bytes_ += t.nbytes;
+    int layer = 0;
+    std::string_view role;
+    if (!split_name(t.name, &layer, &role)) {
+        unclaimed_.push_back(std::string(t.name));
+        return;
+    }
+    by_role_[{layer, std::string(role)}] = &t;
+    by_name_[std::string(t.name)] = &t;
+}
+
+bool Model::add(const gguf::Tensor& t, std::string* err) {
+    const Fused* fused = nullptr;
+    int layer = 0;
+    std::string_view role;
+    if (geo_.arch == "qwen4exp" && split_name(t.name, &layer, &role))
+        for (const Fused& f : kQ4eFused)
+            if (role == f.role) fused = &f;
+    if (!fused) {
+        claim(t);
+        return true;
+    }
+    // The second part's rows come from the geometry; the first part is the rest. A row is contiguous in every type,
+    // so both parts are views of the file's own bytes.
+    const int64_t second = fused->role == "attn_qkv_gate.weight"    ? geo_.ssm_inner
+                           : fused->role == "ssm_beta_alpha.weight" ? (geo_.ssm_state > 0 ? geo_.ssm_inner / geo_.ssm_state : 0)
+                                                                    : geo_.hc_count;
+    const int64_t first = t.ne[1] - second;
+    const bool fits = t.n_dims == 2 && second > 0 && first > 0 &&
+                      (fused->role != "ssm_beta_alpha.weight" || first == second) &&
+                      (fused->role.rfind("hc_", 0) != 0 || first == geo_.hc_rank);
+    if (!fits) {
+        *err = std::string(t.name) + ": " + std::to_string(t.ne[1]) + " rows do not split into " + std::string(fused->first) +
+               " and " + std::string(fused->second) + " for this geometry";
+        return false;
+    }
+    const std::string block = std::string(t.name.substr(0, t.name.size() - role.size()));
+    const uint64_t cut = type_bytes(t.type, uint64_t(t.ne[0] * first));
+    for (int half = 0; half < 2; ++half) {
+        views_.push_back({block + std::string(half ? fused->second : fused->first), t});
+        View& v = views_.back();
+        v.t.name = v.name;
+        v.t.ne[1] = half ? second : first;
+        v.t.nbytes = half ? t.nbytes - cut : cut;
+        v.t.offset = t.offset + (half ? cut : 0);
+        v.t.data = t.data + (half ? cut : 0);
+        claim(v.t);
+    }
+    return true;
 }
 
 bool Model::build(std::string* err) {
@@ -250,18 +315,8 @@ bool Model::build(std::string* err) {
 
     // Every tensor of every shard, in shard order.
     for (const auto& f : files_)
-        for (const auto& t : f->tensors()) {
-            tensors_.push_back(&t);
-            total_bytes_ += t.nbytes;
-            int layer = 0;
-            std::string_view role;
-            if (!split_name(t.name, &layer, &role)) {
-                unclaimed_.push_back(std::string(t.name));
-                continue;
-            }
-            by_role_[{layer, std::string(role)}] = &t;
-            by_name_[std::string(t.name)] = &t;
-        }
+        for (const auto& t : f->tensors())
+            if (!add(t, err)) return false;
 
     // Capabilities, read off the file. The MTP head is a *block* in rung 1 (blk.40.nextn.*), so it is
     // detected by the layer that carries nextn.enorm.weight, not by a global name.

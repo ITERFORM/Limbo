@@ -22,6 +22,10 @@
 // --draft-model DIR (alias --dflash; a directory with config.json + model.safetensors of incoai/Qwen3.6-35B-A3B-DFlash2, or the file) adds the
 // DFlash2 block drafter as a third source of --spec auto (docs/dflash2.md): 7 drafts in one pass over a context made of the target's
 // hidden states; --spec dflash uses it alone. It takes ~0.8 GiB + 48 MiB a slot of VRAM, counted by --kv auto like the MTP block.
+// --loopcd-omega OMEGA (0..4; 0: off) [--loopcd-ref-iter K] (inkling2_loop only): the LoopCD-Hidden hidden-state guidance (docs/inkling2.md):
+// every loop pass after the first blends the previous pass's hidden state (as the reference) with the draft's h_{r}, scaled by omega, so the
+// model stays anchored to its reference trajectory. 0: off. The guidance refuses capture — the features a draft reads — so a draft model
+// is refused when the guidance is on.
 // Either way the draft is checked in one window of at most 8 rows: exact for greedy and for sampling. mtp / ngram use one source, off none.
 // -v prints a readable event log on stderr (start-up block with the VRAM breakdown, per request a header, prompt pieces, decode summary,
 // slot events); -vv adds a line per speculation cycle and per yield. Colour only on a terminal (NO_COLOR is honoured); without -v
@@ -59,7 +63,8 @@ int main(int argc, char** argv) {
                 auto b = limbo::cuda::InkBackend::open(
                     {o.model}, o.ctx, static_cast<uint64_t>(o.min_free_gb * 1e9), &e,
                     static_cast<uint64_t>(std::max(0, o.cfg.vram_reserve_mib)) << 20,
-                    want_draft ? o.draft_model : std::string(), o.draft_k > 0 ? o.draft_k : 3, o.kv == "q8");
+                    want_draft ? o.draft_model : std::string(), o.draft_k > 0 ? o.draft_k : 3, o.kv == "q8",
+                    o.loopcd_omega, o.loopcd_ref_iter);
                 if (!b) {
                     *err = "the inkling2 device pass refused to load: " + e;
                     return 3;

@@ -73,19 +73,30 @@ sizes = listing()
 shard = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 if mode == "model":
     skip = re.compile(r"mmproj|dflash|dspark|imatrix", re.I)
+    table = re.compile(r"-PLE-")   # a lookup table shipped beside a model: GGUF in name, not a model
     firsts = [f for f in sizes if f.endswith(".gguf") and not skip.search(os.path.basename(f))
+              and not table.search(os.path.basename(f))
               and (not shard.search(f) or shard.search(f).group(1) == "00001")]
     def stem(f):
         b = os.path.basename(f)
         return shard.sub("", b) if shard.search(b) else b[:-5]
-    q = arg.lower()
-    if q:
+    named = arg.endswith(".gguf")   # the file itself, by its path in the repo
+    q = "" if named else arg.lower()
+    if named:
+        m = shard.search(arg)
+        want = arg if not m else arg[:m.start()] + "-00001-of-%s.gguf" % m.group(2)
+        if table.search(os.path.basename(want)):
+            fail("%s is a lookup table that goes with a model, not a model" % want)
+        cand = [f for f in sizes if f == want]
+    elif q:
         exact = [f for f in firsts if stem(f).lower().endswith(q) or stem(f).lower().endswith(q + "-mtp")]
         cand = exact or [f for f in firsts if q in f.lower()]
         mtp = [f for f in cand if stem(f).lower().endswith("-mtp")]
         cand = mtp or cand
     else:
         cand = firsts
+    if not firsts and any(f.endswith(".strata") for f in sizes):
+        fail("%s holds Strata packs (.strata) and no model in GGUF; limbo reads GGUF only" % repo)
     if len(cand) > 1:
         here = [f for f in cand if have(f, True)]
         cand = here if here else cand
@@ -179,14 +190,21 @@ constexpr Entry kZoo[] = {
 }  // namespace
 
 bool model(const std::string& spec, std::string* path, std::string* err) {
-    const size_t c = spec.find(':');
-    const std::string repo = spec.substr(0, c), quant = c == std::string::npos ? std::string() : spec.substr(c + 1);
+    const std::string s = spec.rfind("hf://", 0) == 0 ? spec.substr(5) : spec;
+    // org/repo[:QUANT], or org/repo/path/file.gguf (a :QUANT after a named file adds nothing)
+    const size_t slash = s.find('/'), after = slash == std::string::npos ? slash : s.find('/', slash + 1);
+    const bool named = after != std::string::npos;
+    const size_t c = s.find(':', named ? after : 0);
+    const std::string repo = s.substr(0, named ? after : c);
+    const std::string pick = named ? s.substr(after + 1, c == std::string::npos ? c : c - after - 1)
+                                   : c == std::string::npos ? std::string() : s.substr(c + 1);
     static const std::regex qre(R"(^[A-Za-z0-9._-]*$)");
-    if (!valid_repo(repo) || !std::regex_match(quant, qre)) {
-        if (err) *err = "-hf takes org/repo[:QUANT], not " + spec;
+    static const std::regex fre(R"(^([A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.gguf$)");
+    if (!valid_repo(repo) || !std::regex_match(pick, named ? fre : qre)) {
+        if (err) *err = "-hf takes org/repo[:QUANT] or org/repo/file.gguf, not " + spec;
         return false;
     }
-    return helper("model", repo, quant, path, err);
+    return helper("model", repo, pick, path, err);
 }
 
 bool file(const std::string& repo, const std::string& name, std::string* path, std::string* err) {
