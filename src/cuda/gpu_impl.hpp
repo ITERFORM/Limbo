@@ -424,6 +424,7 @@ struct Gpu::Impl {
     static constexpr int kQ4ePfMax = 4096, kQ4eMb = 512, kQsaG = 64, kSplitK = 8;
     struct Q4ePf {
         bool ready = false, failed = false;
+        size_t qelems = 0;   // activations the quantiser's scratch (xq, xs, xsum) holds in one product
         float *st = nullptr, *xn = nullptr, *lo = nullptr, *gate = nullptr, *mixed = nullptr, *inj = nullptr, *out = nullptr,
               *x = nullptr, *emb = nullptr, *pkey = nullptr, *pval = nullptr, *pgated = nullptr, *pnrm = nullptr,
               *pconv = nullptr, *qfull = nullptr, *kbuf = nullptr, *vbuf = nullptr, *qbuf = nullptr, *attn = nullptr,
