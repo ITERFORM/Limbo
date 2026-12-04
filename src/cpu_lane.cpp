@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// Copyright (c) 2026 ITERFORM, Michiel Breur (mwbreur). SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cpu_lane.cpp — the CPU lane's kernels: block decode, int8 activations, union-batched dots.
 //
 // Written from the block layouts in include/limbo/quants.hpp (interoperability facts, CLEANROOM.md §3) and
@@ -665,6 +665,34 @@ LIMBO_AVX2 void gemv_cb(const uint8_t* W, uint64_t row_bytes, int nrows, const A
     }
 }
 
+template <uint32_t TY>
+LIMBO_AVX2 void gemv_deq_avx2(const uint8_t* W, uint64_t row_bytes, int nrows, const ActQ& a,
+                              const int* cols, int ncols, float* y, int ldy) {
+    alignas(32) float wbuf[16384];
+    const int K = a.K, nb = K / a.blk;
+    for (int r = 0; r < nrows; ++r) {
+        quants::dequant_row(TY, W + uint64_t(r) * row_bytes, wbuf, uint64_t(K));
+        for (int c = 0; c < ncols; ++c) {
+            const int col = cols[c];
+            const int8_t* aq = a.q + size_t(col) * size_t(K);
+            const float* ad = a.d + size_t(col) * size_t(nb);
+            __m256 sum = _mm256_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                const __m256 vd = _mm256_set1_ps(ad[b]);
+                __m256 bsum = _mm256_setzero_ps();
+                const int off = b * a.blk;
+                for (int i = 0; i < a.blk; i += 8) {
+                    const __m128i qi = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(aq + off + i));
+                    const __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qi));
+                    bsum = _mm256_fmadd_ps(_mm256_load_ps(wbuf + off + i), qf, bsum);
+                }
+                sum = _mm256_fmadd_ps(vd, bsum, sum);
+            }
+            y[size_t(c) * size_t(ldy) + size_t(r)] = hsum256(sum);
+        }
+    }
+}
+
 using GemvFn = void (*)(const uint8_t*, uint64_t, int, const ActQ&, const int*, int, float*, int);
 
 GemvFn avx2_fn(uint32_t type) {
@@ -680,6 +708,10 @@ GemvFn avx2_fn(uint32_t type) {
         case Type::IQ4_XS: return gemv_avx2<DIQ4XS>;
         case Type::IQ4_NL: return gemv_avx2<DIQ4NL>;
         case Type::Q2_0: return gemv_avx2<DQ20>;
+        case Type::IQ1_S: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ1_S)>;
+        case Type::IQ1_M: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ1_M)>;
+        case Type::IQ2_XXS: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ2_XXS)>;
+        case Type::IQ2_XS: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ2_XS)>;
         default: return nullptr;
     }
 }

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// Copyright (c) 2026 ITERFORM, Michiel Breur (mwbreur). SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/model.cpp — geometry and tensor map over one or more GGUF shards.
 #include "limbo/model.hpp"
 
@@ -358,7 +358,7 @@ bool Model::build(std::string* err) {
         const bool gdn_file = geo_.ssm_inner > 0;
         const bool full = by_role_.count({l, "attn_q.weight"}) > 0 ||
                           (!gdn_file && by_role_.count({l, "attn_qkv.weight"}) > 0);
-        const bool linear = gdn_file && by_role_.count({l, "attn_qkv.weight"}) > 0;
+        const bool linear = gdn_file && (by_role_.count({l, "attn_qkv.weight"}) > 0 || by_role_.count({l, "attn_qkv_gate.weight"}) > 0);
         if (full == linear) {
             *err = "layer " + std::to_string(l) + " is " + (full ? "both full and linear" : "neither full nor linear");
             return false;
