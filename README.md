@@ -427,6 +427,7 @@ Benchmark artifacts:
 - [GPU performance, 2026-11-19](bench/w1-gpu-perf-2026-11-19.md)
 - [Speculative decoding](bench/ngram-2026-11-22.md)
 - [Long context](bench/long-context-2026-11-21.md)
+- [Inkling-2: the zoo's drafter against LoopCD-Hidden](bench/inkling2-loopcd-vs-dspark-2026-12-04.md) (harness, results pending)
 - [Inkling-2 decode](bench/inkling2-decode-tune-2026-11-24.md)
 - [Inkling-2 memory account](bench/inkling2-budget-2026-11-23.md)
 - [Inkling-2 host-resident experts (a file bigger than the card)](bench/inkling2-host-experts-2026-12-02.md)

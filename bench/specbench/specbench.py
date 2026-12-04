@@ -77,10 +77,11 @@ SERVER_FLAGS = {
     "--top-p", "--min-p", "--log-prompts", "--quiet", "--threads", "--min-free-gb", "--kv",
     "--prefill-planes", "--spec", "--ngram-n", "--ngram-max", "--draft-model", "--draft-quant",
     "--draft-vocab", "--draft-k", "--slots", "--checkpoints", "--vram-reserve-mib", "--api-key",
-    "--ctx", "-v", "-vv",
+    "--loopcd-omega", "--loopcd-ref-iter", "--ctx", "-v", "-vv",
 }
 # Flags whose values change numerics (the correctness family of a config).
-NUMERIC_FLAGS = {"--kv", "--prefill-planes", "--ctx"}
+LOOPCD_FLAGS = {"--loopcd-omega", "--loopcd-ref-iter"}   # inkling2_loop's LoopCD-Hidden (docs/inkling2.md A.1)
+NUMERIC_FLAGS = {"--kv", "--prefill-planes", "--ctx"} | LOOPCD_FLAGS
 # Flags that only change speculation (the correctness twin is this config with them off).
 SPEC_FLAGS = {"--spec", "--ngram-n", "--ngram-max", "--draft-model", "--draft-quant",
               "--draft-vocab", "--draft-k"}
@@ -263,14 +264,16 @@ def prompt_fits(base: str, model: str | None, target: int, counter=None) -> int 
 # --------------------------------------------------------------------------- #
 
 
-def completion(base: str, prompt: str, max_tokens: int, temperature: float, timeout: float) -> dict:
+def completion(base: str, prompt: str, max_tokens: int, temperature: float, timeout: float,
+               extra: dict | None = None) -> dict:
     body = {"model": "limbo", "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens, "temperature": temperature, "stream": True}
+            "max_tokens": max_tokens, "temperature": temperature, "stream": True} | (extra or {})
     t0 = time.time()
     req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     ttft = None
     parts = []
+    answer = []                                    # the content alone: what the model says after its reasoning
     fin = {}
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -292,6 +295,8 @@ def completion(base: str, prompt: str, max_tokens: int, temperature: float, time
                     ttft = time.time() - t0
                 if piece:
                     parts.append(piece)
+                if d.get("content"):
+                    answer.append(d["content"])
                 if d.get("tool_calls"):
                     parts.append(json.dumps(d["tool_calls"], sort_keys=True))
     except urllib.error.HTTPError as e:
@@ -302,7 +307,7 @@ def completion(base: str, prompt: str, max_tokens: int, temperature: float, time
     t = fin.get("timings", {})
     usage = fin.get("usage", {})
     out = usage.get("completion_tokens") or 0
-    return {"wall": wall, "ttft": ttft, "text": "".join(parts),
+    return {"wall": wall, "ttft": ttft, "text": "".join(parts), "content": "".join(answer),
             "output_tokens": out or None,
             "prompt_tokens": usage.get("prompt_tokens"),
             "cached": usage.get("prompt_tokens_details", {}).get("cached_tokens", 0),
@@ -384,6 +389,16 @@ def label_for(overrides: dict) -> str:
     return "-".join(f"{k.lstrip('-')}={v}" for k, v in overrides.items()) or "baseline"
 
 
+def loopcd_normalise(ov: dict) -> dict | None:
+    """Omega 0 is the unguided engine: its LoopCD flags are dropped. A guided config runs with speculation off
+    (added when --spec is not swept); one that asks for a drafter beside the guidance is None, the server refuses it."""
+    if float(ov.get("--loopcd-omega", 0) or 0) == 0:
+        return {k: v for k, v in ov.items() if k not in LOOPCD_FLAGS}
+    if ov.get("--spec", "off") != "off":
+        return None
+    return ov | {"--spec": "off"}
+
+
 def family_key(overrides: dict) -> tuple:
     """Everything that changes numerics: the correctness twin of a config shares this key."""
     return tuple(sorted((k, v) for k, v in overrides.items() if k in NUMERIC_FLAGS))
@@ -415,9 +430,17 @@ def compose_configs(args) -> list[tuple[str, dict]]:
 
     configs: list[tuple[str, dict]] = [("baseline", {})]
     keys = list(dims)
+    seen, refused = {"{}"}, 0
     for combo in itertools.product(*(dims[k] for k in keys)):
-        ov = dict(zip(keys, combo))
-        configs.append((label_for(ov), ov))
+        ov = loopcd_normalise(dict(zip(keys, combo)))
+        if ov is None:
+            refused += 1
+            continue
+        if json.dumps(ov, sort_keys=True) not in seen:
+            seen.add(json.dumps(ov, sort_keys=True))
+            configs.append((label_for(ov), ov))
+    if refused:
+        print(f"-- {refused} combination(s) left out: LoopCD runs only with --spec off (the server refuses a drafter beside it)")
 
     # correctness needs every config's plain twin: add the missing ones (marked with an -off suffix
     # when the twin is not itself part of the grid).
@@ -749,6 +772,8 @@ def self_test() -> int:
     """Exercise planning, correctness, stability and reporting on synthetic rows. Every check must
     be able to fail: the mutations at the end prove the gate is not decorative."""
     fails = 0
+    import contextlib
+    import io
 
     def check(ok, what):
         nonlocal fails
@@ -777,6 +802,24 @@ def self_test() -> int:
     check(cmd.count("--ctx") == 1 and "262144" in cmd and "4096" not in cmd,
           "command: a swept flag replaces the default exactly once")
     check(cmd.count("--kv") == 1 and "q4" in cmd, "command: swept values ride along")
+
+    class L:
+        sweep = ["spec=off,auto", "loopcd-omega=0,0.3"]
+        sweep_file = None
+        sweep_limbo = False
+    with contextlib.redirect_stdout(io.StringIO()):
+        guided = compose_configs(L())
+    ovs = [ov for _, ov in guided]
+    check({"--spec": "off", "--loopcd-omega": "0.3"} in ovs and
+          not any(o.get("--spec") == "auto" and "--loopcd-omega" in o for o in ovs),
+          "loopcd: a guided config runs with speculation off, never beside a drafter")
+    check(not any(o.get("--loopcd-omega") == "0" for o in ovs) and len(ovs) == 4,
+          "loopcd: omega 0 is the unguided engine, not a second config")
+    L.sweep = ["loopcd-omega=0.3"]
+    ovs = [ov for _, ov in compose_configs(L())]
+    check({"--loopcd-omega": "0.3", "--spec": "off"} in ovs, "loopcd: --spec off is added when it is not swept")
+    check(family_key({"--spec": "off", "--loopcd-omega": "0.3"}) != family_key({"--spec": "off"}),
+          "loopcd: a guided text is never judged against the unguided twin")
 
     filled = fill_prompt("word " * 100, None, 500)   # no tokenizer: the documented estimate path
     check(len(filled) > 400, "fill: the estimate path reaches the requested scale")
@@ -813,8 +856,6 @@ def self_test() -> int:
     for r in mut:
         if r["label"] == "kv=q8-spec=auto":
             r["stable"] = False
-    import io
-    import contextlib
     class B:
         objective = "eval_tps"
         runs = 2

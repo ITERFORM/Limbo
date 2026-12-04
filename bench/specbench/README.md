@@ -26,6 +26,13 @@ server's real flag set **before the first boot** — a typo fails fast instead o
 lifecycle. Missing plain twins (a config's numerics with `--spec off`) are run automatically: the
 correctness gate needs them, so the grid always contains them.
 
+## LoopCD (inkling2_loop)
+
+`--sweep loopcd-omega=0,0.3 --sweep spec=off` compares the guidance with the unguided engine; the bare `baseline` row is
+autofit, drafter included. Omega 0 is no guidance, a guided row runs with `--spec off` (the server refuses a drafter beside
+it) and is never judged against an unguided text. The guidance is a quality claim, so speed alone says little:
+`humaneval.py` scores the same arms on HumanEval (`bench/inkling2-loopcd-vs-dspark-2026-12-04.md`).
+
 ## Running
 
 Attached — against a server you started yourself:
