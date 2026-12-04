@@ -16,7 +16,7 @@ capabilities, and memory, process and time limits. The problem set is openai/hum
 
     bench/specbench/humaneval.py --self-test [--full]      # no GPU: extraction, statistics, the sandbox, canonical solutions
     bench/specbench/humaneval.py --out DIR [--limit N]     # run the arms
-    bench/specbench/humaneval.py --out DIR --resume        # continue an interrupted run
+    bench/specbench/humaneval.py --out DIR --resume        # continue an interrupted run, or extend a --limit one
     bench/specbench/humaneval.py --out DIR --report-only
 
 The card must be free. A process holding it is reported; nothing of yours is stopped.
@@ -368,10 +368,12 @@ def main() -> int:
         old = outdir / "header.json"
         if args.resume and old.exists():
             was = json.loads(old.read_text())
-            drift = [k for k in ("model", "ctx", "effort", "max_tokens", "problems") if was[k] != header[k]]
+            # A longer --limit only adds problems (they are taken in order), so a quick look grows into the full run.
+            drift = [k for k in ("model", "ctx", "effort", "max_tokens") if was[k] != header[k]]
             if drift:
                 sys.exit(f"--resume with a different {', '.join(drift)} would mix two experiments; use a new --out")
-            header = was | {"arms": was["arms"] + [a for a in arms if a not in was["arms"]]}
+            header = was | {"arms": was["arms"] + [a for a in arms if a not in was["arms"]],
+                            "problems": max(was["problems"], header["problems"])}
         elif old.exists():
             sys.exit(f"{outdir} holds a run already: --resume continues it, or pick a new --out")
         old.write_text(json.dumps(header, indent=1))
