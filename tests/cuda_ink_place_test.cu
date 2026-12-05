@@ -1,3 +1,4 @@
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_ink_place_test.cu — per-expert placement (src/cuda/ink_gpu.cu, limbo/ink_placement.hpp) against the all-resident pass.
 //
 // A file bigger than the card can keep SOME experts of a layer on the card and the rest on the host, in any layer, the looped ones

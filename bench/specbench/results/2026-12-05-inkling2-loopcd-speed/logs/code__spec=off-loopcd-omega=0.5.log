@@ -1,0 +1,9 @@
+InkGpu: 276 routed experts (0.9 GiB) stay in host memory and run on the CPU: 0 layers whole (0 of them because the card has no kernel for their expert type), 5 split (weights 13157 MiB, 15645 MiB free less 3449 MiB for the reserve, rings and a 65536-token context), by the routing profile, modelled +3788 us a token
+InkGpu: the weights are up, 3399 MiB of the card are free for the state and scratch
+limbo_serve_gpu: Inkling 2 Mini AP-Q3_K_XL ctx 65536, inkling2_loop, device pass (one conversation), listening on http://127.0.0.1:49472
+serve: /v1/chat/completions stream=1 prompt=2010 cached=0 gen=329 finish=stop prefill=4.12s (487.70 tok/s) decode=8.61s (38.22 tok/s)
+serve: /v1/chat/completions stream=1 prompt=2010 cached=0 gen=329 finish=stop prefill=4.13s (486.65 tok/s) decode=8.64s (38.10 tok/s)
+serve: /v1/chat/completions stream=1 prompt=2010 cached=0 gen=329 finish=stop prefill=4.12s (487.33 tok/s) decode=8.61s (38.19 tok/s)
+serve: /v1/chat/completions stream=1 prompt=2010 cached=0 gen=329 finish=stop prefill=4.04s (497.78 tok/s) decode=8.54s (38.53 tok/s)
+serve: /v1/chat/completions stream=1 prompt=2010 cached=0 gen=329 finish=stop prefill=3.97s (505.98 tok/s) decode=8.55s (38.49 tok/s)
+limbo_serve_gpu: stopped

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 # mk/oracle.mk — the measuring devices beside oracle_dump. They link the operator's llama.cpp build,
 # never liblimbo (docs/CLEANROOM.md rule 0).
 #

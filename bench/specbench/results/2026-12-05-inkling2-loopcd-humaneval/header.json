@@ -1,0 +1,24 @@
+{
+ "arms": [
+  "zoo",
+  "plain",
+  "loopcd=0.3",
+  "loopcd=0.5"
+ ],
+ "model": "~/.cache/huggingface/hub/models--agentionai--Inkling-2-Mini-AP-GGUF/snapshots/94a178b6dad70c9ecee7784cd4a9b9ebfa383f6c/Inkling-2-Mini-AP-Q3_K_XL.gguf",
+ "ctx": 65536,
+ "effort": "low",
+ "max_tokens": 2048,
+ "problems": 164,
+ "server": "build/bin/tools/limbo_serve_gpu",
+ "started": "2026-12-05 07:24",
+ "machine": {
+  "gpu": "NVIDIA GeForce RTX 4060 Ti, 16380 MiB, 615.71.09",
+  "cpu": "AMD Ryzen 7 3800X 8-Core Processor",
+  "ram": "32802040 kB",
+  "kernel": "Linux 7.2.7-zen1-1-zen",
+  "repo_head": "8896233",
+  "vram_used_at_start_mib": 197
+ },
+ "server_built": "2026-12-05 07:14"
+}

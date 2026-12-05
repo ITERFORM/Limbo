@@ -1,3 +1,4 @@
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 # Limbo — GNU Make, the same shape as Ariadne (PLAN.md §4).
 #
 #   make            liblimbo.a

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 # mk/serve_gpu.mk — `limbo serve` on the GPU: tools/limbo_serve_gpu.cu (links liblimbo_cuda.a, which holds
 # src/cuda/gpu_backend.cu beside the engine). Uses mk/cuda.mk's NVCC, NVCCFLAGS and CUDA_LIB; with no nvcc
 # CUDA_LIB is undefined and this fragment adds nothing. `make serve-gpu` builds just this tool; `make install` puts `limbo` on

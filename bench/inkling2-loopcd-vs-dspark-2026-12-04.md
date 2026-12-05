@@ -1,6 +1,7 @@
 # Inkling-2-Mini: the zoo's drafter against LoopCD-Hidden
 
-Status 2026-12-04: **harness ready, no results yet.** The numbers go below once a run has had the card to itself.
+Status 2026-12-05: **measured.** The drafter stays autofit's choice: it is faster and writes the plain server's text on
+all 164 HumanEval problems, and LoopCD-Hidden showed no gain on this model.
 
 ## The question
 
@@ -36,10 +37,10 @@ The card must be free. Both harnesses start and stop their own server.
 
 ```bash
 bench/specbench/humaneval.py --self-test --full        # no GPU: the sandbox and all 164 reference solutions
-bench/specbench/humaneval.py --out bench/specbench/results/2026-12-04-inkling2-loopcd-humaneval   # quality and speed
+bench/specbench/humaneval.py --out bench/specbench/results/2026-12-05-inkling2-loopcd-humaneval   # quality and speed
 bench/specbench/specbench.py --launch --model ~/.cache/huggingface/hub/models--agentionai--Inkling-2-Mini-AP-GGUF/snapshots/*/Inkling-2-Mini-AP-Q3_K_XL.gguf --ctx 65536 --profile code,prose,tools --prompt-tokens 2048 \
     --sweep spec=off --sweep loopcd-omega=0,0.3,0.5 --runs 3 --port 49472 \
-    --out bench/specbench/results/2026-12-04-inkling2-loopcd-speed                                 # speed on the repo's prompts
+    --out bench/specbench/results/2026-12-05-inkling2-loopcd-speed                                 # speed on the repo's prompts
 ```
 
 In the second command `baseline` is the zoo and `spec=off` is plain. A guided row is its own correctness twin.
@@ -50,8 +51,57 @@ effect: the report prints the problems that flipped each way and the exact McNem
 
 ## Results
 
-Not run yet.
+Inkling-2-Mini AP Q3_K_XL, RTX 4060 Ti 16 GB, ctx 65,536, greedy, 2026-12-05.
 
-One observation that is not a benchmark: a live agent session on 2026-12-04 (Q3_K_XL, RTX 4060 Ti 16 GB, ctx 65,536,
-`--loopcd-omega 0.5 --spec off`) decoded 31.34, 31.31 and 30.07 tok/s over 273, 214 and 1,967 tokens and prefilled
-30,514 tokens at 349 tok/s. No unguided or drafted run of the same session exists to compare with.
+### HumanEval, all 164 problems
+
+| arm | pass@1 | cut at the token limit | tokens generated | decode tok/s | request time |
+|---|---|---|---|---|---|
+| zoo (DSpark) | 153 = 93.3% | 6 | 90,224 | 47.1 | 33.9 min |
+| plain | 153 = 93.3% | 6 | 90,224 | 38.9 | 40.2 min |
+| LoopCD 0.3 | 154 = 93.9% | 4 | 87,742 | 39.6 | 38.4 min |
+| LoopCD 0.5 | 145 = 88.4% | 8 | 93,668 | 39.9 | 40.6 min |
+
+| against plain | same text | newly solved | newly failed | exact McNemar p |
+|---|---|---|---|---|
+| zoo (DSpark) | 164 of 164 | 0 | 0 | 1.000 |
+| LoopCD 0.3 | 4 of 164 | 5 | 4 | 1.000 |
+| LoopCD 0.5 | 2 of 164 | 2 | 10 | 0.039 |
+
+At 0.3, the paper's generation value, nothing can be told apart from plain. At 0.5 the guidance lost eight problems net.
+Full report: [specbench/results/2026-12-05-inkling2-loopcd-humaneval](specbench/results/2026-12-05-inkling2-loopcd-humaneval/report.md).
+
+### Speed on the repo's prompts
+
+About 2,050 prompt tokens, up to 512 generated, median of 3 runs.
+
+| arm | code prefill / decode | prose | tools |
+|---|---|---|---|
+| zoo (DSpark) | 356 / 40.1 | 329 / 35.0 | 331 / 35.8 |
+| plain | 502 / 38.3 | 445 / 36.5 | 436 / 36.6 |
+| LoopCD 0.3 | 492 / 38.3 | 430 / 36.3 | 438 / 36.8 |
+| LoopCD 0.5 | 488 / 38.5 | 453 / 36.2 | 434 / 36.8 |
+
+The harness marks the drafter here: its text differed from the plain server's on all three prompts. The cause is the
+placement, not the drafter. This file exceeds the card, and the fit sends experts to the CPU according to the free VRAM:
+471 with the drafter loaded in this run, 276 without. The drafter's prefill figures carry that difference too.
+
+| experts on the CPU | greedy text |
+|---|---|
+| drafter at 331, plain at 188, 276, 343, 345, 367 and 374 | one and the same on all three prompts |
+| plain at 456, 470, 509 and 912 | each differs from that text |
+| drafter and plain, both pinned at 456 | identical to each other |
+| drafter and plain, both pinned at 912 | identical to each other |
+
+So the drafter writes the plain loop's text at the same placement, and **this file's greedy text depends on how many
+experts run on the CPU**. `LIMBO_INK_HOST_EXPERTS` pins the placement (0.15 gave 456, 0.3 gave 912):
+
+```bash
+LIMBO_INK_HOST_EXPERTS=0.15 bench/specbench/specbench.py --launch --model <the file> --ctx 65536 \
+    --profile code,prose,tools --prompt-tokens 2048 --sweep spec=off --runs 3
+```
+
+[Raw results](specbench/results/2026-12-05-inkling2-loopcd-speed/fittings.md).
+
+One run per arm on one machine. The paper's HumanEval gain is on Huginn; this is the first measurement on this model
+here, and it is a negative one.
