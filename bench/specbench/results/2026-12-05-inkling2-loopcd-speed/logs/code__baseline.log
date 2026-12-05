@@ -1,0 +1,10 @@
+limbo_serve_gpu: drafter unsloth/Inkling-2-Mini-GGUF (Inkling-2-Mini's dspark drafter, 1 quant) -> ~/.cache/huggingface/hub/models--unsloth--Inkling-2-Mini-GGUF/snapshots/8078d149286eec7193795413b9e0643da6d11fa1/dspark-Inkling-2-Mini-Q8_0.gguf
+InkGpu: 471 routed experts (1.6 GiB) stay in host memory and run on the CPU: 0 layers whole (0 of them because the card has no kernel for their expert type), 7 split (weights 13157 MiB, 15645 MiB free less 4154 MiB for the reserve, rings and a 65536-token context), by the routing profile, modelled +6800 us a token
+InkGpu: the weights are up, 4101 MiB of the card are free for the state and scratch
+limbo_serve_gpu: Inkling 2 Mini AP-Q3_K_XL ctx 65536, inkling2_loop, device pass (one conversation), DSpark draft k 3, listening on http://127.0.0.1:49472
+serve: /v1/chat/completions stream=1 prompt=2010 cached=0 gen=389 finish=stop prefill=5.65s (355.61 tok/s) decode=9.74s (39.94 tok/s) spec=dspark 124 cycles, 191/255 drafts kept (75%), 2.54 tokens a cycle, draft 5.1 ms verify 53.5 ms
+serve: /v1/chat/completions stream=1 prompt=2010 cached=0 gen=389 finish=stop prefill=5.22s (385.40 tok/s) decode=9.71s (40.07 tok/s) spec=dspark 248 cycles, 382/510 drafts kept (75%), 2.54 tokens a cycle, draft 5.1 ms verify 53.4 ms
+serve: /v1/chat/completions stream=1 prompt=2010 cached=0 gen=389 finish=stop prefill=5.40s (372.11 tok/s) decode=9.80s (39.70 tok/s) spec=dspark 372 cycles, 573/765 drafts kept (75%), 2.54 tokens a cycle, draft 5.1 ms verify 53.5 ms
+serve: /v1/chat/completions stream=1 prompt=2010 cached=0 gen=389 finish=stop prefill=5.18s (387.92 tok/s) decode=9.68s (40.18 tok/s) spec=dspark 496 cycles, 764/1020 drafts kept (75%), 2.54 tokens a cycle, draft 5.1 ms verify 53.4 ms
+serve: /v1/chat/completions stream=1 prompt=2010 cached=0 gen=389 finish=stop prefill=5.26s (382.10 tok/s) decode=9.71s (40.07 tok/s) spec=dspark 620 cycles, 955/1275 drafts kept (75%), 2.54 tokens a cycle, draft 5.1 ms verify 53.3 ms
+limbo_serve_gpu: stopped
