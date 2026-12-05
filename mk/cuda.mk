@@ -1,3 +1,4 @@
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 # mk/cuda.mk — the CUDA side of Limbo: src/cuda/*.cu -> liblimbo_cuda.a, tests/cuda_*_test.cu, tools/*.cu.
 #
 # nvcc and the GPU architectures are found, not assumed. `make cuda-info` says what was found and what will be built;

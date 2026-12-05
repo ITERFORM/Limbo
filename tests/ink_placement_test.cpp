@@ -1,3 +1,4 @@
+// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/ink_placement_test.cpp — the expert placement planner (src/ink_placement.cpp). No GPU, no model.
 //
 // The planner decides which routed experts leave the card when a file does not fit. These scenarios pin the behaviour that
