@@ -32,6 +32,7 @@
 #include "limbo/cuda/gemv.hpp"
 #include "limbo/cuda/gpu.hpp"
 #include "limbo/gguf.hpp"
+#include "limbo/home_path.hpp"
 #include "limbo/model.hpp"
 #include "limbo/tok.hpp"
 #include "limbo/types.hpp"
@@ -42,7 +43,7 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 
 const char* kRung1 =
-    "/home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/"
+    "~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/"
     "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf";
 
 std::vector<int> split_ints(const std::string& s) {
@@ -765,7 +766,7 @@ void run_spec(limbo::cuda::Gpu& gpu, const limbo::tok::Tokenizer& tok, const std
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model_path = kRung1, prompt_dir = "bench/prompts", sweep, rows_arg;
+    std::string model_path = limbo::home_path(kRung1), prompt_dir = "bench/prompts", sweep, rows_arg;
     int n_gen = 128, max_ctx = 0, rows_ctx = 512;
     std::string kv_mode = "f16", spec_names;
     int spec_k = 0, spec_kmax = 4, spec_tail = 16, spec_dv = 0;

@@ -28,14 +28,15 @@
 
 #include "limbo/check.hpp"
 #include "limbo/cuda/gpu.hpp"
+#include "limbo/home_path.hpp"
 #include "limbo/model.hpp"
 
 namespace {
 
 constexpr const char* kQ4eDefault =
-    "/home/alca/projects/Strata-data/models/coder-IQ1_M/"
+    "~/projects/Strata-data/models/coder-IQ1_M/"
     "Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf:"
-    "/home/alca/projects/Strata-data/models/coder-IQ1_M/"
+    "~/projects/Strata-data/models/coder-IQ1_M/"
     "Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf";
 
 int top1(const std::vector<float>& l) { return int(std::max_element(l.begin(), l.end()) - l.begin()); }
@@ -80,7 +81,8 @@ int main() {
         return 0;
     }
     const char* env = std::getenv("LIMBO_TEST_GGUF");
-    const std::vector<std::string> paths = split(env && *env ? env : kQ4eDefault);
+    std::vector<std::string> paths = split(env && *env ? env : kQ4eDefault);
+    for (std::string& p : paths) p = limbo::home_path(p);
     std::string err;
     auto model = limbo::model::Model::open(paths, &err);
     if (!model) {

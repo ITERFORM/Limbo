@@ -1,6 +1,6 @@
 # Rung 3: the file, walked by Limbo's own reader (2026-11-19)
 
-`/home/alca/projects/Strata-data/models/coder-IQ1_M/` — two shards, 29,608,446,496 + 28,800,138,432 B
+`~/projects/Strata-data/models/coder-IQ1_M/` — two shards, 29,608,446,496 + 28,800,138,432 B
 = 58.4 GB decimal (54.4 GiB), the same accounting the v1 walk closed
 (memory `fact:limbo-coder-iq1-m-gguf-layout`, 2026-11-05).
 

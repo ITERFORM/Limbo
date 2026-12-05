@@ -40,7 +40,7 @@ words. No code was copied into this file. The donor is MIT and Limbo links none 
 | span tuner | `ggml/src/ggml-cuda/kv-stream-span-tuner.h:13-14` | A/B of "bounded 32-page spans" vs "unbounded spans" on end-to-end decode latency (16 samples each, needs 0.5 % gain), then frozen until the next layout change |
 | tape/server (itsXactlY) | commits in §3 | `-np 2 -kvu` streaming, per-slot attention extents, compaction, shared-prefix fork, prefill share, split prompt batches, shared checkpoint cap, splice endpoint |
 | Prism ML / Bonsai line | `67c1af28b`..`d8f26eec7` | PQ2_0 and PTQ1_0 ternary types (PTQ1_0 = 1.75 bpw, lossless vs PQ2_0, `01fd9521c`), Hadamard weight-fold runtime with FWHT kernels (`e0c828b90`), DSpark log-SNR conditioning (`b8e0bf0b6`), GDN rows-indexed ring decode (CPU/Metal only, `bed6e9a6b`), six decode-graph fusions (-25 % ops/token, `00e818761`), **per-channel K mean-centering for Q4_0 K** (`7fb3d5bf7`, `36d1deef2`) |
-| expert-stream seam (alca) | `src/llama-expert-stream.{h,cpp}`, `ab5eef7a2` + uncommitted | §6 |
+| expert-stream seam (own patch) | `src/llama-expert-stream.{h,cpp}`, `ab5eef7a2` + uncommitted | §6 |
 
 K mean-centering deserves a separate note (READ `common/kv-mean-center.h`). A calibrated per-layer,
 per-channel mean is subtracted from every K before it is quantized. For one query, q·(k - mu) differs

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "limbo/check.hpp"
+#include "limbo/home_path.hpp"
 #include "../src/cuda/dec_ops.hpp"
 #include "limbo/cuda/gemv.hpp"
 #include "limbo/cuda/gemm.hpp"
@@ -36,7 +37,7 @@ using limbo::Type;
 namespace cu = limbo::cuda;
 
 constexpr const char* kRung1 =
-    "/home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/"
+    "~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/"
     "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf";
 
 std::vector<std::string> model_paths() {
@@ -50,7 +51,7 @@ std::vector<std::string> model_paths() {
         if (p > at) out.push_back(s.substr(at, p - at));
         at = p + 1;
     }
-    if (out.empty()) out.push_back(kRung1);
+    if (out.empty()) out.push_back(limbo::home_path(kRung1));
     return out;
 }
 

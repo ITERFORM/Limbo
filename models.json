@@ -16,9 +16,9 @@
   },
 
   "models_root": {
-    "hf_cache": "/home/alca/.cache/huggingface/hub",
+    "hf_cache": "~/.cache/huggingface/hub",
     "layout": "models--<org>--<repo>/snapshots/<sha>/<file> are SYMLINKS into models--<org>--<repo>/blobs/<sha256>. Use the snapshots path; the blob hash is not stable across re-downloads.",
-    "depth_trap": "The snapshot path is SEVEN components below /home/alca, so a `find /home/alca -maxdepth 6` misses every model here. This file was written twice because of that.",
+    "depth_trap": "The snapshot path is SEVEN components below ~, so a `find ~ -maxdepth 6` misses every model here. This file was written twice because of that.",
     "size_on_disk": "77 GB"
   },
 
@@ -51,7 +51,7 @@
     {
       "name": "rung1-qwen3.6-35b-a3b-iq3_xxs",
       "role": "RUNG 1 -- the model the whole plan is supposed to be proven on. It fits the card.",
-      "path": "/home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/*/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf",
+      "path": "~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/*/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf",
       "repo": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF",
       "file_bytes": 14069266720,
       "arch": "qwen35moe",
@@ -61,7 +61,7 @@
       "types": "router ffn_gate_inp F32 (this is what makes the batched prefill eligible); ffn_gate_exps IQ2_S, ffn_down_exps IQ3_S -- all inside gpu_gemm_types",
       "status": "WORKS",
       "engine": "limbo_serve_gpu",
-      "argv": ["-m", "{path}", "--host", "127.0.0.1", "--port", "8080", "--ctx", "131072", "--slots", "1", "--vram-reserve-mib", "256", "--min-free-gb", "0", "--draft-model", "/home/alca/.cache/huggingface/hub/models--incoai--Qwen3.6-35B-A3B-DFlash2/snapshots/*/", "-v"],
+      "argv": ["-m", "{path}", "--host", "127.0.0.1", "--port", "8080", "--ctx", "131072", "--slots", "1", "--vram-reserve-mib", "256", "--min-free-gb", "0", "--draft-model", "~/.cache/huggingface/hub/models--incoai--Qwen3.6-35B-A3B-DFlash2/snapshots/*/", "-v"],
       "script": "scripts/serve/qwen3.6-35b-a3b.sh",
       "boot_2026_11_25": "scripts/serve/qwen3.6-35b-a3b.sh (main, 2026-11-25), bench/prompts/code.txt, 300 tokens greedy: 128K + DFlash2 = 149.5 tok/s (MTP 11 + ngram 8 + dflash 84 cycles, 2.90 tokens a pass); 262K = 107.5 tok/s and 262K + DFlash2 = 108.6: at 262K the MTP block does not fit beside the q4 pool and is dropped (ngram alone). scripts/serve/bench.sh qwen3.6-35b-a3b 2 200 with TURNS=2: 2 slots, 155.6 tok/s aggregate, 138-201 tok/s a request, turn 2 reads 27 tokens with 107 from its slot; with 2 slots the MTP block is dropped (7 checkpoint slots of 62.8 MiB take its room; CKPT lowers them).",
       "measured": "boots in 22 s. BENCHMARKED, bench/prompts/code.txt, ctx 8192, greedy, 300 tokens: decode 300 tok in 2.12 s = 142 tok/s (`spec 299/153, 1.95 tokens a pass, 146 of 217 drafts kept, 0 plain rows`; mtp 144 cycles, ngram 8 cycles 38 of 42). Prefill 107 tok in 138 ms = 770 tok/s, chunk 1024, planes 2.",
@@ -73,7 +73,7 @@
     {
       "name": "rung2-cyber-tiel-coder-35b-a3b-q4_k_m",
       "role": "RUNG 2 -- same arch, does not fit. This is the model that is supposed to exercise the expert tiers.",
-      "path": "/home/alca/.cache/huggingface/hub/models--peculiar-ragdoll--Cyber-Tiel-Coder-35B-A3B-GGUF-MTP/snapshots/*/Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_M.gguf",
+      "path": "~/.cache/huggingface/hub/models--peculiar-ragdoll--Cyber-Tiel-Coder-35B-A3B-GGUF-MTP/snapshots/*/Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_M.gguf",
       "repo": "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP",
       "file_bytes": 22523953472,
       "arch": "qwen35moe",
@@ -89,7 +89,7 @@
     {
       "name": "qwen3.8-27b-dense-iq3_xxs-mtp",
       "role": "the dense 27B -- the model that has a real MTP block and fits easily",
-      "path": "/home/alca/.cache/huggingface/hub/models--ISTA-DASLab--Qwen3.8-27B-GSQ-RCO-GGUF/snapshots/*/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",
+      "path": "~/.cache/huggingface/hub/models--ISTA-DASLab--Qwen3.8-27B-GSQ-RCO-GGUF/snapshots/*/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",
       "repo": "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
       "file_bytes": 10442827840,
       "arch": "qwen35",
@@ -98,7 +98,7 @@
       "geometry": "65 layers = 64 + 1 MTP, n_embd 5120, dense ff 17408, 24 heads / 4 kv (group 6), hd 256, ssm conv 4 / state 128 / groups 16 / dt_rank 48 / inner 6144, full_attention_interval 4, n_ctx 262144, vocab 248320, nextn_predict_layers 1",
       "status": "WORKS",
       "engine": "limbo_serve_gpu",
-      "argv": ["-m", "{path}", "--host", "127.0.0.1", "--port", "8080", "--ctx", "98304", "--slots", "1", "--vram-reserve-mib", "256", "--min-free-gb", "0", "--draft-model", "/home/alca/.cache/huggingface/hub/models--Anbeeld--Qwen3.8-27B-DFlash2-GGUF/snapshots/*/Qwen3.8-27B-DFlash2-Q6_K.gguf", "-v"],
+      "argv": ["-m", "{path}", "--host", "127.0.0.1", "--port", "8080", "--ctx", "98304", "--slots", "1", "--vram-reserve-mib", "256", "--min-free-gb", "0", "--draft-model", "~/.cache/huggingface/hub/models--Anbeeld--Qwen3.8-27B-DFlash2-GGUF/snapshots/*/Qwen3.8-27B-DFlash2-Q6_K.gguf", "-v"],
       "script": "scripts/serve/qwen3.8-27b.sh",
       "boot_2026_11_25": "scripts/serve/qwen3.8-27b.sh (main, 2026-11-25), bench/prompts/code.txt, 300 tokens greedy: 96K + DFlash2 = 31.5 tok/s (MTP 34 + ngram 7 + dflash 85 cycles); 128K without the drafter 28.9; 128K + DFlash2 30.3 (the MTP block dropped). Operator run at 128K without the drafter: 30,217-token prompt + 5,953 generated at 21.2 tok/s (1.57 tokens a pass).",
       "measured": "boots in 26 s. Short API completion: decode 32.7 tok/s (`spec 7/4, 1.75 tokens a pass, 3 of 5 drafts kept`). 8-token sample.",
@@ -111,7 +111,7 @@
     {
       "name": "signal-3.8-27b-ap-iq3_s",
       "role": "the operator's Ariadne model: a Qwen3.8-27B fine-tune (agentionai), its MTP block in the file",
-      "path": "/home/alca/.cache/huggingface/hub/models--agentionai--Signal-3.8-27B-GGUF/snapshots/*/AP-IQ3_S/Signal-3.8-27B-AP-IQ3_S.gguf",
+      "path": "~/.cache/huggingface/hub/models--agentionai--Signal-3.8-27B-GGUF/snapshots/*/AP-IQ3_S/Signal-3.8-27B-AP-IQ3_S.gguf",
       "repo": "agentionai/Signal-3.8-27B-GGUF",
       "arch": "qwen35",
       "quant_mix": "IQ3_S (ffn gate/up/down 7.2 GB, attn_q, attn_gate, ssm_out), Q4_K attn_qkv 1.35 GB, Q6_K output 995 MiB + attn_output 418 MiB, Q5_K token_embd 834 MiB",
@@ -127,7 +127,7 @@
     {
       "name": "dflash2-drafter-gguf",
       "role": "the rung-1 block drafter -- FETCHED, and the best-measured configuration on the box",
-      "path": "/home/alca/.cache/huggingface/hub/models--incoai--Qwen3.6-35B-A3B-DFlash2/snapshots/51ef7b6923ad6c14cb1bb41c37a9041446496ab6",
+      "path": "~/.cache/huggingface/hub/models--incoai--Qwen3.6-35B-A3B-DFlash2/snapshots/51ef7b6923ad6c14cb1bb41c37a9041446496ab6",
       "repo": "incoai/Qwen3.6-35B-A3B-DFlash2",
       "kind": "SAFETENSORS + config.json (not GGUF)",
       "file_bytes": 1052513456,
@@ -143,7 +143,7 @@
     {
       "name": "dflash2-drafter-gguf-27b",
       "role": "the external DFlash2 drafter -- PRESENT BUT UNLOADABLE",
-      "path": "/home/alca/.cache/huggingface/hub/models--Anbeeld--Qwen3.8-27B-DFlash2-GGUF/snapshots/*/Qwen3.8-27B-DFlash2-Q6_K.gguf",
+      "path": "~/.cache/huggingface/hub/models--Anbeeld--Qwen3.8-27B-DFlash2-GGUF/snapshots/*/Qwen3.8-27B-DFlash2-Q6_K.gguf",
       "repo": "Anbeeld/Qwen3.8-27B-DFlash2-GGUF",
       "file_bytes": 1590412640,
       "arch": "dflash",
@@ -210,7 +210,7 @@
     {
       "name": "gemma-4-e2b-it-q4_k_m",
       "role": "tokenizer and shared-KV test model -- NOT a target (PLAN section 0: gemma is not a target)",
-      "path": "/home/alca/.cache/huggingface/hub/models--unsloth--gemma-4-E2B-it-GGUF/snapshots/*/gemma-4-E2B-it-Q4_K_M.gguf",
+      "path": "~/.cache/huggingface/hub/models--unsloth--gemma-4-E2B-it-GGUF/snapshots/*/gemma-4-E2B-it-Q4_K_M.gguf",
       "repo": "unsloth/gemma-4-E2B-it-GGUF",
       "file_bytes": 3106738272,
       "arch": "gemma4",
@@ -226,7 +226,7 @@
     {
       "name": "gemma-4-26b-a4b-it-ud-iq4_xs",
       "role": "128-expert gemma4 -- NOT a target",
-      "path": "/home/alca/.cache/huggingface/hub/models--unsloth--gemma-4-26B-A4B-it-GGUF/snapshots/*/gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
+      "path": "~/.cache/huggingface/hub/models--unsloth--gemma-4-26B-A4B-it-GGUF/snapshots/*/gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
       "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
       "file_bytes": 13597177568,
       "arch": "gemma4",
@@ -242,7 +242,7 @@
     {
       "name": "inkling-2-mini-ud-iq2_xxs",
       "role": "rung 4 candidate -- the loader gates are open, the architecture is not",
-      "path": "/home/alca/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf",
+      "path": "~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf",
       "repo": "unsloth/Inkling-2-Mini-GGUF (Mainline_Support layout)",
       "file_bytes": 8486237632,
       "arch": "inkling2_loop",
@@ -250,7 +250,7 @@
       "quant_mix": "F32 518, Q8_0 85, BF16 32, Q6_K 26, Q2_0 17, Q5_K 16, Q4_K 14, NVFP4 7, IQ2_XXS 7, IQ1_S 6, IQ2_XS 6, IQ2_S 5, IQ3_XXS 3, IQ4_XS 2 (tensors)",
       "status": "WORKS",
       "engine": "limbo_serve_gpu",
-      "argv": ["-m", "{path}", "--draft-model", "/home/alca/models/inkling/dspark/dspark-Inkling-2-Mini-Q8_0.gguf", "--host", "127.0.0.1", "--port", "8080", "--ctx", "max", "--vram-reserve-mib", "256", "-v"],
+      "argv": ["-m", "{path}", "--draft-model", "~/models/inkling/dspark/dspark-Inkling-2-Mini-Q8_0.gguf", "--host", "127.0.0.1", "--port", "8080", "--ctx", "max", "--vram-reserve-mib", "256", "-v"],
       "script": "scripts/serve/inkling-2-mini.sh",
       "boot_2026_11_25": "scripts/serve/inkling-2-mini.sh on main 4fa4f53: its own device pass (InkGpu), up after 18 s, ctx max = 174,336 positions (sliding layers are rings), one conversation, DSpark draft k 3; 48-token reply at 62.0 tok/s. The REFUSED blocker below is history: the architecture landed on feat/ink-swa-ring (6da4332 ring + ctx max, 473ede4 DSpark), on main since 4fa4f53.",
       "blocker": "`role attn_res_query.weight covers layers [1..23] which is not a union of the structural classes` -- model.cpp has no inkling2_loop geometry, and that role really is absent on layer 0.",
@@ -259,8 +259,8 @@
     {
       "name": "qwen3.8-flash-next-coder-iq1_m",
       "role": "RUNG 3, the daily driver",
-      "path": "/home/alca/projects/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf",
-      "shards": ["/home/alca/projects/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf", "/home/alca/projects/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf"],
+      "path": "~/projects/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf",
+      "shards": ["~/projects/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf", "~/projects/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf"],
       "shard_auto": "name the first shard only; with_siblings() finds -00002 (src/model.cpp:78-100)",
       "provenance": "the HF cache once held models--ISTA-DASLab--Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF; that repo is no longer in the cache (see strata-coder-iq1_m-adaptive.json, which still points at its snapshot path). The file now lives in Strata-data/models.",
       "arch": "qwen4exp",
@@ -290,7 +290,7 @@
     {
       "name": "qwen3.8-flash-next-mtp-head",
       "role": "the rung-3 MTP drafter -- DATA, not a servable model",
-      "path": "/home/alca/projects/Strata-data/mtp/mtp-q2_0.gguf",
+      "path": "~/projects/Strata-data/mtp/mtp-q2_0.gguf",
       "file_bytes": 889017216,
       "arch": "qwen4exp-mtp",
       "tensors": 31,
@@ -305,7 +305,7 @@
     {
       "name": "spark-x2.6-4b-q8_0",
       "role": "not in limbo's target set",
-      "path": "/home/alca/models/Spark-X2.6-4B-Q8_0.gguf",
+      "path": "~/models/Spark-X2.6-4B-Q8_0.gguf",
       "file_bytes": 4375021824,
       "arch": "spark2_5",
       "tensors": 290,
@@ -318,7 +318,7 @@
     {
       "name": "hermes-2-pro-mistral-7b-q4_k_m",
       "role": "not in limbo's target set",
-      "path": "/home/alca/projects/preagentic-toolcall/models/Hermes-2-Pro-Mistral-7B.Q4_K_M.gguf",
+      "path": "~/projects/preagentic-toolcall/models/Hermes-2-Pro-Mistral-7B.Q4_K_M.gguf",
       "file_bytes": 4368621312,
       "arch": "llama",
       "tensors": 291,
@@ -331,7 +331,7 @@
     {
       "name": "qwen3.8-27b-uncensored-vision-f16",
       "role": "a vision projector (mmproj), not a text model",
-      "path": "/home/alca/Downloads/Qwen3.8-27B-Uncensored-vision-f16.gguf",
+      "path": "~/Downloads/Qwen3.8-27B-Uncensored-vision-f16.gguf",
       "file_bytes": 927606912,
       "arch": "clip",
       "general_type": "mmproj",
@@ -345,7 +345,7 @@
     {
       "name": "moss-image-base-ud-q4_k_xl",
       "role": "a ComfyUI image model -- out of scope",
-      "path": "/run/media/alca/store/comfy/models/gguf/MOSS-Image-Base-UD-Q4_K_XL.gguf",
+      "path": "/run/media/$USER/store/comfy/models/gguf/MOSS-Image-Base-UD-Q4_K_XL.gguf",
       "file_bytes": 3419844768,
       "arch": "moss_image",
       "tensors": 463,

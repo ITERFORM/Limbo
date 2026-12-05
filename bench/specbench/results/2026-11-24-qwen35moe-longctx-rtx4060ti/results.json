@@ -5,7 +5,7 @@
   "warmup": 1,
   "max_tokens": 512,
   "temperature": 0.0,
-  "model": "/home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf",
+  "model": "~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf",
   "machine": {
    "gpu": "NVIDIA GeForce RTX 4060 Ti, 16380 MiB, 615.71.09",
    "cpu": "AMD Ryzen 7 3800X 8-Core Processor",
@@ -33,7 +33,7 @@
     "--spec": "off",
     "--kv": "auto"
    },
-   "command": "/home/alca/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m /home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 32768 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec off --kv auto",
+   "command": "~/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m ~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 32768 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec off --kv auto",
    "status": "ok",
    "oom": false,
    "vram_used_mib": 14269,
@@ -108,7 +108,7 @@
     "--spec": "auto",
     "--kv": "auto"
    },
-   "command": "/home/alca/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m /home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 32768 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec auto --kv auto",
+   "command": "~/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m ~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 32768 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec auto --kv auto",
    "status": "ok",
    "oom": false,
    "vram_used_mib": 14604,
@@ -142,7 +142,7 @@
     "--spec": "off",
     "--kv": "auto"
    },
-   "command": "/home/alca/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m /home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 262144 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec off --kv auto",
+   "command": "~/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m ~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 262144 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec off --kv auto",
    "status": "error",
    "oom": false,
    "vram_used_mib": 14598,
@@ -157,7 +157,7 @@
     "--spec": "auto",
     "--kv": "auto"
    },
-   "command": "/home/alca/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m /home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 262144 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec auto --kv auto",
+   "command": "~/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m ~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 262144 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec auto --kv auto",
    "status": "error",
    "oom": false,
    "vram_used_mib": 14624,
@@ -172,7 +172,7 @@
     "--spec": "off",
     "--kv": "auto"
    },
-   "command": "/home/alca/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m /home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 300000 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec off --kv auto",
+   "command": "~/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m ~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 300000 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec off --kv auto",
    "status": "refused",
    "oom": false,
    "vram_used_mib": null,
@@ -187,7 +187,7 @@
     "--spec": "auto",
     "--kv": "auto"
    },
-   "command": "/home/alca/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m /home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 300000 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec auto --kv auto",
+   "command": "~/projects/limbo-engine/build/bin/tools/limbo_serve_gpu -m ~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --host 127.0.0.1 --port 8090 --ctx 300000 --slots 1 --min-free-gb 0.0 --vram-reserve-mib 768 --spec auto --kv auto",
    "status": "refused",
    "oom": false,
    "vram_used_mib": null,

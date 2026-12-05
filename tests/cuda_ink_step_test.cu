@@ -19,7 +19,7 @@
 // greedy token is the gate that survives it (it agreed at all 32 positions), and the full per-position
 // profile is printed so every position stays visible.
 //
-// The model is LIMBO_TEST_INK_GGUF or /home/alca/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf. No GPU, no
+// The model is LIMBO_TEST_INK_GGUF or ~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf. No GPU, no
 // model file, or under 2 GB of free VRAM beside the desktop: SKIP, exit 0.
 #include <cuda_runtime.h>
 
@@ -35,6 +35,7 @@
 
 #include "../src/cuda/ink_gpu.hpp"
 #include "limbo/check.hpp"
+#include "limbo/home_path.hpp"
 #include "limbo/model.hpp"
 #include "limbo/step.hpp"
 
@@ -42,7 +43,7 @@ namespace {
 
 namespace cu = limbo::cuda;
 
-constexpr const char* kModel = "/home/alca/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
+constexpr const char* kModel = "~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
 constexpr int kCtx = 64, kNTok = 32;
 
 // The oracle's prompt and the first 30 ids of its greedy continuation / runner-up choices
@@ -78,7 +79,7 @@ int main() {
         }
     }
     const char* env = std::getenv("LIMBO_TEST_INK_GGUF");
-    const std::string path = env && *env ? env : kModel;
+    const std::string path = env && *env ? env : limbo::home_path(kModel);
     if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
         std::fclose(f);
     } else {

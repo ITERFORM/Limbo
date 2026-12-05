@@ -24,7 +24,7 @@ import os
 import struct
 import sys
 
-DEFAULT_GGUF = "/home/alca/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf"
+DEFAULT_GGUF = os.path.expanduser("~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf")
 
 
 def read_template_gguf(path):

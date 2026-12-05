@@ -26,13 +26,14 @@
 #include <vector>
 
 #include "../src/cuda/ink_gpu.hpp"
+#include "limbo/home_path.hpp"
 #include "limbo/model.hpp"
 
 namespace {
 
 namespace cu = limbo::cuda;
 
-constexpr const char* kModel = "/home/alca/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
+constexpr const char* kModel = "~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
 
 // ---- the CUPTI timeline (the tools/bench_decode.cu machinery) ------------------------------------------
 struct KRec {
@@ -101,7 +102,7 @@ bool cupti_open() {
 
 int main(int argc, char** argv) {
     const char* env = std::getenv("LIMBO_TEST_INK_GGUF");
-    std::string path = argc > 1 && std::strncmp(argv[1], "--", 2) != 0 ? argv[1] : (env && *env ? env : kModel);
+    std::string path = argc > 1 && std::strncmp(argv[1], "--", 2) != 0 ? argv[1] : (env && *env ? env : limbo::home_path(kModel));
     int steps = 16, prefill = 0, depth = 0, ctx_arg = 0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--steps") && i + 1 < argc) steps = std::atoi(argv[++i]);

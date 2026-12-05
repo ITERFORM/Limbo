@@ -16,7 +16,7 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do prompts+=("$1"); shift; done
 
 ROOT=build/tmp/bench
 mkdir -p "$ROOT"
-M=/home/alca/projects/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf
+M=$HOME/projects/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf
 BIN=${BIN:-build/bin/tools/limbo_serve_gpu}
 CTX=${CTX:-131072}
 LOG="$ROOT/$tag.log"

@@ -27,6 +27,7 @@
 #include "limbo/check.hpp"
 #include "limbo/cpu_lane.hpp"
 #include "limbo/gguf.hpp"
+#include "limbo/home_path.hpp"
 #include "limbo/quants.hpp"
 #include "limbo/types.hpp"
 
@@ -174,7 +175,7 @@ std::vector<std::string> model_files() {
     }
     if (const char* e = std::getenv("LIMBO_MODEL_R3")) v.push_back(e);
     else {
-        const std::string f = "/home/alca/projects/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf";
+        const std::string f = limbo::home_path("~/projects/Strata-data/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf");
         if (std::filesystem::exists(f)) v.push_back(f);
     }
     return v;

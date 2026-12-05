@@ -26,6 +26,7 @@
 #include "limbo/cuda/gemm.hpp"
 #include "limbo/cuda/gemv.hpp"
 #include "limbo/gguf.hpp"
+#include "limbo/home_path.hpp"
 #include "limbo/quants.hpp"
 #include "limbo/types.hpp"
 
@@ -35,7 +36,7 @@ using limbo::Type;
 namespace cu = limbo::cuda;
 
 constexpr const char* kRung1 =
-    "/home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/"
+    "~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/"
     "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf";
 
 #define CUDA_OK(call)                                                                                  \
@@ -565,7 +566,7 @@ int main() {
         return 0;
     }
     const char* env = std::getenv("LIMBO_TEST_GGUF");
-    const std::string path = env && *env ? env : kRung1;
+    const std::string path = env && *env ? env : limbo::home_path(kRung1);
     std::vector<std::unique_ptr<limbo::gguf::File>> files;
     std::string err;
     auto f = limbo::gguf::File::open(path, &err);

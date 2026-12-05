@@ -7,7 +7,7 @@ milestone by milestone, so an interrupted run keeps what was measured.
 ## 1. GPU oracle captures (task 1)
 
 `oracle/oracle_dump --gpu` (n_gpu_layers 99, flash attention on, KQV offload and op_offload at libllama's defaults,
-ubatch min(512, n_ctx)), the llama.cpp build of `/home/alca/projects/llama.cpp` (`e49a6b44e`, the Makefile's LLAMA_DIR,
+ubatch min(512, n_ctx)), the llama.cpp build of `~/projects/llama.cpp` (`e49a6b44e`, the Makefile's LLAMA_DIR,
 the one that made the existing CPU captures). `--truncate N` cuts a prompt to its first N llama.cpp tokens and names it
 `<name>:N`. Default behaviour (CPU, no flash attention) is unchanged.
 
@@ -201,7 +201,7 @@ $L $B --kernels --kt 512,2048 --kplanes 1,2,3 [--only qkv|z|out|shexp|router|gat
 $L build-prefill/bin/oracle/oracle_dump -m <rung1> -f bench/prompts/long.txt --n-predict 32 --gpu --truncate 1024 --out ...
 $L build-prefill/bin/oracle/oracle_dump ... --gpu --ubatch 128        # llama.cpp against itself
 $L build-prefill/bin/tools/gpu_forward --names prose,code,tools --cpu-load build/tmp/gpuperf/cpuref --prefill-check 0,1,2,3 --parity 32 --gen 64 --ctx 512
-$L /home/alca/projects/llama.cpp-adaptive-kv-streaming/build/bin/llama-bench -m <rung1> -ngl 99 -fa 1 -p 512,2048 -n 0 -r 3
+$L ~/projects/llama.cpp-adaptive-kv-streaming/build/bin/llama-bench -m <rung1> -ngl 99 -fa 1 -p 512,2048 -n 0 -r 3
 $L nice -n 10 make -j6 BUILD=build-prefill test
 ```
 Raw outputs: `build/tmp/prefill/final/` (bench, profiles, gate, parity, llama-bench, tests).

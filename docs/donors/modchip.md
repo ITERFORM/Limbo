@@ -1,7 +1,7 @@
 # Donor spec: llama-modchip v3.0 (clean-room)
 
 Donor: `synchopate/llama-modchip` at `cfc906a` (2026-11-19), Apache-2.0, cloned read-only at
-`/home/alca/projects/llama-modchip`. The engine is one patch, `patches/llama-modchip-v3.0.patch`
+`~/projects/llama-modchip`. The engine is one patch, `patches/llama-modchip-v3.0.patch`
 (12,959 lines, 51 files, applied to llama.cpp `de32b268c`), plus Python tooling. Everything below is
 written in my own words. No donor code is reproduced. Format facts are stated exactly because Limbo
 must read the same bytes.
