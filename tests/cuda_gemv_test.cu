@@ -212,7 +212,7 @@ void test_experts(const std::vector<std::unique_ptr<limbo::gguf::File>>& files, 
     }
     const int n_sel = 8;
     // Ids that include the first and last expert and an out-of-order spread; a repeated id would be legal too.
-    const int32_t ids_h[8] = {n_exp - 1, 0, 17, 101, 3, n_exp / 2, n_exp - 2, 64};
+    const int32_t ids_h[8] = {n_exp - 1, 0, 17 % n_exp, 101 % n_exp, 3, n_exp / 2, n_exp - 2, 64 % n_exp};  // a file may have 32 experts
     const std::vector<float> x = make_x(n_in * n_sel, type + 100);
 
     void* dW = nullptr;
@@ -336,7 +336,7 @@ void test_fused(const std::vector<std::unique_ptr<limbo::gguf::File>>& files) {
     if (tg && tu && tg->type == tu->type && cu::gemv_supported(tg->type) && free_b > tg->nbytes * 2 + (1ull << 30)) {
         const int n_in = static_cast<int>(tg->ne[0]), n_out = static_cast<int>(tg->ne[1]), n_exp = static_cast<int>(tg->ne[2]);
         const uint64_t eb = limbo::type_bytes(tg->type, static_cast<uint64_t>(n_in)) * static_cast<uint64_t>(n_out);
-        const int32_t ids_h[8] = {n_exp - 1, 0, 17, 101, 3, n_exp / 2, n_exp - 2, 64};
+        const int32_t ids_h[8] = {n_exp - 1, 0, 17 % n_exp, 101 % n_exp, 3, n_exp / 2, n_exp - 2, 64 % n_exp};  // a file may have 32 experts
         const std::vector<float> x = make_x(n_in, 31);
         void *dg = nullptr, *du = nullptr;
         int32_t* dids = nullptr;

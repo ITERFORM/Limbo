@@ -126,8 +126,19 @@ int main() {
 
     // ---- sizes -----------------------------------------------------------------------------------------
     const uint64_t sb = g.snapshot_bytes();
-    // 30 delta-net layers x (S 32 x 128 x 128 fp32 + conv history 3 x 8192 fp32), each part 256-byte aligned
-    CHECK(sb == 30ull * (2097152 + 98304), "a snapshot is 30 x (2,097,152 + 98,304) bytes");
+    // linear-attention layers x (S: value heads x state x state fp32 + conv history: (kernel - 1) rows of the qkv width,
+    // fp32), each part 256-byte aligned, counted from the file's geometry: 30 x (2,097,152 + 98,304) on the 35B-A3B
+    const limbo::model::Geometry& geo = model->geometry();
+    uint64_t n_gdn = 0;
+    for (int l = 0; l < geo.n_layer_main; ++l) n_gdn += !geo.is_full_attention(l);
+    const auto up = [](uint64_t n) { return (n + 255) & ~uint64_t(255); };
+    const uint64_t s_bytes = uint64_t(geo.ssm_dt_rank) * uint64_t(geo.ssm_state) * uint64_t(geo.ssm_state) * 4;
+    const uint64_t qkv_w = uint64_t(2 * geo.ssm_groups + geo.ssm_dt_rank) * uint64_t(geo.ssm_state);
+    const uint64_t hist_bytes = uint64_t(geo.ssm_conv - 1) * qkv_w * 4;
+    char size_what[128];
+    std::snprintf(size_what, sizeof size_what, "a snapshot is %llu x (%llu + %llu) bytes", (unsigned long long)n_gdn,
+                  (unsigned long long)s_bytes, (unsigned long long)hist_bytes);
+    CHECK(n_gdn > 0 && sb == n_gdn * (up(s_bytes) + up(hist_bytes)), size_what);
     std::printf("     one snapshot: %llu bytes (%.2f MiB)\n", (unsigned long long)sb, double(sb) / 1048576.0);
     CHECK(g.set_snapshot_slots(3) == 3 && g.snapshot_slots() == 3, "three snapshot slots allocate");
     std::printf("     3 slots: %.1f MiB of VRAM (state_vram_bytes %llu)\n", 3.0 * double(sb) / 1048576.0, (unsigned long long)g.state_vram_bytes());
