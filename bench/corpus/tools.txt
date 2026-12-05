@@ -1,6 +1,6 @@
 {"name": "get_weather", "arguments": {"city": "Köln", "units": "metric"}}
 <tool_call>
-{"name": "read_file", "arguments": {"path": "/home/alca/projects/limbo-engine"}}
+{"name": "read_file", "arguments": {"path": "/home/user/projects/limbo-engine"}}
 </tool_call>
 <|im_start|>system
 You are Ariadne.<|im_end|>

@@ -18,7 +18,7 @@
 // margin the two runs pick different experts, as tests/cuda_ink_step_test.cu documents). Loose gates would hide a wrong scale
 // or a wrong SiTU constant; these do not: see the mutation check in the commit message.
 //
-// The model is LIMBO_TEST_INK_GGUF or /home/alca/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf. No GPU, no model, or not
+// The model is LIMBO_TEST_INK_GGUF or ~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf. No GPU, no model, or not
 // enough free VRAM for the whole model resident beside the desktop: SKIP, exit 0.
 #include <cuda_runtime.h>
 
@@ -33,13 +33,14 @@
 
 #include "../src/cuda/ink_gpu.hpp"
 #include "limbo/check.hpp"
+#include "limbo/home_path.hpp"
 #include "limbo/model.hpp"
 
 namespace {
 
 namespace cu = limbo::cuda;
 
-constexpr const char* kModel = "/home/alca/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
+constexpr const char* kModel = "~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
 constexpr int kCtx = 64, kN = 32;
 
 // The oracle's prompt and the first ids of its greedy continuation (bench/oracle/inkling2-hi.jsonl), as in cuda_ink_step_test.
@@ -103,7 +104,7 @@ int main() {
         return limbo::test::finish("cuda_ink_host");
     }
     const char* env = std::getenv("LIMBO_TEST_INK_GGUF");
-    const std::string path = env && *env ? env : kModel;
+    const std::string path = env && *env ? env : limbo::home_path(kModel);
     if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
         std::fclose(f);
     } else {

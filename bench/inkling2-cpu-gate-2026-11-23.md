@@ -4,7 +4,7 @@
 recipe resolved in `43be96e`, the graph written this session). The oracle is the operator's
 llama-inkling build (`~/projects/llama-inkling`, sources 10:41, build 10:49) — `oracle_dump` and
 `oracle_nodes` linked against it through `make BUILD=build-inkoracle oracle
-LLAMA_DIR=/home/alca/projects/llama-inkling`. The captures `bench/oracle/inkling2-{hi,prose,code,tools}.jsonl`
+LLAMA_DIR=~/projects/llama-inkling`. The captures `bench/oracle/inkling2-{hi,prose,code,tools}.jsonl`
 were taken CPU-only (`n_gpu_layers 0`, flash off, greedy), like every other rung's captures. The raw
 outputs are in `build/tmp/inkgate/` (scratch, not committed except this file).
 
@@ -76,7 +76,7 @@ names), keyed by visit slot — the CUDA port's per-node gate reads them unchang
 ## 5. Commands
 
 ```
-make BUILD=build-inkoracle oracle LLAMA_DIR=/home/alca/projects/llama-inkling
+make BUILD=build-inkoracle oracle LLAMA_DIR=~/projects/llama-inkling
 ./build-inkoracle/bin/oracle/oracle_dump -m ~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf \
     -f bench/prompts/$p.txt --n-predict 16 -t 8 --out bench/oracle/inkling2-$p.jsonl
 ./build/bin/tools/oracle_gate -m ~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf \

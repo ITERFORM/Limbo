@@ -16,15 +16,22 @@ cfg="$root/models.json"
 [ -f "$cfg" ] || { echo "model_pick: no $cfg" >&2; exit 1; }
 
 python3 - "$cfg" "$@" <<'PY'
-import json, shlex, sys
+import json, os, shlex, sys
 import glob as globmod
 
 cfg_path, args = sys.argv[1], sys.argv[2:]
 doc = json.load(open(cfg_path))
 models = doc["models"]
 
+def home(s):
+    # The config stores paths as ~/... or with $USER; a quoted argument would reach the engine unexpanded.
+    if isinstance(s, str) and (s.startswith("~") or "$USER" in s):
+        return os.path.expandvars(os.path.expanduser(s))
+    return s
+
 def resolve(p):
     # HF snapshot paths carry a sha directory that changes on re-download, so the config stores a `*`.
+    p = home(p)
     if not p or "*" not in p:
         return p, True
     hits = sorted(globmod.glob(p))
@@ -97,7 +104,7 @@ if m.get("spec"):
     print(f"spec     {m['spec']}")
 
 env = m.get("env") or {}
-real = {k: v for k, v in env.items() if not str(v).startswith("(unset)")}
+real = {k: home(v) for k, v in env.items() if not str(v).startswith("(unset)")}
 if real:
     print("\nenv (set explicitly):")
     for k, v in real.items():
@@ -112,7 +119,7 @@ argv = m.get("argv") or []
 if m.get("engine") and argv:
     binp = f"$root/build-gpuserve/bin/tools/{m['engine']}" if m["engine"].startswith("limbo_serve") else m["engine"]
     prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in real.items())
-    argv = [resolved if a == "{path}" else a for a in argv]
+    argv = [resolved if a == "{path}" else home(a) for a in argv]
     print("\ncommand:")
     print(f"  {prefix + ' ' if prefix else ''}{binp} " + " ".join(shlex.quote(a) for a in argv))
     if any(k == "LIMBO_Q4E_TIME" for k, v in env.items() if not str(v).startswith("(unset)")):

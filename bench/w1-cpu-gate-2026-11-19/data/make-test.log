@@ -136,15 +136,15 @@ ok   get_str on a string
 ok   a string array reads back
 ok   string array element 1
 ok   a non-array key yields no array
-ok   v1.gguf        refused: /home/alca/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/v1.gguf: unsupported GGUF version 1
-ok   align24.gguf   refused: /home/alca/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/align24.gguf: general.alignment is not a power of two
-ok   badtype.gguf   refused: /home/alca/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/badtype.gguf: tensor blk.0.attn_q.weight has unknown type id 999
-ok   partial.gguf   refused: /home/alca/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/partial.gguf: tensor blk.0.attn_q.weight: row length is not a whole number of blocks
-ok   overlap.gguf   refused: /home/alca/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/overlap.gguf: tensor blk.0.attn_q.weight overlaps blk.0.ffn_down_exps.weight (its type's block size does not match the file)
-ok   past.gguf      refused: /home/alca/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/past.gguf: tensor blk.0.ffn_down_exps.weight runs past the end of the file
-ok   tiny.gguf      refused: /home/alca/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/tiny.gguf: not a GGUF file (too small)
-ok   cut.gguf       refused: /home/alca/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/cut.gguf: truncated reading key at byte 81
-ok   magic.gguf     refused: /home/alca/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/magic.gguf: bad magic
+ok   v1.gguf        refused: ~/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/v1.gguf: unsupported GGUF version 1
+ok   align24.gguf   refused: ~/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/align24.gguf: general.alignment is not a power of two
+ok   badtype.gguf   refused: ~/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/badtype.gguf: tensor blk.0.attn_q.weight has unknown type id 999
+ok   partial.gguf   refused: ~/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/partial.gguf: tensor blk.0.attn_q.weight: row length is not a whole number of blocks
+ok   overlap.gguf   refused: ~/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/overlap.gguf: tensor blk.0.attn_q.weight overlaps blk.0.ffn_down_exps.weight (its type's block size does not match the file)
+ok   past.gguf      refused: ~/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/past.gguf: tensor blk.0.ffn_down_exps.weight runs past the end of the file
+ok   tiny.gguf      refused: ~/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/tiny.gguf: not a GGUF file (too small)
+ok   cut.gguf       refused: ~/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/cut.gguf: truncated reading key at byte 81
+ok   magic.gguf     refused: ~/projects/limbo-engine/build-cpugate/tmp/gguf_test/gguf/magic.gguf: bad magic
 --   LIMBO_TEST_GGUF not set: the real ladder files are skipped
 gguf: all passed
 == model_test

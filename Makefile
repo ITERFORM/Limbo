@@ -19,7 +19,7 @@ CXXFLAGS ?= -std=c++20 -O2 -g -Wall -Wextra -Werror
 CPPFLAGS += -Iinclude
 
 # The oracle is the operator's llama.cpp build, used as a measuring device (docs/CLEANROOM.md).
-LLAMA_DIR ?= /home/alca/projects/llama.cpp
+LLAMA_DIR ?= $(HOME)/projects/llama.cpp
 LLAMA_LIB_DIR := $(LLAMA_DIR)/build/bin
 
 BUILD   ?= build

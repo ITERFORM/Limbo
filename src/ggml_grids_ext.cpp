@@ -1,6 +1,6 @@
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // Codebook grids for ggml's IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S and IQ1_M, copied verbatim from
-// /home/alca/projects/llama.cpp/ggml/src/ggml-common.h
+// ~/projects/llama.cpp/ggml/src/ggml-common.h
 // (ggml, MIT). Same rule as src/ggml_grids.cpp (CLEANROOM.md §4): a grid that must match the
 // quantiser bit for bit is a fact and comes from ggml under its notice; the dequantisation that reads
 // it (src/quants.cpp) is Limbo's own code. Listed in THIRD_PARTY_NOTICES.

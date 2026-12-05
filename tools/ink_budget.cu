@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "../src/cuda/ink_gpu.hpp"
+#include "limbo/home_path.hpp"
 #include "limbo/model.hpp"
 
 namespace {
@@ -37,7 +38,7 @@ namespace cu = limbo::cuda;
 using limbo::model::Geometry;
 using limbo::model::Model;
 
-constexpr const char* kModel = "/home/alca/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
+constexpr const char* kModel = "~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
 constexpr double kGib = 1073741824.0, kMib = 1048576.0;
 // The card's memory bandwidth (PLAN.md §2's box table) and the measured PCIe lane rate.
 constexpr double kVramBs = 288e9, kPcieBs = 6.6e9;
@@ -65,7 +66,7 @@ size_t free_vram() {
 
 int main(int argc, char** argv) {
     const char* env = std::getenv("LIMBO_TEST_INK_GGUF");
-    const std::string path = argc > 1 ? argv[1] : (env && *env ? env : kModel);
+    const std::string path = argc > 1 ? argv[1] : (env && *env ? env : limbo::home_path(kModel));
 
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) {

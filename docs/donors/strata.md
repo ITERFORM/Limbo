@@ -1,6 +1,6 @@
 # Donor spec: Strata (clean-room reading notes)
 
-Reader: Strata fork, 2026-11-19. Donor: `/home/alca/projects/strata-origin-upstream` (Niko1221/Strata, MIT;
+Reader: Strata fork, 2026-11-19. Donor: `~/projects/strata-origin-upstream` (Niko1221/Strata, MIT;
 local HEAD d31fbc0, engine 0.1.61 live on :8080). Everything below is written in this reader's own words. No donor
 code is reproduced; formulas are restatements of ideas. Format facts (file layouts, GGUF type ids, model geometry)
 are interoperability facts and are stated as such.
@@ -68,7 +68,7 @@ streaming). Borrowed: ggml's i-quant arithmetic (transcribed on GPU, linked on C
 
 ## 2. The pack
 
-**Directory** (interop facts, READ `/home/alca/projects/Strata-data/packs/coder-iq1_m/`):
+**Directory** (interop facts, READ `~/projects/Strata-data/packs/coder-iq1_m/`):
 - `dense.bin` (1,475,120,640 B): every non-expert tensor in one pool, 64-byte aligned.
 - `index.txt`: header "strata pack index v3", then "align 64 pool <bytes> tensors <n>", then one line per tensor: name,
   storage kind/type codes, offset and byte length in the pool (twice: source and destination), the two dims, and

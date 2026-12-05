@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Donor | `ahtx/kindi` 0.6.1, commit `7fececb` (2026-11-16), read at `/home/alca/projects/kindi` |
+| Donor | `ahtx/kindi` 0.6.1, commit `7fececb` (2026-11-16), read at `~/projects/kindi` |
 | Licence | **AGPL-3.0**: the code is out of bounds. Only ideas, file-format facts and measurements cross into Limbo |
 | Method | read the code and docs and rewrite every finding here in our own words. No donor code, no kernel strings, no line-by-line pseudo-code. Paths in `path:line` form point into the donor tree so the claims can be checked. |
 | Tags | **READ** = seen in code · **MEASURED** = the donor's own measurement (doc named) · **CLAIMED** = donor prose, unverified · **EST** = our estimate, not measured |

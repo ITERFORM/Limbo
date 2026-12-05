@@ -38,7 +38,7 @@ FILES = {
     "tools.txt": (
         "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"K\xf6ln\", \"units\": \"metric\"}}\n"
         "<tool_call>\n"
-        "{\"name\": \"read_file\", \"arguments\": {\"path\": \"/home/alca/projects/limbo-engine\"}}\n"
+        "{\"name\": \"read_file\", \"arguments\": {\"path\": \"/home/user/projects/limbo-engine\"}}\n"
         "</tool_call>\n"
         "<|im_start|>system\nYou are Ariadne.<|im_end|>\n"
         "<|im_start|>user\nrun it<|im_end|>\n"

@@ -27,7 +27,7 @@
 // It also checks the routing profile: every run's counts add up to exactly what the pass routed, and each placement's flipped
 // routes are reported against the resident run.
 //
-// The model is LIMBO_TEST_INK_GGUF or /home/alca/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf. No GPU, no model, or not enough
+// The model is LIMBO_TEST_INK_GGUF or ~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf. No GPU, no model, or not enough
 // free VRAM for the whole model resident beside the desktop: SKIP, exit 0.
 #include <cuda_runtime.h>
 
@@ -43,6 +43,7 @@
 
 #include "../src/cuda/ink_gpu.hpp"
 #include "limbo/check.hpp"
+#include "limbo/home_path.hpp"
 #include "limbo/ink_placement.hpp"
 #include "limbo/model.hpp"
 
@@ -50,7 +51,7 @@ namespace {
 
 namespace cu = limbo::cuda;
 
-constexpr const char* kModel = "/home/alca/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
+constexpr const char* kModel = "~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
 constexpr int kCtx = 64, kN = 32;
 
 // The oracle's prompt and the first ids of its greedy continuation (bench/oracle/inkling2-hi.jsonl), as in cuda_ink_host_test.
@@ -186,7 +187,7 @@ int main() {
         return limbo::test::finish("cuda_ink_place");
     }
     const char* env = std::getenv("LIMBO_TEST_INK_GGUF");
-    const std::string path = env && *env ? env : kModel;
+    const std::string path = env && *env ? env : limbo::home_path(kModel);
     if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
         std::fclose(f);
     } else {

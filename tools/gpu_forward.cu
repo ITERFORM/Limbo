@@ -39,6 +39,7 @@
 
 #include "limbo/cuda/gpu.hpp"
 #include "limbo/gguf.hpp"
+#include "limbo/home_path.hpp"
 #include "limbo/model.hpp"
 #include "limbo/step.hpp"
 #include "limbo/tok.hpp"
@@ -49,7 +50,7 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 
 const char* kRung1 =
-    "/home/alca/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/"
+    "~/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/"
     "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf";
 
 // The same prompt-file format as oracle/oracle_dump and tools/ref_forward: "@@ <name>" then the text.
@@ -181,7 +182,7 @@ struct PosRow {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model_path = kRung1, prompt_file = "bench/prompts/prose.txt", oracle_dir = "bench/oracle";
+    std::string model_path = limbo::home_path(kRung1), prompt_file = "bench/prompts/prose.txt", oracle_dir = "bench/oracle";
     std::string names = "hi,prose,code";
     int n_parity = 32, n_gen = 64, n_ctx = 512, threads = 8;
     double min_free_gb = 14.6;

@@ -10,7 +10,7 @@
 set -u
 
 MODEL="${1:?usage: tok_compare.sh <model.gguf> [llama-tokenize] [corpus-dir]}"
-ORACLE="${2:-/home/alca/projects/llama.cpp/build/bin/llama-tokenize}"
+ORACLE="${2:-$HOME/projects/llama.cpp/build/bin/llama-tokenize}"
 CORPUS="${3:-$(dirname "$0")/../bench/corpus}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LIMBO="${TOK_DUMP:-$ROOT/build/bin/tools/tok_dump}"
