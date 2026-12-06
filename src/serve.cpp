@@ -1481,6 +1481,7 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         return;
     }
     ++stats_.completed;
+    vlog::note(stats_.completed.load(std::memory_order_relaxed));
     if (finish == "stop" && !msg.calls.empty()) finish = "tool_calls";
     if (msg.has_reasoning)
         remember_thinking(cr.messages,

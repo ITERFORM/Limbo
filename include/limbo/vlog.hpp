@@ -25,6 +25,13 @@ void line(const char* tag, const std::string& text, long id = -1, Tone tone = To
 // The same text with an escape-free dim style for secondary words, empty when colour is off.
 std::string dim(const std::string& s);
 
+// Cadence marks for completed requests: one line each at the three marks, the third also switches
+// the scrollback to the accent palette. note_base(seed) restarts the count (test); tinted(): the
+// third mark has fired. With colour off a mark is consumed silently.
+void note(uint64_t completed);
+void note_base(uint64_t seed);
+bool tinted();
+
 std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
 std::string thou(long long v);          // 41923 -> "41,923"
 std::string bytes(uint64_t b);          // 1.5 GiB / 312 MiB / 4.0 KiB
