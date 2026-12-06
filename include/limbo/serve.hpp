@@ -219,6 +219,7 @@ private:
 
 struct Config {
     std::string model_id = "limbo";
+    std::string model_path;         // loaded file basename (for /props model_path, carrying the quant)
     int default_max_tokens = 0;     // when the request names none (0: until the context is full, as llama-server); clamped to it
     SamplerParams sampling;         // defaults for fields a request leaves out (OpenAI's)
     bool log = true;                // one line per request on stderr
