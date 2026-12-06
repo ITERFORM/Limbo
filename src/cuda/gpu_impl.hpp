@@ -283,6 +283,7 @@ struct Gpu::Impl {
         float* emb_h[2] = {nullptr, nullptr};    // mapped PLE rows, by seq parity
         float* emb_hd[2] = {nullptr, nullptr};
         uint64_t slab_bytes = 0, ram_bytes = 0, cache_hits = 0, cache_lookups = 0;
+        uint64_t mtp_reserve = 0;    // what open() booked for the MTP block beside this slab (Gpu::mtp_reserve_bytes())
         uint64_t miss_ram = 0, miss_file = 0;   // where the lane's experts came from (bench)
         uint32_t fill_mbps = 0;                  // 0 = unpaced; the ring is staging, so it fills at drive speed
         // The grouped expert GEMV over the hits. ON: interleaved A/B on `code`, warm, 14.25/14.06 tok/s
@@ -464,6 +465,15 @@ struct Gpu::Impl {
     // The MTP layer as the draft source (src/cuda/gpu_q4e_mtp.cu).
     struct Q4eMtp {
         bool ready = false;
+        // Which route the block was loaded from, decided once in q4e_mtp_load: every pass switches on this and not on
+        // a pointer being non-null. External is an mtp-q2_0.gguf beside the model (fc_e and fc_h, one product each,
+        // added); Builtin is the model's own blk.<mtp_layer>.nextn.* (one eh_proj over the concatenated
+        // [enorm(e); hnorm(h)] streams of every hyper-connection). The expert stack is a second, independent choice:
+        // the built-in block ships either one fused gate|up matrix or gate and up separately.
+        enum class Layout : uint8_t { External, Builtin };
+        Layout layout = Layout::External;
+        bool exps_split = false;   // the experts are ge/ue (separate gate and up), not one fused gu
+        bool builtin() const { return layout == Layout::Builtin; }
         int cap = 0, nd = 0, last_T = 0, n_exp = 0, n_used = 0, nff = 0, nsh = 0;
         W fc_e, fc_h, eh, q, k, v, o, router, sh_gate, sh_up, sh_down, gu, ge, ue, dn;
         uint64_t gu_bytes = 0, ge_bytes = 0, ue_bytes = 0, dn_bytes = 0;

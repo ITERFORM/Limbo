@@ -163,11 +163,20 @@ static constexpr const char* kBuiltinRoles[] = {
     "ffn_gate_up_exps.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
 };
 
+// The cells the block's own K/V holds: the model's positions, capped (the block's attention sees the prompt).
+static constexpr int kQ4eMtpCells = 32768;
+
 bool q4e_mtp_available(const model::Model& m) {
     if (const char* e = std::getenv("LIMBO_Q4E_MTP"); e && std::string(e) == "0") return false;
     if (!q4e_mtp_path(m).empty()) return true;
     const model::Geometry& geo = m.geometry();
     return geo.has_mtp && geo.mtp_layer >= 0 && m.tensor(geo.mtp_layer, "nextn.eh_proj.weight") != nullptr;
+}
+
+uint64_t q4e_mtp_kv_bytes(const model::Model& m, int n_ctx) {
+    const model::Geometry& geo = m.geometry();
+    const uint64_t cap = uint64_t(std::min(n_ctx, kQ4eMtpCells));
+    return 2 * cap * uint64_t(geo.n_head_kv) * uint64_t(geo.head_dim) * sizeof(__half);
 }
 
 uint64_t q4e_mtp_builtin_bytes(const model::Model& m, int n_ctx) {
@@ -176,9 +185,7 @@ uint64_t q4e_mtp_builtin_bytes(const model::Model& m, int n_ctx) {
     uint64_t bytes = 0;
     for (const char* role : kBuiltinRoles)
         if (const gguf::Tensor* t = m.tensor(geo.mtp_layer, role)) bytes += t->nbytes;
-    const uint64_t cap = uint64_t(std::min(n_ctx, 32768));
-    const uint64_t kv = 2 * cap * uint64_t(geo.n_head_kv) * uint64_t(geo.head_dim) * sizeof(__half);
-    return bytes + kv + (48ull << 20);
+    return bytes + q4e_mtp_kv_bytes(m, n_ctx) + kQ4eMtpScratchBytes;
 }
 
 bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
@@ -236,6 +243,7 @@ bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
     };
     std::string label;
     if (builtin) {
+        M.layout = Q4eMtp::Layout::Builtin;
         const int ml = m.geometry().mtp_layer;
         label = "blk." + std::to_string(ml) + " (built-in)";
         auto req = [&](const char* role) -> const gguf::Tensor* {
@@ -281,9 +289,11 @@ bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
         const gguf::Tensor* dn = req("ffn_down_exps.weight");
         if (gu) {
             M.gu = put_t(gu);
+            M.exps_split = false;
         } else {
             M.ge = put_t(ge);
             M.ue = put_t(ue);
+            M.exps_split = true;
         }
         M.dn = put_t(dn);
         if (!ok) return false;
@@ -300,6 +310,7 @@ bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
         M.dn_bytes = dn->nbytes / uint64_t(M.n_exp);
         M.nsh = int(m.tensor(ml, "ffn_gate_shexp.weight")->ne[1]);
     } else {
+        M.layout = Q4eMtp::Layout::External;
         label = path;
         auto tensor = [&](const std::string& name) -> const gguf::Tensor* {
             const gguf::Tensor* t = f->tensor(name);
@@ -339,6 +350,7 @@ bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
         M.sh_down = put(L + "mlp.shared_expert.down_proj.weight");
         M.shgate = vec(L + "mlp.shared_expert_gate.weight", 0.0f);
         M.gu = put(L + "mlp.experts.gate_up_proj");
+        M.exps_split = false;   // the file's experts are one fused gate|up matrix
         M.dn = put(L + "mlp.experts.down_proj");
         if (!ok) return false;
         const gguf::Tensor* gu = f->tensor(L + "mlp.experts.gate_up_proj");
@@ -350,10 +362,23 @@ bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
         const gguf::Tensor* sg = f->tensor(L + "mlp.shared_expert.gate_proj.weight");
         M.nsh = int(sg->ne[1]);
     }
+    // One whole layout or nothing: the passes dereference the route's tensors without asking again, so the loader is
+    // the one place that has to know they are all there.
+    bool whole = false;
+    if (M.builtin()) {
+        const bool experts = M.exps_split ? (M.ge.p && M.ue.p) : (M.gu.p != nullptr);
+        whole = M.eh.p && experts;
+    } else {
+        whole = M.fc_e.p && M.fc_h.p && M.gu.p;
+    }
+    if (!whole) {
+        std::fprintf(stderr, "q4e MTP: %s: the tensors do not make one whole layout\n", label.c_str());
+        return false;
+    }
     M.n_used = cc.n_used;
     const int R = kQ4eRows, pairs = R * M.n_used;
     auto fa = [&](size_t n) { return static_cast<float*>(al(n * sizeof(float))); };
-    M.cap = std::min(n_ctx, 32768);   // cells are the model's positions: the block's attention sees the prompt (q4e_mtp_front)
+    M.cap = std::min(n_ctx, kQ4eMtpCells);   // cells are the model's positions: the block's attention sees the prompt (q4e_mtp_front)
     M.kc = static_cast<__half*>(al(size_t(M.cap) * size_t(cc.n_head_kv) * size_t(cc.hd) * sizeof(__half)));
     M.vc = static_cast<__half*>(al(size_t(M.cap) * size_t(cc.n_head_kv) * size_t(cc.hd) * sizeof(__half)));
     M.hin = fa(size_t(R) * pitch);
@@ -363,7 +388,7 @@ bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
     M.emb = fa(size_t(R) * e);
     M.en = fa(size_t(R) * e);
     M.ev = fa(size_t(R) * e);
-    if (M.eh.p) M.eh_in = fa(size_t(R) * size_t(hc) * 2 * size_t(e));
+    if (M.builtin()) M.eh_in = fa(size_t(R) * size_t(hc) * 2 * size_t(e));
     const size_t qw = size_t(cc.n_head) * cc.hd, kvw = size_t(cc.n_head_kv) * cc.hd;
     M.qfull = fa(size_t(R) * 2 * qw);
     M.kbuf = fa(size_t(R) * kvw);
@@ -392,7 +417,7 @@ bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
         std::fprintf(stderr, "q4e MTP: not loaded (%s)\n", !ok ? "a device allocation or copy failed" : "no window workspace");
         return false;
     }
-    const uint32_t exp_type = M.gu.p ? M.gu.type : M.ge.type;
+    const uint32_t exp_type = M.exps_split ? M.ge.type : M.gu.type;
     std::fprintf(stderr, "q4e MTP: %s, %d experts (type %u), %.0f MiB on the device, %d cells\n", label.c_str(), M.n_exp,
                  exp_type, double(bytes) / 1048576.0, M.cap);
     M.ready = true;
@@ -423,7 +448,7 @@ bool Gpu::Impl::q4e_mtp_rows(const int32_t* tokens, int T, int q0, bool h_from_m
     if (!embed_rows(embd.type, embd.p, M.d_tok, T, M.emb, e, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
     ops::rmsnorm_rows(M.emb, M.pre_e, M.en, T, e, eps, s);
     ops::rmsnorm_rows(M.hin, M.pre_h, M.hn, T, pitch, eps, s);
-    if (M.eh.p) {
+    if (M.builtin()) {
         concat_eh_k<<<dim3(unsigned((2 * e + 255) / 256), unsigned(T * hc)), 256, 0, s>>>(M.eh_in, M.en, M.hn, hc, e, T);
         if (!gemv_rows(M.eh.type, M.eh.p, M.eh_in, 2 * e, M.st, e, e, 2 * e, T * hc, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
     } else {
@@ -451,7 +476,7 @@ bool Gpu::Impl::q4e_mtp_rows(const int32_t* tokens, int T, int q0, bool h_from_m
     const int nu = M.n_used, pairs = T * nu;
     if (!gemv_rows(M.router.type, M.router.p, qrw.mixed, e, M.rlog, M.n_exp, M.n_exp, e, T, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
     if (!dec::topk(M.rlog, M.n_exp, nu, T, M.ids, M.wts, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
-    if (M.ue.p) {
+    if (M.exps_split) {
         float* gb = M.gub;
         float* ub = M.gub + size_t(pairs) * size_t(M.nff);
         if (!gemv_experts(M.ge.type, M.ge.p, M.ge_bytes, M.ids, pairs, qrw.mixed, e, gb, M.nff, e, s, nu) ||
@@ -499,7 +524,7 @@ bool Gpu::Impl::q4e_mtp_front(const float* R_rows, const int32_t* next_tokens, i
             return false;
         ops::rmsnorm_rows(M.emb, M.pre_e, M.en, T, e, eps, s);
         ops::rmsnorm_rows(M.hin, M.pre_h, M.hn, T, pitch, eps, s);
-        if (M.eh.p) {
+        if (M.builtin()) {
             concat_eh_k<<<dim3(unsigned((2 * e + 255) / 256), unsigned(T * hc)), 256, 0, s>>>(M.eh_in, M.en, M.hn, hc, e, T);
             if (!gemv_rows(M.eh.type, M.eh.p, M.eh_in, 2 * e, M.st, e, e, 2 * e, T * hc, s)) return false;
         } else {
@@ -537,7 +562,7 @@ bool Gpu::Impl::q4e_mtp_prompt(const float* R_rows, const int32_t* next_tokens, 
             return false;
         ops::rmsnorm_rows(qpf.x, M.pre_e, qpf.out, T, e, eps, s);
         ops::rmsnorm_rows(R_rows + size_t(i0) * pitch, M.pre_h, qpf.pkey, T, pitch, eps, s);
-        if (M.eh.p) {
+        if (M.builtin()) {
             for (int st = 0; st < hc; ++st) {
                 concat_eh_stream_k<<<dim3(unsigned((2 * e + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.pgated, qpf.out, qpf.pkey, hc, e, st, T);
                 if (!q4e_mm(M.eh, qpf.pgated, 2 * e, qpf.x, e, e, 2 * e, T)) return false;
