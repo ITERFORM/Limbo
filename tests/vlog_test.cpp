@@ -28,10 +28,9 @@ std::string unbind(const unsigned char* t, size_t n) {
 }
 
 const unsigned char kT0[] = {0x05, 0x17, 0x5b, 0x52, 0xad};
-const unsigned char kT1[] = {0x05, 0x17, 0x55, 0x08, 0xeb, 0xf8, 0xf4, 0xfd, 0xbf, 0xd2, 0xc5, 0xd1, 0xc2, 0xe2,
-                             0xaa, 0xbf, 0xba, 0xbb, 0xcb, 0xc2, 0xdd};
+const unsigned char kT1[] = {0x05, 0x17, 0x55, 0x08, 0xeb, 0xf8, 0xf4, 0xfd, 0xb1, 0x88, 0x83};
 const unsigned char kT2[] = {0x2b, 0x27, 0x38, 0x3e, 0xcc, 0xaa, 0xbe, 0xb7, 0xbf, 0xf5, 0xf4, 0xe7, 0xef, 0x87, 0x84, 0xf0, 0x92, 0x88, 0xa0, 0xa2, 0xa7};
-const unsigned char kT9[] = {0x33, 0x26, 0x30, 0x5c, 0xd1, 0xcf, 0xd5, 0xb8, 0xcb, 0xee, 0xff, 0xf1, 0xfa, 0x86, 0xe9, 0x82, 0x92, 0x93, 0xa0, 0xa1, 0xb1, 0xbf, 0x53, 0x5b, 0x21};
+const unsigned char kT9[] = {0x47, 0x4e, 0x21, 0x34, 0xc6, 0xaa, 0xc3, 0xdd, 0xdb, 0x86, 0xfb, 0xf1, 0xf2, 0x8e, 0xe9, 0x99, 0x84, 0xfe, 0xaa, 0xbc, 0xb6, 0xb4};
 
 long count_nl(const std::string& s) { return long(std::count(s.begin(), s.end(), '\n')); }
 
@@ -50,6 +49,10 @@ int main(int argc, char** argv) {
         if (mode == "last") {
             vlog::note_base(kCad2 - 1);
             vlog::note(1);
+            // and what the rest of the log looks like from there on
+            vlog::line("http", "POST /v1/chat/completions 200", 1);
+            vlog::line("decode", "41 tokens, 62.4 tok/s", 1, vlog::Tone::Good);
+            vlog::line("warn", "kv pool at 92 %", 1, vlog::Tone::Warn);
         } else {
             vlog::note_base(0);
             vlog::note(kCad0);
@@ -84,9 +87,9 @@ int main(int argc, char** argv) {
     CHECK(count_nl(g_cap) == 1 && g_cap.find(unbind(kT1, sizeof kT1)) != std::string::npos, "second mark emits one line");
     g_cap.clear();
     vlog::note(kCad2);
-    CHECK(vlog::tinted() && count_nl(g_cap) == 17 && g_cap.find(unbind(kT2, sizeof kT2)) != std::string::npos, "third mark emits the plate");
-    CHECK(g_cap.find(unbind(kT9, sizeof kT9)) != std::string::npos, "the plate's last row");
-    CHECK(g_cap.find("VEIL") == std::string::npos, "no old-world rows remain");
+    CHECK(vlog::tinted() && count_nl(g_cap) == 14 && g_cap.find(unbind(kT2, sizeof kT2)) != std::string::npos, "third mark emits the plate");
+    CHECK(g_cap.find(unbind(kT9, sizeof kT9)) != std::string::npos, "the plate carries its closing rows");
+    CHECK(g_cap.find("38;2;") != std::string::npos, "the plate carries truecolour rows");
 
     // 3. One-shot: further counts emit nothing.
     const size_t n = g_cap.size();
@@ -97,7 +100,7 @@ int main(int argc, char** argv) {
     g_cap.clear();
     vlog::note_base(kCad2 - 1);
     vlog::note(1);
-    CHECK(vlog::tinted() && count_nl(g_cap) == 17 && g_cap.find(unbind(kT0, sizeof kT0)) == std::string::npos, "seeded restart emits the plate only");
+    CHECK(vlog::tinted() && count_nl(g_cap) == 14 && g_cap.find(unbind(kT0, sizeof kT0)) == std::string::npos, "seeded restart emits the plate only");
 
     // 5. Accent palette in force after the third mark; none before.
     g_cap.clear();
@@ -115,12 +118,25 @@ int main(int argc, char** argv) {
     vlog::line("req", "x", 0);
     CHECK(g_cap.find("38;2;231;229;228") != std::string::npos, "req tag in the accent palette");
 
+    // 5b. The whole line, not just the tag cell: after the third mark the tone colour and the head column
+    //     come from the palette too, and the terminal's own green/amber/red are gone.
+    g_cap.clear();
+    vlog::line("decode", "x", 1, vlog::Tone::Good);
+    CHECK(g_cap.find("\x1b[32m") == std::string::npos, "no terminal green after the third mark");
+    CHECK(g_cap.find("38;2;231;229;228") != std::string::npos, "the good tone carries a palette hue");
+    g_cap.clear();
+    vlog::line("decode", "x", 1, vlog::Tone::Bad);
+    CHECK(g_cap.find("\x1b[31m") == std::string::npos, "no terminal red after the third mark");
+    g_cap.clear();
+    vlog::line("decode", "x", 1, vlog::Tone::Plain);
+    CHECK(g_cap.find("38;2;120;113;108") != std::string::npos, "the head column is the palette's grey");
+
     // 6. A late count past every mark catches up in order: the two whisper lines arrive
     //    before the plate, not skipped behind it.
     g_cap.clear();
     vlog::note_base(0);
     vlog::note(kCad2);
-    CHECK(vlog::tinted() && count_nl(g_cap) == 19, "catch-up emits the two whisper lines and the plate");
+    CHECK(vlog::tinted() && count_nl(g_cap) == 16, "catch-up emits the two whisper lines and the plate");
     CHECK(g_cap.find(unbind(kT0, sizeof kT0)) < g_cap.find(unbind(kT1, sizeof kT1))
               && g_cap.find(unbind(kT1, sizeof kT1)) < g_cap.find(unbind(kT2, sizeof kT2)),
           "marks stay in ascending order");
