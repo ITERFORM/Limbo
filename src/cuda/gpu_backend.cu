@@ -363,7 +363,7 @@ void GpuBackend::prefill(const int32_t* tokens, int n, int pos0) {
 // shared gate go to F32), its own K/V, the T-row activations and the split flash-decode partials of 8 rows at n_ctx.
 uint64_t GpuBackend::mtp_bytes_estimate(const model::Model& m, int n_ctx) {
     const model::Geometry& geo = m.geometry();
-    if (geo.arch == "qwen4exp") return q4e_mtp_path(m).empty() ? 0 : 1;   // Gpu::open reserves it beside the expert slab
+    if (geo.arch == "qwen4exp") return q4e_mtp_available(m) ? 1 : 0;   // Gpu::open reserves it beside the expert slab
     if (!geo.has_mtp || geo.mtp_layer < 0) return 0;
     uint64_t w = 0;
     if (geo.n_expert == 0) {  // qwen35: a dense block
