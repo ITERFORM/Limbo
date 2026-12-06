@@ -62,6 +62,7 @@ struct FfnRecipe {
     bool fused_gate_up = false;  // the experts' gate and up are one tensor, gate rows first
     bool expert_scale = false;   // a learned per-expert multiplier on the down projection's output
     bool router_scaled = false;  // router input = rms_norm(x) / sqrt(n_embd) * a learned vector, not the FFN input
+    bool sh_plain = false;       // the shared expert joins the routed output directly, with no gate (hy_v3)
 };
 
 struct LayerRecipe {
@@ -81,6 +82,10 @@ struct Config {
     int n_embd = 0, n_head = 0, n_head_kv = 0, head_dim = 0, rope_dim = 0;
     int n_ctx = 0, n_vocab = 0;
     int n_expert = 0, n_expert_used = 0, n_ff_exp = 0, n_ff_shexp = 0;
+    // The router: gating 1 = softmax, 2 = sigmoid, 4 = sqrt(softplus) (expert_gating_func); route_scale is
+    // expert_weights_scale, applied after the weights are renormalised, 0 = off. Both are the file's keys.
+    int gating = 1;
+    float route_scale = 0.0f;
     // The linear (GDN) side, all measured from the graph.
     int n_k_head = 0, n_v_head = 0, gdn_head = 0, conv_kernel = 0, dt_rank = 0, qkv_width = 0;
     double rms_eps = 1e-6, rope_base = 1e7;

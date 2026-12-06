@@ -507,6 +507,10 @@ bool Gpu::Impl::rows_exec(int slot, int T, bool flag, int mode) {
 
 bool Gpu::step_rows(const int32_t* tokens, int T, int pos0, bool write_back) {
     Impl& I = *p_;
+    // qwen4exp's verify window is q4e_step_rows (gpu_q4e.cu), whose rows live in its own workspace: this body walks the
+    // qwen35 expert stacks, and traverse_q4e installs only the HOST pointers of those (gpu.cu), so the device pointers
+    // are null and gemv_experts_dual would be dispatched with W = nullptr -- an asynchronous fault, not a refusal.
+    if (I.q4e) return false;
     if (T < 1 || T > dec::kMaxRows || pos0 < 0 || pos0 + T > I.n_ctx || !tokens) return false;
     if (!I.ensure_rows()) return false;
     if (!I.pages_for(pos0, pos0 + T)) return false;
@@ -527,6 +531,7 @@ bool Gpu::step_rows(const int32_t* tokens, int T, int pos0, bool write_back) {
 
 bool Gpu::commit(int n) {
     Impl& I = *p_;
+    if (I.q4e) return false;   // the q4e window commits through q4e_commit
     if (n < 0 || n > I.rw.pending) return false;
     if (n == 0) {
         I.rw.pending = 0;
@@ -540,6 +545,7 @@ bool Gpu::commit(int n) {
 
 bool Gpu::read_logits_rows(float* out, int T) {
     Impl& I = *p_;
+    if (I.q4e) return false;   // q4e_read_logits_rows is the accessor for that window
     if (!I.rw.ready || T < 1 || T > dec::kMaxRows) return false;
     cudaStreamSynchronize(I.stream);
     return cudaMemcpy(out, I.rw.logits, size_t(T) * size_t(I.c.n_vocab) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -547,6 +553,7 @@ bool Gpu::read_logits_rows(float* out, int T) {
 
 bool Gpu::argmax_rows(int32_t* out, int T) {
     Impl& I = *p_;
+    if (I.q4e) return false;   // q4e_argmax_rows is the accessor for that window
     if (!I.rw.ready || T < 1 || T > dec::kMaxRows) return false;
     argmax_rows_k<<<T, 1024, 0, I.stream>>>(I.rw.logits, I.c.n_vocab, I.rw.d_am);
     if (cudaMemcpyAsync(out, I.rw.d_am, size_t(T) * sizeof(int32_t), cudaMemcpyDeviceToHost, I.stream) != cudaSuccess) return false;

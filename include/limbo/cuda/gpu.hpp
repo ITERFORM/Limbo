@@ -42,7 +42,17 @@ namespace limbo::cuda {
 std::string q4e_mtp_path(const model::Model& m);
 // True when qwen4exp has an external MTP file or a built-in blk.<mtp_layer>.nextn.* block (unless LIMBO_Q4E_MTP=0).
 bool q4e_mtp_available(const model::Model& m);
-// Device bytes to reserve for a built-in qwen4exp MTP block (weights + its K/V cache + scratch).
+// The K/V a qwen4exp MTP block keeps for itself: min(n_ctx, 32768) cells, K and V, at the model's kv head count and
+// head width -- 64 MiB at hd 256 / kv 2, and the one term of the reservation that moves with the geometry.
+uint64_t q4e_mtp_kv_bytes(const model::Model& m, int n_ctx);
+// What a qwen4exp MTP block needs BESIDE its weights and its K/V, whichever route it was loaded from: the rows, the
+// split partials and the scratch q4e_mtp_load allocates -- 27 MiB over that function's own allocation list at e 2048
+// / hc 4 / n_exp 256 / n_ff 512 / n_vocab 248320 -- and the driver's per-allocation page rounding over its ~34
+// cudaMallocs, which is the bulk of it. 128 MiB is the figure the external-file route has been run with (its comment
+// records K/V + partials at 32k cells as ~158 MiB: 64 + 27 + that rounding); a built-in block books the same number
+// now, where it used to book 48 MiB of scratch alone -- 80 MiB less than its sibling for one and the same footprint.
+constexpr uint64_t kQ4eMtpScratchBytes = 128ull << 20;
+// Device bytes to reserve for a built-in qwen4exp MTP block: its tensors, its K/V and the scratch above.
 uint64_t q4e_mtp_builtin_bytes(const model::Model& m, int n_ctx);
 
 class Gpu {
@@ -62,6 +72,10 @@ public:
 
     // Bytes of the resident expert cache (qwen4exp): 0 when every routed expert runs on the CPU lane.
     uint64_t expert_cache_bytes() const;
+
+    // What open() booked for the MTP block beside that cache (0 when the model has no block). The block is loaded
+    // after the cache is sized, so this is the room it was given; mtp_bytes_ is what it then took.
+    uint64_t mtp_reserve_bytes() const;
 
     // The live slot starts over: its GDN states and conv histories are zeroed and its pages go back to the pool.
     void reset();
@@ -259,6 +273,13 @@ public:
     // The current home's recurrent state := slot. The next pass must be at the position the snapshot was taken
     // at (the caller knows it; the engine does not track positions). False for a bad or never-written slot.
     bool restore(int slot);
+
+    // A hash of the recurrent state as it is now: every delta-net layer's S and conv history, and for a model whose
+    // recipe has a PLE chain (qwen4exp) that chain's conv history and token window, which are recurrent state too.
+    // The same value after a restore means the state is back bit for bit -- which the logits cannot say on a model
+    // whose expert engine choice varies run to run (qwen4exp picks between the resident cache and the CPU lane on a
+    // timing deadline), and the K/V is positional and deliberately not in it. 0 when the state could not be read.
+    uint64_t state_hash();
 
     // Slots: one conversation each (page table + recurrent state + graphs), switching is a pointer select with no copy. Slot 0
     // is the one open() allocated; set_slots(n) makes slots 1..n-1 exist (empty, as after reset()), stopping at the first

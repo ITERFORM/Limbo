@@ -105,6 +105,7 @@ uint64_t Gpu::free_before_bytes() const { return p_->free_before; }
 uint64_t Gpu::free_after_bytes() const { return p_->free_after; }
 
 uint64_t Gpu::expert_cache_bytes() const { return p_->q.slab_bytes; }
+uint64_t Gpu::mtp_reserve_bytes() const { return p_->q.mtp_reserve; }
 void Gpu::set_layer_trace(std::vector<std::vector<float>>* t) { p_->trace = t; }
 void Gpu::set_moe_trace(std::vector<std::vector<float>>* t) { p_->moe_trace = t; }
 void Gpu::set_prefill_profile(std::vector<std::pair<std::string, double>>* t) { p_->pf_prof = t; }
@@ -792,13 +793,17 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
                 const std::string mp = q4e_mtp_path(m);
                 if (!mp.empty()) {
                     struct stat st{};
-                    if (::stat(mp.c_str(), &st) == 0) pf += uint64_t(st.st_size) + (192ull << 20);   // the file + its K/V and partials at 32k cells (~158 MiB)
+                    // the file's tensors, then the K/V and the scratch the load allocates: the same two terms the
+                    // built-in route books, so neither route can be the one that reserved too little
+                    if (::stat(mp.c_str(), &st) == 0)
+                        pf += uint64_t(st.st_size) + q4e_mtp_kv_bytes(m, n_ctx) + kQ4eMtpScratchBytes;
                 } else {
                     pf += q4e_mtp_builtin_bytes(m, n_ctx);
                 }
             }
             if (const char* m = std::getenv("LIMBO_Q4E_PF_MB")) pf = uint64_t(std::atoll(m)) << 20;
             vram_budget = vram_budget > pf ? vram_budget - pf : 0;
+            I.q.mtp_reserve = pf;   // the block the backend then loads is measured against this (gpu_backend.cu)
         }
         if (const char* g = std::getenv("LIMBO_Q4E_CACHE_GB")) vram_budget = uint64_t(std::atof(g) * 1e9);
         // The RAM tier: by default the complement of the VRAM slab, as far as the box can pin it (q4e_cache_open).

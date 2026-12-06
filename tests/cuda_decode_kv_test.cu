@@ -67,6 +67,15 @@ int main() {
         std::printf("     %s\n", err.c_str());
         return limbo::test::finish("cuda_decode_kv_test");
     }
+    // This suite is the rung-1 one: it drives the qwen35 window API (step_rows / read_logits_rows, which a qwen4exp
+    // model refuses) and its Q4 cache. What does apply to qwen4exp is asserted here and the run stops -- the q4e Q8 and
+    // window coverage is cuda_decode_q4e_rows_test's.
+    if (gpu->is_q4e()) {
+        CHECK(!gpu->set_kv_format(limbo::cuda::KvFormat::Q4, 0), "qwen4exp refuses a Q4 cache (f16 or Q8 only)");
+        CHECK(gpu->kv_format() != limbo::cuda::KvFormat::Q4, "the format is not Q4 after the refusal");
+        std::printf("SKIP cuda_decode_kv_test: qwen4exp's window is q4e_step_rows (run cuda_decode_q4e_rows_test)\n");
+        return limbo::test::finish("cuda_decode_kv_test");
+    }
     const size_t nv = static_cast<size_t>(gpu->n_vocab());
     constexpr int P = 60, W = 8;
     std::vector<int32_t> ids(P + W + 2);
@@ -90,7 +99,11 @@ int main() {
 
     const uint64_t f16_bytes = gpu->kv_cache_bytes();
     std::vector<float> ref, q8a;
-    CHECK(prefix() && run8(ref), "f16: prefix and 8 steps");
+    // A step that fails must be a FAIL, never a null vector indexed below: every fill is checked and the test stops.
+    if (!prefix() || !run8(ref)) {
+        CHECK(false, "f16: prefix and 8 steps");
+        return limbo::test::finish("cuda_decode_kv_test");
+    }
     CHECK(prefix() && gpu->set_kv_format(limbo::cuda::KvFormat::Q8, P), "the prefix is quantised into a Q8 cache (set_kv_format)");
     CHECK(gpu->kv_format() == limbo::cuda::KvFormat::Q8, "the format is Q8");
     const double ratio = double(gpu->kv_cache_bytes()) / double(f16_bytes);
@@ -122,7 +135,10 @@ int main() {
     std::printf("     cache bytes Q4 / f16 = %.3f\n", r4);
     CHECK(r4 > 0.27 && r4 < 0.29, "the Q4 cache is 28 percent of the f16 bytes");
     std::vector<float> q4a;
-    CHECK(prefix() && run8(q4a), "Q4: prefix and 8 steps");
+    if (!prefix() || !run8(q4a)) {
+        CHECK(false, "Q4: prefix and 8 steps");
+        return limbo::test::finish("cuda_decode_kv_test");
+    }
     double worst4 = 0, mean4 = 0;
     int agree4 = 0;
     for (int t = 0; t < W; ++t) {
@@ -135,12 +151,18 @@ int main() {
                 agree4, W);
     CHECK(worst4 <= 3.0 && agree4 >= W - 2, "Q4 cache: logits within 3.0 of the f16 cache's, top-1 equal in all but two steps");
     std::vector<float> seq4, win4(size_t(W) * nv);
-    CHECK(prefix() && run8(seq4), "Q4: prefix and 8 sequential steps");
+    if (!prefix() || !run8(seq4)) {
+        CHECK(false, "Q4: prefix and 8 sequential steps");
+        return limbo::test::finish("cuda_decode_kv_test");
+    }
     CHECK(prefix() && gpu->step_rows(ids.data() + P, W, P, true) && gpu->read_logits_rows(win4.data(), W), "Q4: prefix and an 8-row window");
     CHECK(std::memcmp(seq4.data(), win4.data(), seq4.size() * 4) == 0, "Q4: the window's logits equal 8 sequential steps bit for bit");
     std::vector<float> pf4;
     gpu->reset();
-    CHECK(gpu->prefill(ids.data(), P, 0, false) && run8(pf4), "Q4: the batched prefill of the prefix and 8 steps");
+    if (!gpu->prefill(ids.data(), P, 0, false) || !run8(pf4)) {
+        CHECK(false, "Q4: the batched prefill of the prefix and 8 steps");
+        return limbo::test::finish("cuda_decode_kv_test");
+    }
     double worst_pf = 0;
     int agree_pf = 0;
     for (int t = 0; t < W; ++t) {

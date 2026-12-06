@@ -136,10 +136,17 @@ int main() {
     const uint64_t s_bytes = uint64_t(geo.ssm_dt_rank) * uint64_t(geo.ssm_state) * uint64_t(geo.ssm_state) * 4;
     const uint64_t qkv_w = uint64_t(2 * geo.ssm_groups + geo.ssm_dt_rank) * uint64_t(geo.ssm_state);
     const uint64_t hist_bytes = uint64_t(geo.ssm_conv - 1) * qkv_w * 4;
+    // A qwen4exp model carries one more recurrent buffer: the PLE chain's conv history, (kernel - 1) x ngram rows of
+    // hc x n_embd floats. It is in the snapshot for the same reason S is -- the next token's window reads it -- and it
+    // is one buffer, not one per layer.
+    const uint64_t ple_bytes = (g.is_q4e() && geo.ple_conv_kernel > 0)
+                                   ? uint64_t(geo.ple_conv_kernel - 1) * uint64_t(geo.ple_ngram) * uint64_t(geo.hc_count) *
+                                         uint64_t(geo.n_embd) * 4
+                                   : 0;
     char size_what[128];
-    std::snprintf(size_what, sizeof size_what, "a snapshot is %llu x (%llu + %llu) bytes", (unsigned long long)n_gdn,
-                  (unsigned long long)s_bytes, (unsigned long long)hist_bytes);
-    CHECK(n_gdn > 0 && sb == n_gdn * (up(s_bytes) + up(hist_bytes)), size_what);
+    std::snprintf(size_what, sizeof size_what, "a snapshot is %llu x (%llu + %llu) + %llu bytes", (unsigned long long)n_gdn,
+                  (unsigned long long)s_bytes, (unsigned long long)hist_bytes, (unsigned long long)ple_bytes);
+    CHECK(n_gdn > 0 && sb == n_gdn * (up(s_bytes) + up(hist_bytes)) + up(ple_bytes), size_what);
     std::printf("     one snapshot: %llu bytes (%.2f MiB)\n", (unsigned long long)sb, double(sb) / 1048576.0);
     CHECK(g.set_snapshot_slots(3) == 3 && g.snapshot_slots() == 3, "three snapshot slots allocate");
     std::printf("     3 slots: %.1f MiB of VRAM (state_vram_bytes %llu)\n", 3.0 * double(sb) / 1048576.0, (unsigned long long)g.state_vram_bytes());
@@ -171,9 +178,17 @@ int main() {
     for (int from : {P1, P2}) {
         Trace dirty, t;
         const int slot = from == P1 ? 0 : 1;
-        ok = g.restore(slot) && g.prefill(B.data() + from, N - from, from, false);  // the other branch, prompt part
+        // The state itself, bit for bit, before the branch diverges. This is what a restore promises, and unlike the
+        // logits it does not depend on which engine computed an expert: a qwen4exp model picks between its resident
+        // cache and the CPU lane on a timing deadline, so two runs of the same tokens differ by ~10 logits with no
+        // snapshot involved (the [info] lines below measure exactly that). Without this the PLE chain's conv history
+        // and token window -- recurrent state, restored by nothing before 2026-12-06 -- could not be told from noise.
+        ok = g.restore(slot);
+        const uint64_t h_snap = g.state_hash();   // what the snapshot at `from` holds
+        ok = ok && g.prefill(B.data() + from, N - from, from, false);  // the other branch, prompt part
         for (int i = 0; ok && i < STEPS; ++i) ok = g.step(B[static_cast<size_t>(N + i)], N + i, i == STEPS - 1);  // and decode steps
         CHECK(ok, "2. a different branch runs over the same positions");
+        CHECK(h_snap != 0 && g.state_hash() != h_snap, "2. the other branch moved the recurrent state (the check can fail)");
         if (from == P1) {  // the control: without the restore the same re-prefill must NOT reproduce the run
             Trace c;
             const bool cok = g.prefill(A.data() + P1, P2 - P1, P1, false) && finish_run(g, A, P2, N, STEPS, &c);
@@ -183,6 +198,7 @@ int main() {
         }
         // rewind: restore(from), then the uninterrupted run's own tokens from `from` on, in the same chunks
         ok = g.restore(slot);
+        CHECK(ok && g.state_hash() == h_snap, "2. restore puts the whole recurrent state back, bit for bit (S, conv history, the PLE chain's history and token window)");
         if (ok && from == P1) ok = g.prefill(A.data() + P1, P2 - P1, P1, false) && finish_run(g, A, P2, N, STEPS, &t);
         else if (ok) ok = finish_run(g, A, P2, N, STEPS, &t);
         double w = 0;

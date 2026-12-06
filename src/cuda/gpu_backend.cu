@@ -212,6 +212,12 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
             b->load_mtp();
             cudaMemGetInfo(&f1, &tb);
             b->mtp_bytes_ = f0 > f1 ? uint64_t(f0 - f1) : 0;
+            // The block against the room open() booked for it: the reserve is a prediction from the load's own
+            // allocation list (the tensors + q4e_mtp_kv_bytes + kQ4eMtpScratchBytes), so a block that came out
+            // bigger than it is the measurement that falsifies the number, and the one to raise it on.
+            if (const uint64_t want = g.mtp_reserve_bytes(); want && b->mtp_bytes_ > want)
+                std::fprintf(stderr, "q4e MTP: the block took %.0f MiB against the %.0f MiB reserved for it\n",
+                             double(b->mtp_bytes_) / 1048576.0, double(want) / 1048576.0);
         }
         if (use_df && !with_df) b->df_note_ = "it did not fit beside the slots (" + vlog::thou(static_cast<long long>(df_b(1) >> 20)) + " MiB with one context)";
         if (with_df) {

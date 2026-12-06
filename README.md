@@ -1,6 +1,6 @@
 # LIMBO
 
-**BY ITERFORM**
+**BY ITERFORM ƨdɒ⅃**
 
 ### Native inference infrastructure. Architected from the Maze. Serving its evolution.
 

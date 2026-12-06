@@ -77,12 +77,20 @@ struct Geometry {
     // The sparse-attention indexer: heads, key width, and the number of cells a query attends to.
     int indexer_heads = 0, indexer_dim = 0, indexer_top_k = 0;
     std::vector<int> compress_ratios;   // per layer; non-zero on the sparse-attention layers
+    // The layers the file gives the compressed-KV path (attention.kv_source_layers), the subset of them
+    // whose compressor carries a gate (compress_ratios[l] > 1 -- layer 20 has 1 and no gate), and the
+    // layers it gives the sparse-attention indexer (attention.indexer.source_layers). Each is a declared
+    // subset of the range, not a union of structural classes, so the role assertion reads them from here.
+    std::vector<int> kv_source_l, compressor_gate_l, indexer_l;
     // PLE as an n-gram hash table (qwen4exp): n-gram size, heads per n-gram, conv kernel, the id that resets the
     // window, and the per-position multipliers and per-head row ranges of the hash.
     int ple_ngram = 0, ple_heads_per_ngram = 0, ple_conv_kernel = 0;
     int64_t ple_eos = -1;
     std::vector<uint64_t> ple_multipliers, ple_head_offsets, ple_head_vocab;
     double expert_weights_scale = 0;   // 0 = unset (no scaling)
+    // expert_gating_func: how the router turns logits into expert weights -- 1 softmax (the qwen family),
+    // 2 sigmoid (hy_v3), 4 sqrt(softplus) (deepseek41). The file's own key, not the architecture's name.
+    int expert_gating_func = 0;
 
     // The looped core (inkling2_loop): layers loop_start..loop_end are run loop_count times, each pass
     // gated by the rank-`loop_gate_rank` controllers the layers carry. loop_count 0 = the file does not loop.

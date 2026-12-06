@@ -1410,8 +1410,8 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
                 finish = "length";
                 break;
             }
-            yield_();
-            if (aborted || conn.peer_gone()) {
+            // Same client-liveness check as prefill: yield, notice a client that left, and keep the stream alive.
+            if (!client_ok()) {
                 aborted = true;
                 break;
             }

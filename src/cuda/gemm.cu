@@ -123,6 +123,23 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
 }
+
+// The same 16-byte window copy, bounded: `avail` is how many of the 16 bytes exist at src, and the rest of the slot is
+// zeroed. The weight window of the fragment kernels is a whole number of 16-byte chunks and a row ends inside it, so
+// for the LAST row of a matrix the unbounded form reads up to 18 bytes past the end of the weight allocation (every
+// other row's tail is the next row's first bytes, inside the allocation). Nothing is decoded from those bytes: the
+// kernels read only the super-block's own SBB bytes out of the window.
+__device__ __forceinline__ void cp_async16_bounded(void* dst, const void* src, int avail) {
+    if (avail >= 16) {
+        cp_async16(dst, src);
+        return;
+    }
+    // cp.async's src-size form only takes 4, 8 or 16, so a short tail is written one byte at a time (at most one chunk
+    // a row, one row a block: the cost is not measurable) and every read stays inside the bytes that exist
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    for (int i = 0; i < 16; ++i) d[i] = i < avail ? s[i] : 0;
+}
 __device__ __forceinline__ void cp_async_commit() {
 #if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::);
@@ -303,19 +320,16 @@ __global__ void __launch_bounds__(256 / MT) moe_kernel(const Args a) {
     __syncthreads();
 
     // smem row r of this block -> (weights, global row): warp w owns r in [16 MT w, 16 MT (w + 1)), m-tile j = (r >> 4) & 1 - gate/up: the odd m-tiles are up rows
-    auto row_ptr = [&](int r, int sb) -> const uint8_t* {
-        const uint8_t* wb;
-        int grow;
-        if constexpr (MODE == kGateUp) {
-            wb = ((r >> 4) & 1) ? wb1 : wb0;
-            grow = n0 + (r >> 5) * 16 + (r & 15);
-        } else {
-            wb = wb0;
-            grow = n0 + r;
-        }
-        if (grow >= a.n_out) grow = a.n_out - 1;
-        return wb + static_cast<uint64_t>(grow) * a.row_bytes + static_cast<uint64_t>(sb) * SBB;
+    auto grow_of = [&](int r) -> int {
+        const int grow = MODE == kGateUp ? n0 + (r >> 5) * 16 + (r & 15) : n0 + r;
+        return grow >= a.n_out ? a.n_out - 1 : grow;
     };
+    auto row_base = [&](int r) -> const uint8_t* {   // the row's first byte
+        const uint8_t* wb = wb0;
+        if constexpr (MODE == kGateUp) wb = ((r >> 4) & 1) ? wb1 : wb0;
+        return wb + static_cast<uint64_t>(grow_of(r)) * a.row_bytes;
+    };
+    auto row_ptr = [&](int r, int sb) -> const uint8_t* { return row_base(r) + static_cast<uint64_t>(sb) * SBB; };
 
     auto issue = [&](int st, int buf) {
         uint8_t* raw = smem + buf * kBufBytes;
@@ -325,7 +339,10 @@ __global__ void __launch_bounds__(256 / MT) moe_kernel(const Args a) {
             const int r = c / RC, ch = c % RC;
             const uint8_t* p = row_ptr(r, st);
             const uint8_t* win = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(15));
-            cp_async16(raw + r * RP + ch * 16, win + ch * 16);
+            const uint8_t* src = win + ch * 16;
+            // the last row of the matrix: the row's end is the end of the allocation, so this copy is bounded there
+            const int avail = grow_of(r) + 1 == a.n_out ? static_cast<int>(row_base(r) + a.row_bytes - src) : 16;
+            cp_async16_bounded(raw + r * RP + ch * 16, src, avail);
         }
         for (int c = tid; c < NT * BM * 16; c += NTH) {
             const int t = c / (BM * 16), rem = c % (BM * 16);
@@ -634,6 +651,7 @@ __global__ void __launch_bounds__(256, 1) dense_kernel(const Args a) {
     }
     const uint8_t* wsrc[WCH];
     int wdst[WCH];
+    const uint8_t* wend[WCH];   // the row's end for the matrix's last row, nullptr for every other row
 #pragma unroll
     for (int k = 0; k < WCH; ++k) {
         const int c = tid + 256 * k, r = c / RC, ch = c % RC;
@@ -641,6 +659,7 @@ __global__ void __launch_bounds__(256, 1) dense_kernel(const Args a) {
         if (grow >= a.n_out) grow = a.n_out - 1;
         wsrc[k] = wb0 + static_cast<uint64_t>(grow) * a.row_bytes + ch * 16;
         wdst[k] = r * RP + ch * 16;
+        wend[k] = grow + 1 == a.n_out ? wb0 + static_cast<uint64_t>(grow + 1) * a.row_bytes : nullptr;
     }
 
     auto issue_w = [&](int sb, int wbuf) {
@@ -649,7 +668,8 @@ __global__ void __launch_bounds__(256, 1) dense_kernel(const Args a) {
         for (int k = 0; k < WCH; ++k) {
             if (256 * k + tid < 128 * RC) {   // the row's window starts at the 16-byte floor of its super-block
                 const uint8_t* p = wsrc[k] + static_cast<uint64_t>(sb) * SBB;
-                cp_async16(raw + wdst[k], reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(15)));
+                const uint8_t* src = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(15));
+                cp_async16_bounded(raw + wdst[k], src, wend[k] ? static_cast<int>(wend[k] - src) : 16);
             }
         }
     };
@@ -1244,7 +1264,10 @@ void frag_release(cudaStream_t s) {
 
 namespace {
 bool frag_scratch(uint32_t type, int n_in, cudaStream_t s, FragScratch* out) {
-    if (g_frag_on <= 0 || n_in % 256 != 0 || n_in > kFragMaxIn || !g_t2s) return false;
+    // n_in <= 0 is not a shape the window has: frag_cols derives its slice count from n_in / 256 and that count is a
+    // divisor, and a zero length would also launch a zero-sized grid. Every caller in gemv.cu checks its operands
+    // before it gets here; this is the second lock, so the fragment path can never be the one that divides by zero.
+    if (g_frag_on <= 0 || n_in <= 0 || n_in % 256 != 0 || n_in > kFragMaxIn || !g_t2s) return false;
     if (!frag_type(type)) return false;
     std::lock_guard<std::mutex> lk(g_frag_mu);
     for (const FragScratch& e : g_frag)   // (the legacy default stream is a null handle: found or not is its own answer)
@@ -1261,14 +1284,14 @@ bool frag_takes(uint32_t type, int n_in, cudaStream_t s) { return frag_scratch(t
 bool frag_swiglu(uint32_t type, const void* W, const float* g, const float* u, float* y, int n_out, int n_in, bool accumulate,
                  cudaStream_t s) {
     FragScratch f;
-    if (!frag_scratch(type, n_in, s, &f)) return false;
+    if (n_out <= 0 || !frag_scratch(type, n_in, s, &f)) return false;
     ops::swiglu(g, u, f.h, n_in, s);   // the T-row pass's own h kernel
     return frag_cols(type, W, f.h, n_in, y, n_out, n_out, n_in, 1, accumulate, s);
 }
 
 bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
                bool accumulate, cudaStream_t s) {
-    if (C < 1 || C > kFragMaxCols || n_out <= 0) return false;
+    if (C < 1 || C > kFragMaxCols || n_out <= 0 || n_in <= 0) return false;
     FragScratch f;
     if (!frag_scratch(type, n_in, s, &f)) return false;
     const int nt = g_frag_nt;
@@ -1278,6 +1301,7 @@ bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float
     a.xsum = xsum;
     // from the shape alone, never from C: a column's sums are the same in every window
     const int rb = (n_out + kBN - 1) / kBN, nst = n_in / 256;
+    // nst >= 1 here: frag_scratch admits n_in > 0 and n_in % 256 == 0, so the divisor below is never zero
     int S = std::max(1, std::min(nst / 4, (g_frag_blocks + rb - 1) / rb));
     S = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(S, static_cast<int64_t>(kFragPart / (size_t(kFragMaxCols) * n_out)))));
     S = (nst + (nst + S - 1) / S - 1) / ((nst + S - 1) / S);   // no empty slices
