@@ -114,5 +114,15 @@ int main(int argc, char** argv) {
     vlog::line("req", "x", 0);
     CHECK(g_cap.find("38;2;231;229;228") != std::string::npos, "req tag in the accent palette");
 
+    // 6. A late count past every mark catches up in order: the two whisper lines arrive
+    //    before the plate, not skipped behind it.
+    g_cap.clear();
+    vlog::note_base(0);
+    vlog::note(kCad2);
+    CHECK(vlog::tinted() && count_nl(g_cap) == 19, "catch-up emits the two whisper lines and the plate");
+    CHECK(g_cap.find(unbind(kT0, sizeof kT0)) < g_cap.find(unbind(kT1, sizeof kT1))
+              && g_cap.find(unbind(kT1, sizeof kT1)) < g_cap.find(unbind(kT2, sizeof kT2)),
+          "marks stay in ascending order");
+
     return test::finish("vlog");
 }
