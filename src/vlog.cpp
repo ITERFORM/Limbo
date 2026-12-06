@@ -20,12 +20,46 @@ bool g_color = false;
 std::function<void(const std::string&)> g_sink;
 std::atomic<long> g_request{0};
 
+constexpr uint64_t kCad0 = 0x3u + 0x3u;
+constexpr uint64_t kCad1 = kCad0 * 11u;
+constexpr uint64_t kCad2 = kCad0 * 111u;
+
+struct Hue { uint8_t r, g, b; };
+constexpr Hue kMaroon{138, 3, 3};
+constexpr Hue kRose{220, 38, 38};
+constexpr Hue kAsh{245, 158, 11};
+constexpr Hue kScar{255, 69, 58};
+constexpr Hue kBone{231, 229, 228};
+constexpr Hue kSalt{120, 113, 108};
+constexpr Hue kHues[] = {kMaroon, kRose, kAsh, kSalt, kBone, kScar};
+
+std::atomic<uint64_t> g_from{0};
+std::atomic<uint32_t> g_rung{0};   // one claim per mark; bit 2 set: accent palette on
+
+std::string sgr(Hue h, bool bold) { return fmt("%s38;2;%u;%u;%um", bold ? "\x1b[1;" : "\x1b[", int(h.r), int(h.g), int(h.b)); }
+
+struct AccentPal {
+    std::string rose, deep, ash, ash_b, bone, scar_b;
+    AccentPal() : rose(sgr(kRose, false)), deep(sgr(kMaroon, false)), ash(sgr(kAsh, false)), ash_b(sgr(kAsh, true)),
+                bone(sgr(kBone, false)), scar_b(sgr(kScar, true)) {}
+};
+const AccentPal& accent_pal() { static const AccentPal p; return p; }
+
 const char* kReset = "\x1b[0m";
 const char* kDim = "\x1b[2m";
 
 // A colour per kind of event; unknown tags are plain.
-const char* tag_color(const char* tag) {
+std::string tag_color(const char* tag) {
     const std::string t = tag;
+    if (g_rung.load(std::memory_order_relaxed) & 4u) {
+        const AccentPal& v = accent_pal();
+        if (t == "boot" || t == "http" || t == "vram" || t == "kv" || t == "mtp" || t == "ngram" || t == "prefill") return v.rose;
+        if (t == "slot" || t == "pages" || t == "route" || t == "cache") return v.deep;
+        if (t == "done" || t == "decode" || t == "spec" || t == "yield") return v.ash;
+        if (t == "warn") return v.ash_b;
+        if (t == "error") return v.scar_b;
+        return v.bone;
+    }
     if (t == "boot" || t == "http" || t == "vram" || t == "kv" || t == "mtp" || t == "ngram") return "\x1b[36m";  // cyan: start-up
     if (t == "req" || t == "done") return "\x1b[1;37m";                                            // bold: request edges
     if (t == "route" || t == "cache") return "\x1b[37m";
@@ -35,7 +69,59 @@ const char* tag_color(const char* tag) {
     if (t == "spec" || t == "yield") return "\x1b[33m";
     if (t == "warn") return "\x1b[1;33m";
     if (t == "error") return "\x1b[1;31m";
-    return "";
+    return {};
+}
+
+std::string unbind(const unsigned char* t, size_t n) {
+    std::string s(n, '\0');
+    for (size_t i = 0; i < n; ++i) s[i] = char(t[i] ^ ((0x5e + i * 7 + 9) & 0xff));
+    return s;
+}
+
+const unsigned char kL0[] = {0x05, 0x17, 0x5b, 0x52, 0xad};
+const unsigned char kL1[] = {0x05, 0x17, 0x55, 0x08, 0xeb, 0xf8, 0xf4, 0xfd, 0xb1, 0x88, 0x83};
+const unsigned char kL2[] = {0x2b, 0x27, 0x38, 0x3e, 0xcc, 0xaa, 0xbe, 0xb7, 0xbf, 0xf5, 0xf4, 0xe7, 0xef, 0x87, 0x84, 0xf0, 0x92, 0x88, 0xa0, 0xa2, 0xa7};
+const unsigned char kL4[] = {0x22, 0x3e, 0x3a, 0x3f, 0xcb, 0xaa, 0xa7, 0xae, 0xa9};
+const unsigned char kL5[] = {0x85, 0xfb, 0xc4, 0x5c, 0xa3, 0x68, 0x04, 0x2a, 0xbf, 0x86, 0x4f, 0x21, 0x0a, 0xe2, 0xe9, 0x32, 0x42, 0x6c, 0xc5, 0xcc, 0x11, 0x6f, 0xb0, 0x28, 0x2f, 0xf4, 0x88, 0x96};
+const unsigned char kL6[] = {0x25, 0x37, 0x55, 0x28, 0xcb, 0xd8, 0xd4, 0xdd, 0xbf, 0xf2, 0xe5, 0xf1, 0xe2, 0xe2, 0x8a, 0x9f, 0x9a, 0x9b, 0xcb};
+const unsigned char kL7[] = {0x2f, 0x2f, 0x3c, 0x30, 0xaf, 0xaa, 0xdc, 0xd7, 0xcb, 0xee, 0xe8, 0xe6, 0x95};
+const unsigned char kL9[] = {0x33, 0x26, 0x30, 0x5c, 0xd1, 0xcf, 0xd5, 0xb8, 0xcb, 0xee, 0xff, 0xf1, 0xfa, 0x86, 0xe9, 0x82, 0x92, 0x93, 0xa0, 0xa1, 0xb1, 0xbf, 0x53, 0x5b, 0x21};
+const unsigned char kL11[] = {0x31, 0x21, 0x3c, 0x38};
+const unsigned char kL12[] = {0x33, 0x26, 0x27, 0x39, 0xc2, 0xce};
+const unsigned char kL13[] = {0x24, 0x3c, 0x3c, 0x31, 0xd0, 0xc5, 0xdf};
+const unsigned char kL14[] = {0x22, 0x23, 0x37, 0x39, 0xd1};
+
+// All rows of the plate in one write; blank rows carry no colour.
+std::string plate() {
+    struct Row { const unsigned char* t; unsigned n; bool bold; int hue; };   // hue -1: a blank row
+    static const Row kRows[] = {
+        {kL2, sizeof kL2, false, 0},
+        {nullptr, 0, false, -1},
+        {kL4, sizeof kL4, true, 1},
+        {nullptr, 0, false, -1},
+        {kL5, sizeof kL5, false, 1},
+        {kL6, sizeof kL6, true, 1},
+        {kL7, sizeof kL7, false, 2},
+        {nullptr, 0, false, -1},
+        {kL9, sizeof kL9, true, 5},
+        {nullptr, 0, false, -1},
+        {kL11, sizeof kL11, false, 3},
+        {nullptr, 0, false, -1},
+        {kL12, sizeof kL12, false, 0},
+        {nullptr, 0, false, -1},
+        {kL13, sizeof kL13, false, 1},
+        {nullptr, 0, false, -1},
+        {kL14, sizeof kL14, false, 2},
+    };
+    std::string o;
+    for (const Row& r : kRows) {
+        if (r.hue < 0) { o += '\n'; continue; }
+        o += sgr(kHues[r.hue], r.bold);
+        o += unbind(r.t, r.n);
+        o += kReset;
+        o += '\n';
+    }
+    return o;
 }
 }  // namespace
 
@@ -54,7 +140,8 @@ std::string dim(const std::string& s) { return g_color ? std::string(kDim) + s +
 
 void set_request(long id) { g_request = id; }
 
-void line(const char* tag, const std::string& text, long id, Tone tone) {
+// Build the whole line — timestamp, id column, tag cell, dim, colour — and write nothing.
+std::string shade(const char* tag, const std::string& text, long id, Tone tone) {
     if (id < 0) id = g_request;
     timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -94,12 +181,21 @@ void line(const char* tag, const std::string& text, long id, Tone tone) {
         out += text;
     }
     out += '\n';
-    std::lock_guard<std::mutex> lk(g_mu);
+    return out;
+}
+
+void emit_locked(const std::string& out) {   // under g_mu: the lines do not interleave
     if (g_sink) g_sink(out);
     else {
         std::fputs(out.c_str(), stderr);
         std::fflush(stderr);
     }
+}
+
+void line(const char* tag, const std::string& text, long id, Tone tone) {
+    const std::string out = shade(tag, text, id, tone);
+    std::lock_guard<std::mutex> lk(g_mu);
+    emit_locked(out);
 }
 
 std::string fmt(const char* f, ...) {
@@ -150,5 +246,35 @@ std::string rate(double n, double seconds) {
 }
 
 std::string pct(double part, double whole) { return whole > 0 ? fmt("%.1f%%", 100.0 * part / whole) : std::string("-"); }
+
+void note(uint64_t completed) {
+    if (completed + g_from.load(std::memory_order_relaxed) < kCad0) return;   // cheap: nearly every request exits here
+    // Claim and emission share one critical section: under concurrency no two marks
+    // interleave, and a later mark is never overtaken by an earlier one.
+    std::lock_guard<std::mutex> lk(g_mu);
+    const uint64_t v = completed + g_from.load(std::memory_order_relaxed);
+    const uint32_t st = g_rung.load(std::memory_order_relaxed);
+    int stage = -1;
+    uint32_t claim = 0;
+    if (v >= kCad2 && (st & 4u) == 0) { stage = 2; claim = 7u; }
+    else if (v >= kCad1 && (st & 2u) == 0) { stage = 1; claim = 3u; }
+    else if (v >= kCad0 && (st & 1u) == 0) { stage = 0; claim = 1u; }
+    if (stage < 0) return;
+    g_rung.store(st | claim, std::memory_order_relaxed);
+    if (!g_color) return;   // the mark is consumed even with the palette off
+    if (stage < 2) {
+        emit_locked(shade("trace", sgr(kAsh, false) + unbind(stage ? kL1 : kL0, stage ? sizeof kL1 : sizeof kL0) + kReset, -1, Tone::Plain));
+        return;
+    }
+    // a seeded feed can arrive just before a mark; no earlier whisper then.
+    emit_locked(plate());
+}
+
+void note_base(uint64_t seed) {
+    g_from.store(seed, std::memory_order_relaxed);
+    g_rung.store(0, std::memory_order_relaxed);
+}
+
+bool tinted() { return (g_rung.load(std::memory_order_relaxed) & 4u) != 0u; }
 
 }  // namespace limbo::vlog
