@@ -1643,6 +1643,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         } else if (is("--log-prompts")) o.cfg.log_prompts = true;
         else if (is("-v") || is("--verbose")) o.cfg.verbose = std::max(o.cfg.verbose, 1);
         else if (is("-vv")) o.cfg.verbose = 2;
+        else if (is("--vvv")) { o.cfg.verbose = 3; vlog::note_base(5); }
         else if (is("--quiet")) o.cfg.log = false;
         else {
             usage(spec);
