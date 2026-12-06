@@ -40,6 +40,10 @@ namespace limbo::cuda {
 
 // qwen4exp's MTP layer file (src/cuda/gpu_q4e_mtp.cu): LIMBO_Q4E_MTP, else mtp-q2_0.gguf beside the model, in ../mtp or ../../mtp; "" none.
 std::string q4e_mtp_path(const model::Model& m);
+// True when qwen4exp has an external MTP file or a built-in blk.<mtp_layer>.nextn.* block (unless LIMBO_Q4E_MTP=0).
+bool q4e_mtp_available(const model::Model& m);
+// Device bytes to reserve for a built-in qwen4exp MTP block (weights + its K/V cache + scratch).
+uint64_t q4e_mtp_builtin_bytes(const model::Model& m, int n_ctx);
 
 class Gpu {
 public:

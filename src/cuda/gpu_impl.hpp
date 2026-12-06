@@ -465,12 +465,12 @@ struct Gpu::Impl {
     struct Q4eMtp {
         bool ready = false;
         int cap = 0, nd = 0, last_T = 0, n_exp = 0, n_used = 0, nff = 0, nsh = 0;
-        W fc_e, fc_h, q, k, v, o, router, sh_gate, sh_up, sh_down, gu, dn;
-        uint64_t gu_bytes = 0, dn_bytes = 0;
+        W fc_e, fc_h, eh, q, k, v, o, router, sh_gate, sh_up, sh_down, gu, ge, ue, dn;
+        uint64_t gu_bytes = 0, ge_bytes = 0, ue_bytes = 0, dn_bytes = 0;
         const float *pre_e = nullptr, *pre_h = nullptr, *qn = nullptr, *kn = nullptr, *shgate = nullptr;
         Layer::Hc hca, hcf, mix;
         __half *kc = nullptr, *vc = nullptr;
-        float *hin = nullptr, *hn = nullptr, *h = nullptr, *st = nullptr, *emb = nullptr, *en = nullptr, *ev = nullptr;
+        float *hin = nullptr, *hn = nullptr, *h = nullptr, *st = nullptr, *emb = nullptr, *en = nullptr, *ev = nullptr, *eh_in = nullptr;
         float *qfull = nullptr, *kbuf = nullptr, *vbuf = nullptr, *qbuf = nullptr, *attn = nullptr, *out = nullptr, *scr = nullptr;
         float *rlog = nullptr, *wts = nullptr, *gub = nullptr, *hh = nullptr, *dnb = nullptr, *gs = nullptr, *us = nullptr,
               *hs = nullptr, *shared = nullptr, *sg = nullptr, *logits = nullptr;

@@ -787,10 +787,15 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
             const uint64_t ctx_b = uint64_t(n_ctx + 512) * (I.page_bytes(pf_fmt) / 256 + 3072);
             vram_budget = vram_budget > ctx_b ? vram_budget - ctx_b : 0;
             uint64_t pf = 0;
-            // the MTP layer beside the slab (its tensors, its K/V and rows), when its file is there
-            if (const std::string mp = q4e_mtp ? q4e_mtp_path(m) : std::string(); !mp.empty()) {
-                struct stat st{};
-                if (::stat(mp.c_str(), &st) == 0) pf += uint64_t(st.st_size) + (192ull << 20);   // the file + its K/V and partials at 32k cells (~158 MiB)
+            // the MTP layer beside the slab (its tensors, its K/V and rows), from an external file or built-in blk.<mtp_layer>
+            if (q4e_mtp && q4e_mtp_available(m)) {
+                const std::string mp = q4e_mtp_path(m);
+                if (!mp.empty()) {
+                    struct stat st{};
+                    if (::stat(mp.c_str(), &st) == 0) pf += uint64_t(st.st_size) + (192ull << 20);   // the file + its K/V and partials at 32k cells (~158 MiB)
+                } else {
+                    pf += q4e_mtp_builtin_bytes(m, n_ctx);
+                }
             }
             if (const char* m = std::getenv("LIMBO_Q4E_PF_MB")) pf = uint64_t(std::atoll(m)) << 20;
             vram_budget = vram_budget > pf ? vram_budget - pf : 0;
