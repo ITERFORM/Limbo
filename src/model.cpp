@@ -241,6 +241,7 @@ bool Model::build(std::string* err) {
     geo_.ple_conv_kernel = meta_int(primary, a, "ple.conv_kernel", 0);
     geo_.ple_eos = meta_int(primary, a, "ple.eos_token_id", -1);
     geo_.expert_weights_scale = meta_float(primary, a, "expert_weights_scale", 0);
+    geo_.expert_gating_func = meta_int(primary, a, "expert_gating_func", 0);
     {
         const std::vector<int32_t> cr = primary.get_i32_array(a + ".attention.compress_ratios");
         geo_.compress_ratios.assign(cr.begin(), cr.end());
@@ -253,6 +254,18 @@ bool Model::build(std::string* err) {
         u64s("ple.layer_multipliers", &geo_.ple_multipliers);
         u64s("ple.head_offsets", &geo_.ple_head_offsets);
         u64s("ple.head_vocab_sizes", &geo_.ple_head_vocab);
+    }
+    {
+        // The compressed-KV path and the sparse-attention indexer are per-layer facts the file declares as
+        // layer lists (deepseek41: kv_source_layers [2,8,14,20], indexer.source_layers [2,8,14,20,24,28,32,36]).
+        // The compressor gate sits on those compressed-KV layers whose ratio is above 1.
+        for (int32_t l : primary.get_i32_array(a + ".attention.kv_source_layers"))
+            if (l >= 0 && l < geo_.n_layer) geo_.kv_source_l.push_back(int(l));
+        for (int32_t l : primary.get_i32_array(a + ".attention.indexer.source_layers"))
+            if (l >= 0 && l < geo_.n_layer) geo_.indexer_l.push_back(int(l));
+        for (int l : geo_.kv_source_l)
+            if (size_t(l) < geo_.compress_ratios.size() && geo_.compress_ratios[size_t(l)] > 1)
+                geo_.compressor_gate_l.push_back(l);
     }
 
     if (geo_.n_layer <= 0 || geo_.n_embd <= 0) {
@@ -329,7 +342,8 @@ bool Model::build(std::string* err) {
     geo_.has_ple = by_role_.count({-1, "per_layer_token_embd.weight"}) > 0 ||
                    by_role_.count({geo_.mtp_layer >= 0 ? 1 : -1, "ple_key.weight"}) > 0 ||
                    by_role_.count({1, "ple_key.weight"}) > 0;
-    geo_.has_hyper = by_role_.count({-1, "output_hc_up.weight"}) > 0;
+    geo_.has_hyper = by_role_.count({-1, "output_hc_up.weight"}) > 0 ||
+                     has_meta(primary, a, "hyper_connection.count");
     geo_.has_indexer = has_meta(primary, a, "attention.indexer.top_k");
     if (const gguf::Tensor* t = tensor(-1, "token_embd.weight")) geo_.n_vocab = int(t->ne[1]);
     geo_.n_vocab_unpadded = meta_int(primary, a, "vocab_size_unpadded", 0);
@@ -357,6 +371,7 @@ bool Model::build(std::string* err) {
         // file without them (gemma) is all attention, whether it ships q, k and v or one fused qkv.
         const bool gdn_file = geo_.ssm_inner > 0;
         const bool full = by_role_.count({l, "attn_q.weight"}) > 0 ||
+                          by_role_.count({l, "attn_q_a.weight"}) > 0 ||   // deepseek41: the MLA query path
                           (!gdn_file && by_role_.count({l, "attn_qkv.weight"}) > 0);
         const bool linear = gdn_file && by_role_.count({l, "attn_qkv.weight"}) > 0;
         if (full == linear) {
@@ -388,8 +403,16 @@ bool Model::build(std::string* err) {
         if (l == geo_.mtp_layer) return 2;
         return std::find(linear_layers_.begin(), linear_layers_.end(), l) != linear_layers_.end() ? 1 : 0;
     };
+    // The FFN kind is part of the structure as well: a layer's feed-forward is either the dense one
+    // (ffn_gate.weight) or the routed one (ffn_gate_inp.weight beside the experts), and a file may mix the
+    // two -- Hy-MT3 (arch hy_v3, 48 layers) leads with one dense block and routes on the other 47, so its
+    // router bias covers every layer but the first and its ffn_gate covers only the first. That is the
+    // file's shape, not a role that needs excusing, so it goes into the class key.
+    auto dense_ffn = [&](int l) {
+        return by_role_.count({l, "ffn_gate.weight"}) > 0 && by_role_.count({l, "ffn_gate_exps.weight"}) == 0;
+    };
     auto class_of = [&](int l) {
-        return kind_of(l) * 4 + (geo_.is_swa(l) ? 2 : 0) + (geo_.has_own_kv(l) ? 1 : 0);
+        return kind_of(l) * 8 + (geo_.is_swa(l) ? 4 : 0) + (geo_.has_own_kv(l) ? 2 : 0) + (dense_ffn(l) ? 1 : 0);
     };
     std::map<std::string, std::vector<int>> role_layers;
     for (const auto& [key, t] : by_role_) {
@@ -416,7 +439,12 @@ bool Model::build(std::string* err) {
             (role == "attn_res_query.weight" && !geo_.attn_res_l.empty() && layers == geo_.attn_res_l) ||
             (role == "ffn_down_exps.scale" && !geo_.down_scale_l.empty() && layers == geo_.down_scale_l) ||
             (role == "ffn_gate_up_exps.scale" && !geo_.gate_up_scale_l.empty() && layers == geo_.gate_up_scale_l) ||
-            (role.rfind("loop_", 0) == 0 && !geo_.loop_l.empty() && layers == geo_.loop_l);
+            (role.rfind("loop_", 0) == 0 && !geo_.loop_l.empty() && layers == geo_.loop_l) ||
+            (role.rfind("attn_compressor_", 0) == 0 && !geo_.kv_source_l.empty() && layers == geo_.kv_source_l) ||
+            (role == "attn_compressor_gate.weight" && !geo_.compressor_gate_l.empty() &&
+             layers == geo_.compressor_gate_l) ||
+            (role.rfind("indexer.", 0) == 0 && !geo_.indexer_l.empty() && layers == geo_.indexer_l) ||
+            ((role == "indexer.attn_k.weight" || role == "indexer.k_norm.weight") && layers == geo_.kv_source_l);
         const bool ok2 = ok || declared_role;
         if (!ok2) {
             std::string which;

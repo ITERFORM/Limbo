@@ -107,6 +107,21 @@ if mode == "model":
     first = cand[0]
     m = shard.search(first)
     files = [first] if not m else [first[:m.start()] + "-%05d-of-%s.gguf" % (k, m.group(2)) for k in range(1, int(m.group(2)) + 1)]
+    if m:
+        # A split set can ship a shard under another name: the Engram tables of a DeepSeek-V4 build are the last shard
+        # of it, shipped as its own file and linked to the shard's name. Fetch only names the repo holds or a local
+        # file answers for, and never spend the download on a set with a gap in it.
+        absent = [f for f in files if f not in sizes and not have(f, True)]
+        if absent:
+            names = ", ".join(os.path.basename(f) for f in absent)
+            remedy = ("link the file to that name beside the other shards, or put it in LIMBO_MODEL_DIRS"
+                      if len(absent) == 1 and absent[0] == files[-1] else
+                      "the set is incomplete: %d of %d shards cannot be had" % (len(absent), len(files)))
+            if not os.environ.get("LIMBO_HF_PARTIAL"):
+                fail("%s: %s is neither in the repo nor local (%s)" % (repo, names, remedy))
+            print("limbo -hf: %s is neither in the repo nor local (%s); fetching the rest" % (names, remedy),
+                  file=sys.stderr)
+            files = [f for f in files if f not in absent]
     print(fetch(files, sizes)[0])
 elif mode == "file":
     print(fetch([arg], sizes)[0])

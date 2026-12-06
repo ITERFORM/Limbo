@@ -256,6 +256,13 @@ public:
     // at (the caller knows it; the engine does not track positions). False for a bad or never-written slot.
     bool restore(int slot);
 
+    // A hash of the recurrent state as it is now: every delta-net layer's S and conv history, and for a model whose
+    // recipe has a PLE chain (qwen4exp) that chain's conv history and token window, which are recurrent state too.
+    // The same value after a restore means the state is back bit for bit -- which the logits cannot say on a model
+    // whose expert engine choice varies run to run (qwen4exp picks between the resident cache and the CPU lane on a
+    // timing deadline), and the K/V is positional and deliberately not in it. 0 when the state could not be read.
+    uint64_t state_hash();
+
     // Slots: one conversation each (page table + recurrent state + graphs), switching is a pointer select with no copy. Slot 0
     // is the one open() allocated; set_slots(n) makes slots 1..n-1 exist (empty, as after reset()), stopping at the first
     // allocation that fails or would leave less than keep_free_bytes free, and returns how many exist. reset(), snapshot(),

@@ -715,6 +715,11 @@ struct Gpu::Impl {
     // slot keeps its own graphs. The table's host side is st.pool's, indexed by slot.
     struct Slot {
         std::vector<float*> S, hist;
+        // qwen4exp's PLE chain is recurrent state as much as S and hist are: the conv history the next token's window
+        // reads, and the token window the PLE rows are looked up with. phist points into this slot's own blob (the
+        // section after the layers), tok_hist is the host side of it. Both are null/empty for a model without a PLE.
+        float* phist = nullptr;
+        std::vector<int32_t> tok_hist;
         cudaGraphExec_t gexec[2] = {nullptr, nullptr};
         int warm[2] = {0, 0};
         cudaGraphExec_t rgx[40] = {};
@@ -727,6 +732,7 @@ struct Gpu::Impl {
         uint64_t snap_bytes = 0, slot_bytes = 0;
         std::vector<void*> snap;        // one block per checkpoint slot
         std::vector<char> filled;       // a checkpoint slot written by snapshot()
+        std::vector<std::vector<int32_t>> snap_tok;  // its token window (host): the PLE rows are read with it
         std::vector<Slot> slots;        // [s] holds slot s while it is not the live one; [0] exists from open()
         int cur = 0;
         State() = default;

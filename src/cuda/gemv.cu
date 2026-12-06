@@ -444,7 +444,29 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 __device__ __forceinline__ float silu_g(float x) { return x / (1.0f + expf(-x)); }
 
-template <uint32_t T>
+// Eight x values: one lane's share of a super-block. AX is the caller's promise that x is naturally aligned, which
+// every float4 read in this file needs; the other form reads the same eight floats one at a time, so a caller whose x
+// is not aligned still gets a product instead of a fault or a mis-fetched word (see gemv()'s scalar dispatch below).
+template <bool AX>
+__device__ __forceinline__ void load_x8(const float* p, float (&v)[8]) {
+    if constexpr (AX) {
+        const float4 x0 = __ldg(reinterpret_cast<const float4*>(p));
+        const float4 x1 = __ldg(reinterpret_cast<const float4*>(p) + 1);
+        v[0] = x0.x;
+        v[1] = x0.y;
+        v[2] = x0.z;
+        v[3] = x0.w;
+        v[4] = x1.x;
+        v[5] = x1.y;
+        v[6] = x1.z;
+        v[7] = x1.w;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = __ldg(p + i);
+    }
+}
+
+template <uint32_t T, bool AX = true>
 __global__ void __launch_bounds__(256) gemv_kernel(GemvArgs a) {
     if (a.ids && a.ids[blockIdx.y] < 0) return;   // a slot the caller left out (q4e: a lane miss)
     __shared__ float s_h[512];
@@ -478,37 +500,42 @@ __global__ void __launch_bounds__(256) gemv_kernel(GemvArgs a) {
     if (a.ids) W += static_cast<uint64_t>(a.ids[slot]) * a.expert_bytes;
     const uint8_t* wrow = W + static_cast<uint64_t>(row) * a.row_bytes;
 
+    // s_h (the swiglu form's input) is this kernel's own shared copy and is aligned by construction; a global x is
+    // read through load_x8, which is the only place the alignment promise AX is spent.
+    auto x8_at = [&](const float* p, float (&v)[8]) {
+        if (a.x2) {
+            const float4 x0 = reinterpret_cast<const float4*>(p)[0], x1 = reinterpret_cast<const float4*>(p)[1];
+            v[0] = x0.x;
+            v[1] = x0.y;
+            v[2] = x0.z;
+            v[3] = x0.w;
+            v[4] = x1.x;
+            v[5] = x1.y;
+            v[6] = x1.z;
+            v[7] = x1.w;
+        } else {
+            load_x8<AX>(p, v);
+        }
+    };
     float acc = 0.f, tail = 0.f;
 #pragma unroll 4
     for (int s = 0; s < a.n_sb; ++s) {
         float w[8];
         decode8<T>(wrow + static_cast<uint64_t>(s) * sb_bytes(T), lane, w, tb);
-        const float4* xv = reinterpret_cast<const float4*>(x + s * 256 + lane * 8);
-        const float4 x0 = a.x2 ? xv[0] : __ldg(xv), x1 = a.x2 ? xv[1] : __ldg(xv + 1);
-        acc += w[0] * x0.x;
-        acc += w[1] * x0.y;
-        acc += w[2] * x0.z;
-        acc += w[3] * x0.w;
-        acc += w[4] * x1.x;
-        acc += w[5] * x1.y;
-        acc += w[6] * x1.z;
-        acc += w[7] * x1.w;
+        float x8[8];
+        x8_at(x + s * 256 + lane * 8, x8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc += w[i] * x8[i];
     }
     // The row's partial super-block, fused here instead of a second launch (the x2 forms take whole
     // super-blocks only). It sums apart so the write reproduces the old main-then-tail association exactly.
     if (a.n_tail > 0 && lane * 8 < a.n_tail) {
         float w[8];
         decode8<T>(wrow + static_cast<uint64_t>(a.n_sb) * sb_bytes(T), lane, w, tb);
-        const float4* xv = reinterpret_cast<const float4*>(x + a.n_sb * 256 + lane * 8);
-        const float4 x0 = __ldg(xv), x1 = __ldg(xv + 1);
-        tail += w[0] * x0.x;
-        tail += w[1] * x0.y;
-        tail += w[2] * x0.z;
-        tail += w[3] * x0.w;
-        tail += w[4] * x1.x;
-        tail += w[5] * x1.y;
-        tail += w[6] * x1.z;
-        tail += w[7] * x1.w;
+        float x8[8];
+        x8_at(x + a.n_sb * 256 + lane * 8, x8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tail += w[i] * x8[i];
     }
     acc = warp_sum(acc);
     tail = warp_sum(tail);
@@ -531,8 +558,9 @@ __global__ void __launch_bounds__(256) gemv_kernel(GemvArgs a) {
 // A warp still owns a row, but instead of every lane fetching the scattered bytes its decode needs straight from global
 // memory (ten or so byte loads per super-block), the warp copies G super-blocks of its row into shared memory with 4-byte
 // cp.async (coalesced, NS chunks in flight) and decodes from there. decode8 and the accumulation order are unchanged, so every
-// result is bit-identical to gemv_kernel's. Needs an even number of super-blocks per row (every super-block size is even, so a
-// row then starts 4-byte aligned and a chunk is a whole number of words).
+// result is bit-identical to gemv_kernel's. A row may start at any word offset (a per-row woff absorbs it) and may end inside a
+// word: the copy moves whole words and absorbs leftover bytes one by one, so a partial final chunk never reads past a row's
+// last super-block (odd super-block counts included; the row's total byte size need not be a multiple of four).
 constexpr int kStageNS = 3;
 template <uint32_t T>
 __host__ __device__ constexpr int stage_g() { return sb_bytes(T) >= 176 ? 2 : 4; }
@@ -603,8 +631,11 @@ __global__ void __launch_bounds__(256) gemv_staged_kernel(GemvArgs a) {
                 // G * SB is a multiple of 4, so every chunk of the row starts at the row's own offset in its word
                 const uint8_t* src = wrow[r] + static_cast<uint64_t>(it) * G * SB - woff[r];
                 uint8_t* dst = s_w[warp][r][it % NS];
-                const int nw = (woff[r] + g * SB + 3) / 4;
+                // whole words for [chunk start, chunk end) plus the leftover bytes one at a time: rounding the
+                // count up to words instead reads up to 3 bytes past the end of a partial final chunk's row
+                const int v = woff[r] + g * SB, nw = v / 4, rem = v - 4 * nw;
                 for (int i = lane; i < nw; i += 32) cp_async4(dst + 4 * i, src + 4 * i);
+                if (rem && lane < rem) dst[4 * nw + lane] = src[4 * nw + lane];
             }
         }
         cp_async_commit();
@@ -971,12 +1002,15 @@ bool dispatch_cols(int C, const uint8_t* W, uint64_t rb, const float* x, int xs,
 
 bool g_tables_ready = false;
 
-// LIMBO_GEMV_STAGED=0 turns the staged kernel off (the direct kernel runs instead), 1 or unset leaves it on. Below sm_80 the staged
-// kernel's copy is a synchronous 4-byte load with nothing in flight during the decode: whether it still beats the direct kernel
-// there is a question for a pre-Ampere card, and this lets one be asked without a rebuild.
+// LIMBO_GEMV_STAGED=0 turns the staged kernel off (the direct kernel runs instead), 1 forces it on. Unset takes the default:
+// on only for sm_80 and up, where the copy is real cp.async. Below sm_80 "staged" is a synchronous 4-byte load with nothing
+// in flight during the decode and is not known to beat the direct kernel there (Limbo's floor is sm_61), so pre-Ampere cards
+// take the direct path unless asked otherwise -- device 0 is the one asked: cuda:: runs on a single GPU.
 bool g_staged = [] {
     const char* v = std::getenv("LIMBO_GEMV_STAGED");
-    return !(v && *v && std::atoi(v) == 0);
+    if (v && *v) return std::atoi(v) != 0;
+    int major = 0;
+    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && major >= 8;
 }();
 bool g_rows2 = true;
 bool g_xs = true;
@@ -994,11 +1028,12 @@ constexpr bool staged_type() {
 }
 
 template <uint32_t T>
-bool launch_gemv(const GemvArgs& a, int n_slots, int n_z, cudaStream_t s) {
+bool launch_gemv(const GemvArgs& a, int n_slots, int n_z, cudaStream_t s, bool ax = true) {
     if constexpr (staged_type<T>()) {
         // any super-block count and the grouped expert form too: a row that starts mid-word is copied from the word below
         // (G * SB is a multiple of 4, so only the row start can be misaligned, and super-blocks are an even size)
-        if (g_staged && !a.x2 && a.n_sb > 0 && (a.ids || n_slots == 1)) {
+        // (the staged kernel reads x as float4 too, so an unaligned x goes to the scalar direct kernel below)
+        if (ax && g_staged && !a.x2 && a.n_sb > 0 && (a.ids || n_slots == 1)) {
             if (g_rows2) {
                 const dim3 grid(static_cast<unsigned>((a.n_out + 15) / 16), static_cast<unsigned>(n_slots),
                                 static_cast<unsigned>(n_z));
@@ -1012,7 +1047,8 @@ bool launch_gemv(const GemvArgs& a, int n_slots, int n_z, cudaStream_t s) {
         }
     }
     const dim3 grid(static_cast<unsigned>((a.n_out + 7) / 8), static_cast<unsigned>(n_slots), static_cast<unsigned>(n_z));
-    gemv_kernel<T><<<grid, 256, 0, s>>>(a);
+    if (ax) gemv_kernel<T><<<grid, 256, 0, s>>>(a);
+    else gemv_kernel<T, false><<<grid, 256, 0, s>>>(a);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1091,29 +1127,29 @@ bool staged_cols(uint32_t type, const GemvArgs& a, int C, cudaStream_t s) {
     }
 }
 
-bool dispatch(uint32_t type, const GemvArgs& a, int n_slots, cudaStream_t s, int n_z = 1) {
+bool dispatch(uint32_t type, const GemvArgs& a, int n_slots, cudaStream_t s, int n_z = 1, bool ax = true) {
     switch (type) {
-        case kF32: return launch_gemv<kF32>(a, n_slots, n_z, s);
-        case kBF16: return launch_gemv<kBF16>(a, n_slots, n_z, s);
-        case kQ8_0: return launch_gemv<kQ8_0>(a, n_slots, n_z, s);
-        case kQ2_K: return launch_gemv<kQ2_K>(a, n_slots, n_z, s);
-        case kQ3_K: return launch_gemv<kQ3_K>(a, n_slots, n_z, s);
-        case kQ6_K: return launch_gemv<kQ6_K>(a, n_slots, n_z, s);
-        case kIQ2_S: return launch_gemv<kIQ2_S>(a, n_slots, n_z, s);
-        case kIQ3_S: return launch_gemv<kIQ3_S>(a, n_slots, n_z, s);
-        case kIQ4_XS: return launch_gemv<kIQ4_XS>(a, n_slots, n_z, s);
-        case kF16: return launch_gemv<kF16>(a, n_slots, n_z, s);
-        case kQ4_K: return launch_gemv<kQ4_K>(a, n_slots, n_z, s);
-        case kQ5_K: return launch_gemv<kQ5_K>(a, n_slots, n_z, s);
-        case kIQ2_XXS: return launch_gemv<kIQ2_XXS>(a, n_slots, n_z, s);
-        case kIQ2_XS: return launch_gemv<kIQ2_XS>(a, n_slots, n_z, s);
-        case kIQ3_XXS: return launch_gemv<kIQ3_XXS>(a, n_slots, n_z, s);
-        case kIQ1_S: return launch_gemv<kIQ1_S>(a, n_slots, n_z, s);
-        case kIQ1_M: return launch_gemv<kIQ1_M>(a, n_slots, n_z, s);
-        case kIQ4_NL: return launch_gemv<kIQ4_NL>(a, n_slots, n_z, s);
-        case kQ2_0: return launch_gemv<kQ2_0>(a, n_slots, n_z, s);
-        case kMXFP4: return launch_gemv<kMXFP4>(a, n_slots, n_z, s);
-        case kNVFP4: return launch_gemv<kNVFP4>(a, n_slots, n_z, s);
+        case kF32: return launch_gemv<kF32>(a, n_slots, n_z, s, ax);
+        case kBF16: return launch_gemv<kBF16>(a, n_slots, n_z, s, ax);
+        case kQ8_0: return launch_gemv<kQ8_0>(a, n_slots, n_z, s, ax);
+        case kQ2_K: return launch_gemv<kQ2_K>(a, n_slots, n_z, s, ax);
+        case kQ3_K: return launch_gemv<kQ3_K>(a, n_slots, n_z, s, ax);
+        case kQ6_K: return launch_gemv<kQ6_K>(a, n_slots, n_z, s, ax);
+        case kIQ2_S: return launch_gemv<kIQ2_S>(a, n_slots, n_z, s, ax);
+        case kIQ3_S: return launch_gemv<kIQ3_S>(a, n_slots, n_z, s, ax);
+        case kIQ4_XS: return launch_gemv<kIQ4_XS>(a, n_slots, n_z, s, ax);
+        case kF16: return launch_gemv<kF16>(a, n_slots, n_z, s, ax);
+        case kQ4_K: return launch_gemv<kQ4_K>(a, n_slots, n_z, s, ax);
+        case kQ5_K: return launch_gemv<kQ5_K>(a, n_slots, n_z, s, ax);
+        case kIQ2_XXS: return launch_gemv<kIQ2_XXS>(a, n_slots, n_z, s, ax);
+        case kIQ2_XS: return launch_gemv<kIQ2_XS>(a, n_slots, n_z, s, ax);
+        case kIQ3_XXS: return launch_gemv<kIQ3_XXS>(a, n_slots, n_z, s, ax);
+        case kIQ1_S: return launch_gemv<kIQ1_S>(a, n_slots, n_z, s, ax);
+        case kIQ1_M: return launch_gemv<kIQ1_M>(a, n_slots, n_z, s, ax);
+        case kIQ4_NL: return launch_gemv<kIQ4_NL>(a, n_slots, n_z, s, ax);
+        case kQ2_0: return launch_gemv<kQ2_0>(a, n_slots, n_z, s, ax);
+        case kMXFP4: return launch_gemv<kMXFP4>(a, n_slots, n_z, s, ax);
+        case kNVFP4: return launch_gemv<kNVFP4>(a, n_slots, n_z, s, ax);
         default: return false;
     }
 }
@@ -1121,6 +1157,22 @@ bool dispatch(uint32_t type, const GemvArgs& a, int n_slots, cudaStream_t s, int
 // The row stride is the file's own row bytes: for n_in a multiple of 256 this equals (n_in / 256) * sb_bytes,
 // and for a row with a tail (n_in % 256, qwen4exp's hc_up 320 and down projections 640) it carries the tail too.
 uint64_t row_bytes_of(uint32_t type, int n_in) { return type_bytes(type, static_cast<uint64_t>(n_in)); }
+
+// One place decides whether a (type, n_in, n_out) triple is a shape this file may run at all: a positive row count and
+// input length, a format the kernels carry, and an n_in whose row is a whole number of that format's blocks (type_bytes
+// is 0 for anything else). Every entry point below asks it before anything else -- before the fragment kernel, the
+// staged copy, the R4/xs forms and the Q6_K specialisation -- so no fast path is ever reached with operands the plain
+// fallback would have rejected: a zero or negative n_in used to reach the fragment window, whose slice count divides by
+// n_in / 256, and a shape the format cannot store used to be launched anyway.
+bool operands_ok(uint32_t type, int n_in, int n_out) {
+    return n_out > 0 && n_in > 0 && sb_bytes(type) != 0 && type_bytes(type, static_cast<uint64_t>(n_in)) != 0;
+}
+
+// gemv_kernel, the staged/xs/cols/narrow kernels and the Q6_K specialisation read x as float4, so a base that is not
+// naturally aligned would fault or fetch the wrong words. gemv() and gemv_cols() answer it with the scalar-x kernel
+// rather than refusing; gemv_narrow() has no such form and says false. The fragment path and the swiglu prologue read
+// x one float at a time and do not care.
+bool x_aligned(const float* x) { return (reinterpret_cast<uintptr_t>(x) & 15u) == 0u; }
 
 }  // namespace
 
@@ -1216,9 +1268,13 @@ bool launch_narrow(int C, const uint8_t* W, uint64_t rb, const float* x, int x_s
 
 bool gemv_narrow(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
                  bool accumulate, cudaStream_t s) {
+    if (!operands_ok(type, n_in, n_out) || n_out > 64 || C < 1 || C > 8) return false;
     const int n_tail = n_in % 256;
-    if (n_out <= 0 || n_out > 64 || C < 1 || C > 8 || n_tail % 8 != 0 || (C > 1 && x_stride % 4 != 0)) return false;
+    if (n_tail % 8 != 0) return false;
     if (type != kBF16 && type != kF32 && type != kF16) return false;
+    // no scalar-x form here: every column this kernel reads must start on a float4 boundary
+    for (int c = 0; c < C; ++c)
+        if (!x_aligned(x + static_cast<int64_t>(c) * x_stride)) return false;
     const auto* w = static_cast<const uint8_t*>(W);
     const uint64_t rb = row_bytes_of(type, n_in);
     const int nsb = n_in / 256;
@@ -1229,15 +1285,18 @@ bool gemv_narrow(uint32_t type, const void* W, const float* x, int x_stride, flo
 
 bool gemv(uint32_t type, const void* W, const float* x, float* y, int n_out, int n_in, bool accumulate,
           cudaStream_t s) {
-    // the fragment kernel when it takes the product (gemm.cu): a step's row has a window column's bits
-    if (n_in > 0 && n_out > 0 && frag_cols(type, W, x, n_in, y, n_out, n_out, n_in, 1, accumulate, s)) return true;
-    if (!gemv_supported(type) || n_in <= 0 || n_out <= 0) return false;
-    // A row is a whole number of the format's blocks. The elements past the last full super-block
-    // (n_in % 256; qwen4exp's hc_up 320 and the down projections 640) are one partial super-block of
-    // 8 elements per lane, so the tail must be a multiple of 8.
+    // The operands first, before any fast path. A row is a whole number of the format's blocks: the elements past the
+    // last full super-block (n_in % 256; qwen4exp's hc_up 320 and the down projections 640) are one partial super-block
+    // of 8 elements per lane, so the tail must be a multiple of 8.
+    if (!operands_ok(type, n_in, n_out)) return false;
     const int n_tail = n_in % 256;
-    if (type_bytes(type, static_cast<uint64_t>(n_in)) == 0 || n_tail % 8 != 0) return false;
-    if (type == kQ6_K && n_tail == 0 &&
+    if (n_tail % 8 != 0) return false;
+    // the fragment kernel when it takes the product (gemm.cu): a step's row has a window column's bits
+    if (frag_cols(type, W, x, n_in, y, n_out, n_out, n_in, 1, accumulate, s)) return true;
+    // x is loaded through float4s by everything below (the Q6_K specialisation included): an unaligned base takes the
+    // scalar-x kernel instead, which computes the same product without a vector load
+    const bool ax = x_aligned(x);
+    if (ax && type == kQ6_K && n_tail == 0 &&
         q6k_launch(W, nullptr, x, nullptr, 0, y, nullptr, 0, n_out, n_in, 1, accumulate, 1, s)) return true;
     GemvArgs a{};
     a.W = static_cast<const uint8_t*>(W);
@@ -1249,16 +1308,24 @@ bool gemv(uint32_t type, const void* W, const float* x, float* y, int n_out, int
     a.n_tail = n_tail;
     a.acc = accumulate;
     // The row's partial super-block is summed inside the product (GemvArgs::n_tail), never a second launch.
-    return dispatch(type, a, 1, s);
+    return dispatch(type, a, 1, s, 1, ax);
 }
 
 bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
                bool accumulate, cudaStream_t s) {
+    if (!operands_ok(type, n_in, n_out) || C < 1 || C > 16) return false;
     const int n_tail = n_in % 256;   // a row's partial super-block, as gemv() takes it
-    // up to 16 columns through the fragment kernel when it takes the product, else up to 8 FP32
-    if (C >= 1 && C <= 16 && n_tail == 0 && frag_cols(type, W, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
-    if (!gemv_supported(type) || type_bytes(type, uint64_t(n_in)) == 0 || n_tail % 8 != 0 || n_out <= 0 || C < 1 || C > 8) return false;
-    if (C > 1 && x_stride % 4 != 0) {   // the column kernels load x as float4
+    if (n_tail % 8 != 0) return false;
+    // up to 16 columns through the fragment kernel when it takes the product (it reads x one float at a time, so it
+    // takes an unaligned column too), else up to 8 FP32
+    if (n_tail == 0 && frag_cols(type, W, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
+    if (C > 8) return false;
+    // every column path left (q6k columns, R4, the float4 loop below) moves each column's x through 16-byte-aligned
+    // transactions: each column's start must be naturally aligned, whatever x_stride is. A column that is not takes
+    // the one-launch-per-column form, where gemv() picks the scalar-x kernel for it: a product, not a refusal.
+    bool cols_aligned = true;
+    for (int c = 0; c < C && cols_aligned; ++c) cols_aligned = x_aligned(x + static_cast<int64_t>(c) * x_stride);
+    if (!cols_aligned) {
         for (int c = 0; c < C; ++c)
             if (!gemv(type, W, x + static_cast<int64_t>(c) * x_stride, y + static_cast<int64_t>(c) * y_stride, n_out, n_in, accumulate, s)) return false;
         return true;
@@ -1307,12 +1374,12 @@ bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float
 
 bool gemv_experts(uint32_t type, const void* W, uint64_t expert_bytes, const int32_t* ids, int n_sel,
                   const float* x, int x_stride, float* y, int n_out, int n_in, cudaStream_t s, int x_group) {
-    if (!gemv_supported(type) || n_out <= 0 || n_sel <= 0 || x_group < 1) return false;
+    if (!operands_ok(type, n_in, n_out) || n_sel <= 0 || x_group < 1) return false;
     // A row is a whole number of the format's blocks plus (n_in % 256) elements of a partial one — the same tail
     // gemv() takes. qwen4exp's routed down projection is n_in = n_ff_exp = 640, so without this the whole
     // grouped form is unavailable to it and the experts fall back to a launch each.
     const int n_tail = n_in % 256;
-    if (type_bytes(type, static_cast<uint64_t>(n_in)) == 0 || n_tail % 8 != 0) return false;
+    if (n_tail % 8 != 0) return false;
     GemvArgs a{};
     a.W = static_cast<const uint8_t*>(W);
     a.row_bytes = row_bytes_of(type, n_in);
@@ -1328,11 +1395,11 @@ bool gemv_experts(uint32_t type, const void* W, uint64_t expert_bytes, const int
     a.acc = false;
     a.x_group = x_group;
     // The row's partial super-block is summed inside the product (GemvArgs::n_tail), never a second launch.
-    return dispatch(type, a, n_sel, s);
+    return dispatch(type, a, n_sel, s, 1, x_aligned(x));
 }
 
 bool embed_row(uint32_t type, const void* W, const int32_t* token, float* out, int n_in, cudaStream_t s) {
-    if (!gemv_supported(type) || n_in % 256 != 0) return false;
+    if (!operands_ok(type, n_in, 1) || n_in % 256 != 0) return false;
     const uint64_t rb = row_bytes_of(type, n_in);
     const uint8_t* w = static_cast<const uint8_t*>(W);
     const unsigned g = static_cast<unsigned>(n_in / 256);
@@ -1364,7 +1431,7 @@ bool embed_row(uint32_t type, const void* W, const int32_t* token, float* out, i
 }
 
 bool embed_rows(uint32_t type, const void* W, const int32_t* tokens, int T, float* out, int n_in, cudaStream_t s) {
-    if (!gemv_supported(type) || n_in % 256 != 0 || T <= 0) return false;
+    if (!operands_ok(type, n_in, T) || n_in % 256 != 0) return false;
     const uint64_t rb = row_bytes_of(type, n_in);
     const uint8_t* w = static_cast<const uint8_t*>(W);
     const dim3 g(static_cast<unsigned>(n_in / 256), static_cast<unsigned>(T));
@@ -1397,11 +1464,13 @@ bool embed_rows(uint32_t type, const void* W, const int32_t* tokens, int T, floa
 
 bool gemv_dual(uint32_t type, const void* W0, const void* W1, const float* x, float* y0, float* y1, int n_out,
                int n_in, cudaStream_t s) {
+    if (!operands_ok(type, n_in, n_out)) return false;
     const int n_tail = n_in % 256;
-    if (n_out > 0 && frag_takes(type, n_in, s))
+    if (n_tail % 8 != 0) return false;
+    if (frag_takes(type, n_in, s))
         return frag_cols(type, W0, x, n_in, y0, n_out, n_out, n_in, 1, false, s) && frag_cols(type, W1, x, n_in, y1, n_out, n_out, n_in, 1, false, s);
-    if (!gemv_supported(type) || n_tail % 8 != 0 || n_out <= 0) return false;
-    if (type == kQ6_K && n_tail == 0 && q6k_launch(W0, W1, x, nullptr, 0, y0, y1, 0, n_out, n_in, 1, false, 2, s)) return true;
+    const bool ax = x_aligned(x);
+    if (ax && type == kQ6_K && n_tail == 0 && q6k_launch(W0, W1, x, nullptr, 0, y0, y1, 0, n_out, n_in, 1, false, 2, s)) return true;
     GemvArgs a{};
     a.W = static_cast<const uint8_t*>(W0);
     a.W2 = static_cast<const uint8_t*>(W1);
@@ -1412,12 +1481,12 @@ bool gemv_dual(uint32_t type, const void* W0, const void* W1, const float* x, fl
     a.n_out = n_out;
     a.n_sb = n_in / 256;
     a.n_tail = n_tail;
-    return dispatch(type, a, 1, s, 2);
+    return dispatch(type, a, 1, s, 2, ax);
 }
 
 bool gemv_experts_dual(uint32_t type, const void* W0, const void* W1, uint64_t expert_bytes, const int32_t* ids,
                        int n_sel, const float* x, float* y0, float* y1, int n_out, int n_in, cudaStream_t s) {
-    if (!gemv_supported(type) || n_in % 256 != 0 || n_out <= 0 || n_sel <= 0) return false;
+    if (!operands_ok(type, n_in, n_out) || n_in % 256 != 0 || n_sel <= 0) return false;
     GemvArgs a{};
     a.W = static_cast<const uint8_t*>(W0);
     a.W2 = static_cast<const uint8_t*>(W1);
@@ -1430,14 +1499,18 @@ bool gemv_experts_dual(uint32_t type, const void* W0, const void* W1, uint64_t e
     a.y_stride = n_out;
     a.n_out = n_out;
     a.n_sb = n_in / 256;
-    return dispatch(type, a, n_sel, s, 2);
+    return dispatch(type, a, n_sel, s, 2, x_aligned(x));
 }
 
 bool gemv_swiglu(uint32_t type, const void* W, const float* g, const float* u, float* y, int n_out, int n_in,
                  bool accumulate, cudaStream_t s) {
-    if (n_out > 0 && frag_swiglu(type, W, g, u, y, n_out, n_in, accumulate, s)) return true;
-    if (!gemv_supported(type) || n_in % 256 != 0 || n_in > 512 || n_out <= 0) return false;
-    if (type == kQ6_K && q6k_launch(W, nullptr, g, u, 0, y, nullptr, 0, n_out, n_in, 1, accumulate, 1, s)) return true;
+    if (!operands_ok(type, n_in, n_out)) return false;
+    if (frag_swiglu(type, W, g, u, y, n_out, n_in, accumulate, s)) return true;
+    if (n_in % 256 != 0 || n_in > 512) return false;
+    // the prologue below reads g and u one float at a time and the product reads this kernel's own shared copy, so only
+    // the Q6_K specialisation needs them aligned (float4 over both)
+    if (type == kQ6_K && x_aligned(g) && x_aligned(u) &&
+        q6k_launch(W, nullptr, g, u, 0, y, nullptr, 0, n_out, n_in, 1, accumulate, 1, s)) return true;
     GemvArgs a{};
     a.W = static_cast<const uint8_t*>(W);
     a.row_bytes = row_bytes_of(type, n_in);

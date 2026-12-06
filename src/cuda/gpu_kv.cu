@@ -195,6 +195,11 @@ void Gpu::Impl::drop_graphs() {
 bool Gpu::set_pool(KvFormat f, int pages) {
     Impl& I = *p_;
     if (pages < 1) return false;
+    // qwen4exp's attention reads an f16 or a Q8 pool (gpu_backend.cu fixes the format before the slab is sized).
+    // alloc_kv() would happily make only the Q4 planes and leave kc/vc null, which q4e_prep/q4e_attend then hand to
+    // dec::attention: the launch fails and the refusal arrives as a failed step instead of a refused format. Refuse it
+    // here, where the policy already lives, so the caller is told.
+    if (I.q4e && f == KvFormat::Q4) return false;
     // Nothing to keep: the old planes go before the new ones are made (never both at once), every slot's pages are gone.
     const KvFormat old = I.kv.fmt;
     const int old_pages = I.pool_pages;

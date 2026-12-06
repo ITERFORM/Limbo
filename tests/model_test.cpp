@@ -93,8 +93,16 @@ void check_model(const std::vector<std::string>& shards) {
 
     // The expert tensors must agree with the metadata: gate/up are [embd, ff, experts], down is
     // [ff, embd, experts].
-    const limbo::gguf::Tensor* gate = m->tensor(0, "ffn_gate_exps.weight");
-    const limbo::gguf::Tensor* down = m->tensor(0, "ffn_down_exps.weight");
+    // A file may mix the two FFN kinds -- Hy-MT3 (hy_v3) leads with one dense block and routes on the other
+    // 47 -- so the probe looks at the layers rather than at layer 0 alone.
+    const limbo::gguf::Tensor* gate = nullptr;
+    const limbo::gguf::Tensor* down = nullptr;
+    int n_routed = 0, n_dense = 0;
+    for (int l = 0; l < g.n_layer_main; ++l) {
+        if (const limbo::gguf::Tensor* t = m->tensor(l, "ffn_gate_exps.weight")) { ++n_routed; if (!gate) gate = t; }
+        if (const limbo::gguf::Tensor* t = m->tensor(l, "ffn_down_exps.weight")) { if (!down) down = t; }
+        if (m->tensor(l, "ffn_gate.weight")) ++n_dense;
+    }
     if (gate && down && g.n_expert > 0) {
         CHECK(gate->ne[0] == g.n_embd && gate->ne[1] == g.n_ff_exp && gate->ne[2] == g.n_expert,
               "ffn_gate_exps is [embd, ff_exp, experts]");
@@ -104,24 +112,26 @@ void check_model(const std::vector<std::string>& shards) {
                     double(m->role_bytes("ffn_gate_exps.weight") + m->role_bytes("ffn_up_exps.weight") +
                            m->role_bytes("ffn_down_exps.weight")) /
                         1073741824.0,
-                    g.n_layer,
+                    n_routed,
                     double(m->role_bytes("ffn_gate_exps.weight") + m->role_bytes("ffn_up_exps.weight") +
                            m->role_bytes("ffn_down_exps.weight")) /
-                        double(g.n_layer) / double(g.n_expert) / 1048576.0);
+                        double(n_routed) / double(g.n_expert) / 1048576.0);
     } else {
         std::printf("       (no routed experts in this file)\n");
     }
 
     // The dense FFN, the sliding-window pattern, the shared-KV tail, the per-layer inputs and the fused
     // expert tensor, each against the geometry the metadata declared.
-    if (const limbo::gguf::Tensor* ff = m->tensor(0, "ffn_gate.weight")) {
-        CHECK(ff->ne[0] == g.n_embd && ff->ne[1] == g.n_ff_at(0), "ffn_gate is [embd, n_ff of its layer]");
+    if (n_dense > 0) {
+        const limbo::gguf::Tensor* ff = m->tensor(0, "ffn_gate.weight");
+        CHECK(ff && ff->ne[0] == g.n_embd && ff->ne[1] == g.n_ff_at(0), "ffn_gate is [embd, n_ff of its layer]");
         bool all_ok = true;
         for (int l = 0; l < g.n_layer_main; ++l) {
             const limbo::gguf::Tensor* t = m->tensor(l, "ffn_gate.weight");
-            if (!t || t->ne[0] != g.n_embd || t->ne[1] != g.n_ff_at(l)) all_ok = false;
+            if (!t) continue;   // a routed layer: its FFN is checked by the expert block above
+            if (t->ne[0] != g.n_embd || t->ne[1] != g.n_ff_at(l)) all_ok = false;
         }
-        CHECK(all_ok, "every layer's ffn_gate matches its own n_ff");
+        CHECK(all_ok, "every dense layer's ffn_gate matches its own n_ff");
     }
     if (!g.swa_l.empty()) {
         CHECK(int(g.swa_l.size()) == g.n_layer, "one sliding-window flag per layer");

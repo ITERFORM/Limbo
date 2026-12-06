@@ -65,6 +65,13 @@ int main() {
         std::printf("     %s\n", err.c_str());
         return limbo::test::finish("cuda_decode_rows_test");
     }
+    // This suite drives the qwen35 verify-window API (step_rows / commit / read_logits_rows / argmax_rows). A qwen4exp
+    // model keeps its window in q4e_step_rows' own workspace with its own accessors, and that API refuses it outright
+    // (gpu_rows.cu), so a run here could only report the refusal: the q4e window is cuda_decode_q4e_rows_test's.
+    if (gpu->is_q4e()) {
+        std::printf("SKIP cuda_decode_rows_test: qwen4exp's window is q4e_step_rows (run cuda_decode_q4e_rows_test)\n");
+        return 0;
+    }
     const size_t nv = static_cast<size_t>(gpu->n_vocab());
     constexpr int P = 20;
     std::vector<int32_t> ids(P + 16 + 2);

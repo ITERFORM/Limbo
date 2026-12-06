@@ -293,6 +293,7 @@ struct Ref::Weights {
         // routed experts
         Proj router;
         std::vector<float> router_scale, down_scale;
+        std::vector<float> exp_bias;   // exp_probs_b.bias: shifts the selection, never the weight
         const gguf::Tensor *exp_gate = nullptr, *exp_up = nullptr, *exp_gate_up = nullptr, *exp_down = nullptr;
         // shared expert
         Proj sh_gate, sh_up, sh_down;
@@ -343,12 +344,16 @@ bool Ref::resolve(std::string* err) {
     const bool is_q4e = g.arch == "qwen4exp";
     const bool is_qwen = g.arch == "qwen35" || g.arch == "qwen35moe" || is_q4e;
     const bool is_inkling = g.arch == "inkling2_loop";
-    if (!is_gemma && !is_qwen && !is_inkling) {
+    // hy_v3 (Hunyuan MT3): qwen-shaped attention, a dense lead block, and a sigmoid router with a bias.
+    const bool is_hy = g.arch == "hy_v3";
+    if (!is_gemma && !is_qwen && !is_inkling && !is_hy) {
         *err = "the reference forward pass has no recipe for architecture \"" + g.arch +
-               "\" (qwen35, qwen35moe, qwen4exp, gemma4 and inkling2_loop are implemented)";
+               "\" (qwen35, qwen35moe, qwen4exp, gemma4, hy_v3 and inkling2_loop are implemented)";
         return false;
     }
     c.arch = g.arch;
+    c.gating = g.expert_gating_func > 0 ? g.expert_gating_func : 1;
+    c.route_scale = float(g.expert_weights_scale);
     w_.reset(new Weights());
     std::set<const gguf::Tensor*> claimed;
     std::string missing;
@@ -550,7 +555,10 @@ bool Ref::resolve(std::string* err) {
             a.n_head = g.n_head;
             a.n_head_kv = g.n_head_kv_at(l);
             a.head_dim = a.sliding && g.head_dim_swa > 0 ? g.head_dim_swa : g.head_dim;
-            a.rope_dim = a.sliding && g.rope_dim_swa > 0 ? g.rope_dim_swa : g.rope_dim;
+            // A file that declares no rope.dimension_count rotates the whole head (hy_v3 does); the arches
+            // that carry position another way set their own rope width in their own branch.
+            a.rope_dim = a.sliding && g.rope_dim_swa > 0 ? g.rope_dim_swa
+                                                         : (g.rope_dim > 0 ? g.rope_dim : (is_hy ? g.head_dim : 0));
             a.rope_base = a.sliding && g.rope_base_swa > 0 ? g.rope_base_swa : g.rope_base;
             a.rope_factors = has_rope_freqs && !a.sliding;
             a.own_kv = g.has_own_kv(l);
@@ -596,7 +604,8 @@ bool Ref::resolve(std::string* err) {
             r.post_ffn_norm = true;
             L.n_ffn_out = vec(l, "post_ffw_norm.weight", true);
         } else if (!is_q4e) {
-            L.n_ffn_in = vec(l, "post_attention_norm.weight", true);
+            // Qwen names the FFN's input norm post_attention_norm; hy_v3 calls it ffn_norm.
+            L.n_ffn_in = vec(l, is_hy ? "ffn_norm.weight" : "post_attention_norm.weight", true);
         }
         if (is_q4e) {
             L.hc_attn = hc_mod(l, "hc_attn", true);
@@ -654,7 +663,17 @@ bool Ref::resolve(std::string* err) {
                 L.sh_gate = proj(l, "ffn_gate_shexp", true);
                 L.sh_up = proj(l, "ffn_up_shexp", true);
                 L.sh_down = proj(l, "ffn_down_shexp", true);
-                L.sh_gate_inp = vec(l, "ffn_gate_inp_shexp.weight", true);
+                if (is_hy) {
+                    // hy_v3's shared expert joins the routed output directly, and its router carries a
+                    // selection bias that shifts which experts are picked without touching their weights.
+                    f.sh_plain = true;
+                    // The router's selection bias is exp_probs_b.bias in the DeepSeek family and plain
+                    // exp_probs_b in this one; the file decides, so either spelling is read.
+                    L.exp_bias = vec(l, "exp_probs_b.bias", false);
+                    if (L.exp_bias.empty()) L.exp_bias = vec(l, "exp_probs_b", true);
+                } else {
+                    L.sh_gate_inp = vec(l, "ffn_gate_inp_shexp.weight", true);
+                }
             }
         }
 
@@ -1338,8 +1357,9 @@ void Ref::ffn_block(int l, const float* x, const float* pre, float* out) {
             std::vector<float> shared(static_cast<size_t>(e));
             mv(W.sh_down, e, ns, hs.data(), shared.data());
             float dot = 0;
-            for (int j = 0; j < e; ++j) dot += W.sh_gate_inp[static_cast<size_t>(j)] * pre[j];
-            const float sg = sigmoid(dot);
+            if (!r.ffn.sh_plain)
+                for (int j = 0; j < e; ++j) dot += W.sh_gate_inp[static_cast<size_t>(j)] * pre[j];
+            const float sg = r.ffn.sh_plain ? 1.0f : sigmoid(dot);
             for (int j = 0; j < e; ++j) out[j] += shared[static_cast<size_t>(j)] * sg;
             break;
         }
@@ -1406,14 +1426,22 @@ void Ref::moe(int l, const float* route_in, const float* post, float* out) {
     // Router.
     std::vector<float> probs(static_cast<size_t>(f.n_expert));
     mv(W.router, f.n_expert, e, route_in, probs.data());
-    softmax_inplace(probs.data(), f.n_expert);
+    if (c.gating == 2) {
+        // sigmoid gating (hy_v3): the score is sigmoid(logit); the bias is added for the selection only.
+        for (int i = 0; i < f.n_expert; ++i) probs[static_cast<size_t>(i)] = sigmoid(probs[static_cast<size_t>(i)]);
+    } else {
+        softmax_inplace(probs.data(), f.n_expert);
+    }
     if (trace_.on && l == 0 && cur_pos_ == 0) trace_.moe_logits0.assign(probs.begin(), probs.begin() + 8);
 
     std::vector<int> idx(static_cast<size_t>(f.n_expert));
     for (int i = 0; i < f.n_expert; ++i) idx[static_cast<size_t>(i)] = i;
     const int n_sorted = std::min(f.n_expert, f.n_used + 1);   // one past the cut, to see how close the 9th was
+    auto sel_of = [&](int i) {
+        return probs[static_cast<size_t>(i)] + (W.exp_bias.empty() ? 0.0f : W.exp_bias[static_cast<size_t>(i)]);
+    };
     std::partial_sort(idx.begin(), idx.begin() + n_sorted, idx.end(),
-                      [&](int a, int b) { return probs[static_cast<size_t>(a)] > probs[static_cast<size_t>(b)]; });
+                      [&](int a, int b) { return sel_of(a) > sel_of(b); });
     float wsum = 0;
     for (int i = 0; i < f.n_used; ++i) wsum += probs[static_cast<size_t>(idx[static_cast<size_t>(i)])];
     wsum = std::max(wsum, 6.103515625e-05f);  // the graph's CLAMP
@@ -1451,7 +1479,7 @@ void Ref::moe(int l, const float* route_in, const float* post, float* out) {
     Phase ph_experts("  moe routed experts");
     for (int i = 0; i < f.n_used; ++i) {
         const int ex = idx[static_cast<size_t>(i)];
-        const float w = probs[static_cast<size_t>(ex)] / wsum;
+        const float w = (probs[static_cast<size_t>(ex)] / wsum) * (c.route_scale > 0 ? c.route_scale : 1.0f);
         // The expert's rows go across the pool as well: one expert is 3.1M elements, and a serial
         // decode of IQ2_S runs at 0.29 Gelem/s, which is 109 ms a layer if it is left on one core.
         const uint8_t* gbase = wg->data + uint64_t(ex) * gate_expert;

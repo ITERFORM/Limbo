@@ -261,7 +261,19 @@ std::vector<T> typed_array(const Value* v, VType want) {
 }
 }  // namespace
 
-std::vector<int32_t> File::get_i32_array(std::string_view key) const { return typed_array<int32_t>(find(key), VType::I32); }
+// An integer list is written with either element width, and which one is a writer's choice rather than a
+// property of the key: the same file gives compress_ratios as I32 and its layer lists as U32. Both are read
+// here -- a list of small integers is a list of small integers, and the width is a format detail.
+std::vector<int32_t> File::get_i32_array(std::string_view key) const {
+    const Value* v = find(key);
+    if (!v || v->type != VType::ARRAY) return {};
+    if (v->elem == VType::I32) return typed_array<int32_t>(v, VType::I32);
+    if (v->elem == VType::U32) {
+        const std::vector<uint32_t> u = typed_array<uint32_t>(v, VType::U32);
+        return std::vector<int32_t>(u.begin(), u.end());
+    }
+    return {};
+}
 std::vector<uint32_t> File::get_u32_array(std::string_view key) const { return typed_array<uint32_t>(find(key), VType::U32); }
 std::vector<float> File::get_f32_array(std::string_view key) const { return typed_array<float>(find(key), VType::F32); }
 
