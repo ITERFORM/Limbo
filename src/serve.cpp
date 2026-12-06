@@ -640,7 +640,7 @@ void Service::handle_props(http::Conn& conn) {
     v.set("total_slots", Value::integer(int(slots_.size())));
     v.set("n_ctx", Value::integer(n_ctx));
     v.set("model_alias", Value::string(cfg_.model_id));
-    v.set("model_path", Value::string(cfg_.model_id));
+    v.set("model_path", Value::string(cfg_.model_path.empty() ? cfg_.model_id : cfg_.model_path));
     v.set("chat_template", Value::string(tpl_.source()));
     v.set("build_info", Value::string("Limbo"));
     v.set("is_sleeping", Value::boolean(false));
@@ -1732,6 +1732,8 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         if (!n) o.name = o.name.substr(o.name.find_last_of('/') == std::string::npos ? 0 : o.name.find_last_of('/') + 1);
     }
     o.cfg.model_id = o.name;
+    const size_t sl = o.model.find_last_of("/\\");
+    o.cfg.model_path = sl == std::string::npos ? o.model : o.model.substr(sl + 1);
     if (o.cfg.log && o.cfg.verbose >= 1) vlog::line("boot", vlog::fmt("backend open in %s", vlog::ms((now_s() - t_open) * 1000).c_str()));
 
     Service service(*backend, tokenizer, *renderer, o.cfg);
