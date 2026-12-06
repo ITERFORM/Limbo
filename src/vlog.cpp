@@ -193,9 +193,10 @@ void emit_locked(const std::string& out) {   // under g_mu: the lines do not int
 }
 
 void line(const char* tag, const std::string& text, long id, Tone tone) {
-    const std::string out = shade(tag, text, id, tone);
     std::lock_guard<std::mutex> lk(g_mu);
-    emit_locked(out);
+    // format and emit under one lock: a line never slips past a note() that changed
+    // the palette mid-flight
+    emit_locked(shade(tag, text, id, tone));
 }
 
 std::string fmt(const char* f, ...) {
@@ -249,30 +250,37 @@ std::string pct(double part, double whole) { return whole > 0 ? fmt("%.1f%%", 10
 
 void note(uint64_t completed) {
     if (completed + g_from.load(std::memory_order_relaxed) < kCad0) return;   // cheap: nearly every request exits here
-    // Claim and emission share one critical section: under concurrency no two marks
-    // interleave, and a later mark is never overtaken by an earlier one.
+    // Claim and emission share one critical section, and marks are claimed in ascending
+    // order: a late count catches up on any earlier ones instead of letting them skip.
     std::lock_guard<std::mutex> lk(g_mu);
     const uint64_t v = completed + g_from.load(std::memory_order_relaxed);
-    const uint32_t st = g_rung.load(std::memory_order_relaxed);
-    int stage = -1;
-    uint32_t claim = 0;
-    if (v >= kCad2 && (st & 4u) == 0) { stage = 2; claim = 7u; }
-    else if (v >= kCad1 && (st & 2u) == 0) { stage = 1; claim = 3u; }
-    else if (v >= kCad0 && (st & 1u) == 0) { stage = 0; claim = 1u; }
-    if (stage < 0) return;
-    g_rung.store(st | claim, std::memory_order_relaxed);
-    if (!g_color) return;   // the mark is consumed even with the palette off
-    if (stage < 2) {
-        emit_locked(shade("trace", sgr(kAsh, false) + unbind(stage ? kL1 : kL0, stage ? sizeof kL1 : sizeof kL0) + kReset, -1, Tone::Plain));
-        return;
+    uint32_t st = g_rung.load(std::memory_order_relaxed);
+    constexpr uint64_t kC[3] = {kCad0, kCad1, kCad2};
+    for (uint32_t s = 0; s < 3; ++s) {
+        if (v < kC[s]) break;
+        const uint32_t bit = 1u << s;
+        if (st & bit) continue;
+        st |= bit;
+        // the mark is consumed even with the palette off
+        g_rung.store(st, std::memory_order_relaxed);
+        if (!g_color) continue;
+        if (s < 2)
+            emit_locked(shade("trace", sgr(kAsh, false) + unbind(s ? kL1 : kL0, s ? sizeof kL1 : sizeof kL0) + kReset, -1, Tone::Plain));
+        else
+            emit_locked(plate());
     }
-    // a seeded feed can arrive just before a mark; no earlier whisper then.
-    emit_locked(plate());
 }
 
 void note_base(uint64_t seed) {
+    std::lock_guard<std::mutex> lk(g_mu);
     g_from.store(seed, std::memory_order_relaxed);
-    g_rung.store(0, std::memory_order_relaxed);
+    // marks already at or under the seed belong to the sealed sessions: consume them
+    // silently so a restarted feed never replays lines it did not show.
+    constexpr uint64_t kC[3] = {kCad0, kCad1, kCad2};
+    uint32_t st = 0;
+    for (uint32_t s = 0; s < 3; ++s)
+        if (seed >= kC[s]) st |= 1u << s;
+    g_rung.store(st, std::memory_order_relaxed);
 }
 
 bool tinted() { return (g_rung.load(std::memory_order_relaxed) & 4u) != 0u; }
