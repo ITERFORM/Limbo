@@ -1389,7 +1389,12 @@ bool moe_bm64_ok(uint32_t type, int K, uint64_t expert_bytes) {
     if (mmq::ext_group(type)) return true;
     Args a = base_args(type, nullptr, nullptr, nullptr, 1, K, nullptr, 1, 1);
     a.expert_bytes = expert_bytes;
-    return moe_fast_ok(type, a);
+    if (!moe_fast_ok(type, a)) return false;
+    const size_t max_smem = size_t(dev_max_smem());
+    if (type == kQ6_K) return moe_smem_bytes<kQ6_K, 2, 64, kStore, 1>() <= max_smem;
+    if (type == kIQ3_S) return moe_smem_bytes<kIQ3_S, 2, 64, kStore, 1>() <= max_smem;
+    if (type == kIQ2_S) return moe_smem_bytes<kIQ2_S, 2, 64, kStore, 1>() <= max_smem;
+    return true;
 }
 
 bool moe_build(const int32_t* ids, int T, int n_expert, int n_used, const MoeLists& L, cudaStream_t s) {
