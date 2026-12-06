@@ -40,7 +40,14 @@ namespace {
 
 bool gemv_rows(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in,
                int T, cudaStream_t s) {
-    if (n_in % 256 == 0 && T <= 8) return gemv_cols(type, W, x, x_stride, y, y_stride, n_out, n_in, T, false, s);
+    if (n_in % 256 == 0) {
+        for (int t = 0; t < T; t += 8) {
+            const int n = std::min(8, T - t);
+            if (!gemv_cols(type, W, x + size_t(t) * x_stride, x_stride, y + size_t(t) * y_stride, y_stride, n_out, n_in, n, false, s))
+                return false;
+        }
+        return true;
+    }
     for (int t = 0; t < T; ++t)
         if (!gemv(type, W, x + size_t(t) * x_stride, y + size_t(t) * y_stride, n_out, n_in, false, s)) return false;
     return true;
@@ -51,6 +58,28 @@ __global__ void add_e_k(float* st, const float* h, const float* e, int hc, int n
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= hc * n || t >= T) return;
     st[size_t(t) * hc * n + i] = h[size_t(t) * hc * n + i] + e[size_t(t) * n + i % n];
+}
+
+// out[(t * hc + s) * 2*e + j] = (j < e) ? en[t * e + j] : hn[(t * hc + s) * e + (j - e)]
+__global__ void concat_eh_k(float* out, const float* en, const float* hn, int hc, int e, int T) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (j >= 2 * e || row >= T * hc) return;
+    const int t = row / hc;
+    out[size_t(row) * 2 * e + j] = j < e ? en[size_t(t) * e + j] : hn[size_t(row) * e + (j - e)];
+}
+
+// Single stream st of [en ; hn_st] for prompt prefill: out[t * 2*e + j] = (j < e) ? en[t*e + j] : hn[t*hc*e + st*e + j - e]
+__global__ void concat_eh_stream_k(float* out, const float* en, const float* hn, int hc, int e, int st, int T) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (j >= 2 * e || t >= T) return;
+    out[size_t(t) * 2 * e + j] = j < e ? en[size_t(t) * e + j] : hn[size_t(t) * hc * e + size_t(st) * e + (j - e)];
+}
+
+// Scatter contiguous [T, e] stream output into [T, hc, e] at stream st.
+__global__ void scatter_stream_k(float* dst, const float* src, int hc, int e, int st, int T) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (j >= e || t >= T) return;
+    dst[size_t(t) * hc * e + size_t(st) * e + j] = src[size_t(t) * e + j];
 }
 
 // h[slot][i] = silu(gu[slot][i]) * gu[slot][nff + i]: the fused gate|up rows of an expert
@@ -124,23 +153,56 @@ std::string q4e_mtp_path(const model::Model& m) {
     return {};
 }
 
+static constexpr const char* kBuiltinRoles[] = {
+    "nextn.eh_proj.weight", "nextn.enorm.weight", "nextn.hnorm.weight",
+    "hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight",
+    "hc_ffn_norm.weight", "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight",
+    "nextn.hc_head_norm.weight", "nextn.hc_head_down.weight", "nextn.hc_head_up.weight",
+    "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+    "ffn_gate_inp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_inp_shexp.weight",
+    "ffn_gate_up_exps.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
+};
+
+bool q4e_mtp_available(const model::Model& m) {
+    if (const char* e = std::getenv("LIMBO_Q4E_MTP"); e && std::string(e) == "0") return false;
+    if (!q4e_mtp_path(m).empty()) return true;
+    const model::Geometry& geo = m.geometry();
+    return geo.has_mtp && geo.mtp_layer >= 0 && m.tensor(geo.mtp_layer, "nextn.eh_proj.weight") != nullptr;
+}
+
+uint64_t q4e_mtp_builtin_bytes(const model::Model& m, int n_ctx) {
+    const model::Geometry& geo = m.geometry();
+    if (!geo.has_mtp || geo.mtp_layer < 0) return 0;
+    uint64_t bytes = 0;
+    for (const char* role : kBuiltinRoles)
+        if (const gguf::Tensor* t = m.tensor(geo.mtp_layer, role)) bytes += t->nbytes;
+    const uint64_t cap = uint64_t(std::min(n_ctx, 32768));
+    const uint64_t kv = 2 * cap * uint64_t(geo.n_head_kv) * uint64_t(geo.head_dim) * sizeof(__half);
+    return bytes + kv + (48ull << 20);
+}
+
 bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
     Q4eMtp& M = q4mtp;
     if (M.ready) return true;
+    if (!q4e_mtp_available(m)) return false;
     const std::string path = q4e_mtp_path(m);
-    if (path.empty()) return false;
-    std::string err;
-    auto f = gguf::File::open(path, &err);
-    if (!f) {
-        std::fprintf(stderr, "q4e MTP: %s: %s\n", path.c_str(), err.c_str());
-        return false;
+    const bool builtin = path.empty();
+    std::unique_ptr<gguf::File> f;
+    if (!builtin) {
+        std::string err;
+        f = gguf::File::open(path, &err);
+        if (!f) {
+            std::fprintf(stderr, "q4e MTP: %s: %s\n", path.c_str(), err.c_str());
+            return false;
+        }
     }
     const Cfg& cc = c;
     const int e = cc.n_embd, hc = q.hc, pitch = hc * e;
     bool ok = true;
-    auto al = [&](size_t bytes) -> void* {
+    uint64_t bytes = 0;
+    auto al = [&](size_t n) -> void* {
         void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        if (cudaMalloc(&p, n) != cudaSuccess) {
             (void)cudaGetLastError();
             ok = false;
             return nullptr;
@@ -148,69 +210,137 @@ bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
         M.allocs.push_back(p);
         return p;
     };
-    auto tensor = [&](const std::string& name) -> const gguf::Tensor* {
-        const gguf::Tensor* t = f->tensor(name);
-        if (!t) {
-            std::fprintf(stderr, "q4e MTP: %s has no %s\n", path.c_str(), name.c_str());
-            ok = false;
-        }
-        return t;
-    };
-    auto put = [&](const std::string& name) -> W {
+    auto put_t = [&](const gguf::Tensor* t) -> W {
         W w;
-        const gguf::Tensor* t = tensor(name);
         if (!t) return w;
         void* p = al(t->nbytes);
         if (p && cudaMemcpy(p, t->data, t->nbytes, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
+        bytes += t->nbytes;
         w.type = t->type;
         w.p = static_cast<const uint8_t*>(p);
         return w;
     };
-    // an F32 vector on the device; shift: the zero-centred norms store w for (1 + w)
-    auto vec = [&](const std::string& name, float shift) -> const float* {
-        const gguf::Tensor* t = tensor(name);
+    auto vec_t = [&](const gguf::Tensor* t, float shift) -> const float* {
         if (!t) return nullptr;
         std::vector<float> v(size_t(t->n_elements()));
         if (!quants::dequant_row(t->type, t->data, v.data(), uint64_t(v.size()))) {
             ok = false;
             return nullptr;
         }
-        for (float& x : v) x += shift;
+        if (shift != 0.0f)
+            for (float& x : v) x += shift;
         float* p = static_cast<float*>(al(v.size() * sizeof(float)));
         if (p && cudaMemcpy(p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
+        bytes += v.size() * sizeof(float);
         return p;
     };
-    // the hyper-connection norms are zero-centred too: (1 + w) gives 68 % of drafts kept, w alone 40 %
-    const float hc_shift = std::getenv("LIMBO_MTP_HC_SHIFT") ? float(std::atof(std::getenv("LIMBO_MTP_HC_SHIFT"))) : 1.0f;
-    const std::string L = "mtp.layers.0.";
-    M.fc_e = put("mtp.fc_embedding.weight");
-    M.fc_h = put("mtp.fc_hidden.weight");
-    M.pre_e = vec("mtp.pre_fc_norm_embedding.weight", 1.0f);
-    M.pre_h = vec("mtp.pre_fc_norm_hidden.weight", 1.0f);
-    auto hcm = [&](const std::string& base, Layer::Hc* o, bool inject) {
-        o->norm = vec(base + "hc_norm.weight", hc_shift);
-        o->down = put(base + "input_mix_weight_down.weight");
-        o->up = put(base + "input_mix_weight_up.weight");
-        if (inject) o->inject = put(base + "block_inject_weight.weight");
-    };
-    hcm(L + "attn_hyper_connection.", &M.hca, true);
-    hcm(L + "mlp_hyper_connection.", &M.hcf, true);
-    hcm("mtp.hyper_connection_mixer.", &M.mix, false);
-    M.q = put(L + "self_attn.q_proj.weight");
-    M.k = put(L + "self_attn.k_proj.weight");
-    M.v = put(L + "self_attn.v_proj.weight");
-    M.o = put(L + "self_attn.o_proj.weight");
-    M.qn = vec(L + "self_attn.q_norm.weight", 1.0f);
-    M.kn = vec(L + "self_attn.k_norm.weight", 1.0f);
-    M.router = put(L + "mlp.gate.weight");
-    M.sh_gate = put(L + "mlp.shared_expert.gate_proj.weight");
-    M.sh_up = put(L + "mlp.shared_expert.up_proj.weight");
-    M.sh_down = put(L + "mlp.shared_expert.down_proj.weight");
-    M.shgate = vec(L + "mlp.shared_expert_gate.weight", 0.0f);
-    M.gu = put(L + "mlp.experts.gate_up_proj");
-    M.dn = put(L + "mlp.experts.down_proj");
-    if (!ok) return false;
-    {
+    std::string label;
+    if (builtin) {
+        const int ml = m.geometry().mtp_layer;
+        label = "blk." + std::to_string(ml) + " (built-in)";
+        auto req = [&](const char* role) -> const gguf::Tensor* {
+            const gguf::Tensor* t = m.tensor(ml, role);
+            if (!t) {
+                std::fprintf(stderr, "q4e MTP: blk.%d has no %s\n", ml, role);
+                ok = false;
+            }
+            return t;
+        };
+        auto put = [&](const char* role) { return put_t(req(role)); };
+        auto vec = [&](const char* role, float shift) { return vec_t(req(role), shift); };
+        // Built-in GGUF norms already include the +1 offset (shift = 0.0f).
+        const float hc_shift = std::getenv("LIMBO_MTP_HC_SHIFT") ? float(std::atof(std::getenv("LIMBO_MTP_HC_SHIFT"))) : 0.0f;
+        M.eh = put("nextn.eh_proj.weight");
+        M.pre_e = vec("nextn.enorm.weight", 0.0f);
+        M.pre_h = vec("nextn.hnorm.weight", 0.0f);
+        M.hca.norm = vec("hc_attn_norm.weight", hc_shift);
+        M.hca.down = put("hc_attn_down.weight");
+        M.hca.up = put("hc_attn_up.weight");
+        M.hca.inject = put("hc_attn_inject.weight");
+        M.hcf.norm = vec("hc_ffn_norm.weight", hc_shift);
+        M.hcf.down = put("hc_ffn_down.weight");
+        M.hcf.up = put("hc_ffn_up.weight");
+        M.hcf.inject = put("hc_ffn_inject.weight");
+        M.mix.norm = vec("nextn.hc_head_norm.weight", hc_shift);
+        M.mix.down = put("nextn.hc_head_down.weight");
+        M.mix.up = put("nextn.hc_head_up.weight");
+        M.q = put("attn_q.weight");
+        M.k = put("attn_k.weight");
+        M.v = put("attn_v.weight");
+        M.o = put("attn_output.weight");
+        M.qn = vec("attn_q_norm.weight", 0.0f);
+        M.kn = vec("attn_k_norm.weight", 0.0f);
+        M.router = put("ffn_gate_inp.weight");
+        M.sh_gate = put("ffn_gate_shexp.weight");
+        M.sh_up = put("ffn_up_shexp.weight");
+        M.sh_down = put("ffn_down_shexp.weight");
+        M.shgate = vec("ffn_gate_inp_shexp.weight", 0.0f);
+        const gguf::Tensor* gu = m.tensor(ml, "ffn_gate_up_exps.weight");
+        const gguf::Tensor* ge = gu ? nullptr : req("ffn_gate_exps.weight");
+        const gguf::Tensor* ue = gu ? nullptr : req("ffn_up_exps.weight");
+        const gguf::Tensor* dn = req("ffn_down_exps.weight");
+        if (gu) {
+            M.gu = put_t(gu);
+        } else {
+            M.ge = put_t(ge);
+            M.ue = put_t(ue);
+        }
+        M.dn = put_t(dn);
+        if (!ok) return false;
+        if (gu) {
+            M.n_exp = int(gu->ne[2]);
+            M.nff = int(gu->ne[1]) / 2;
+            M.gu_bytes = gu->nbytes / uint64_t(M.n_exp);
+        } else {
+            M.n_exp = int(ge->ne[2]);
+            M.nff = int(ge->ne[1]);
+            M.ge_bytes = ge->nbytes / uint64_t(M.n_exp);
+            M.ue_bytes = ue->nbytes / uint64_t(M.n_exp);
+        }
+        M.dn_bytes = dn->nbytes / uint64_t(M.n_exp);
+        M.nsh = int(m.tensor(ml, "ffn_gate_shexp.weight")->ne[1]);
+    } else {
+        label = path;
+        auto tensor = [&](const std::string& name) -> const gguf::Tensor* {
+            const gguf::Tensor* t = f->tensor(name);
+            if (!t) {
+                std::fprintf(stderr, "q4e MTP: %s has no %s\n", path.c_str(), name.c_str());
+                ok = false;
+            }
+            return t;
+        };
+        auto put = [&](const std::string& name) { return put_t(tensor(name)); };
+        auto vec = [&](const std::string& name, float shift) { return vec_t(tensor(name), shift); };
+        // the hyper-connection norms are zero-centred too: (1 + w) gives 68 % of drafts kept, w alone 40 %
+        const float hc_shift = std::getenv("LIMBO_MTP_HC_SHIFT") ? float(std::atof(std::getenv("LIMBO_MTP_HC_SHIFT"))) : 1.0f;
+        const std::string L = "mtp.layers.0.";
+        M.fc_e = put("mtp.fc_embedding.weight");
+        M.fc_h = put("mtp.fc_hidden.weight");
+        M.pre_e = vec("mtp.pre_fc_norm_embedding.weight", 1.0f);
+        M.pre_h = vec("mtp.pre_fc_norm_hidden.weight", 1.0f);
+        auto hcm = [&](const std::string& base, Layer::Hc* o, bool inject) {
+            o->norm = vec(base + "hc_norm.weight", hc_shift);
+            o->down = put(base + "input_mix_weight_down.weight");
+            o->up = put(base + "input_mix_weight_up.weight");
+            if (inject) o->inject = put(base + "block_inject_weight.weight");
+        };
+        hcm(L + "attn_hyper_connection.", &M.hca, true);
+        hcm(L + "mlp_hyper_connection.", &M.hcf, true);
+        hcm("mtp.hyper_connection_mixer.", &M.mix, false);
+        M.q = put(L + "self_attn.q_proj.weight");
+        M.k = put(L + "self_attn.k_proj.weight");
+        M.v = put(L + "self_attn.v_proj.weight");
+        M.o = put(L + "self_attn.o_proj.weight");
+        M.qn = vec(L + "self_attn.q_norm.weight", 1.0f);
+        M.kn = vec(L + "self_attn.k_norm.weight", 1.0f);
+        M.router = put(L + "mlp.gate.weight");
+        M.sh_gate = put(L + "mlp.shared_expert.gate_proj.weight");
+        M.sh_up = put(L + "mlp.shared_expert.up_proj.weight");
+        M.sh_down = put(L + "mlp.shared_expert.down_proj.weight");
+        M.shgate = vec(L + "mlp.shared_expert_gate.weight", 0.0f);
+        M.gu = put(L + "mlp.experts.gate_up_proj");
+        M.dn = put(L + "mlp.experts.down_proj");
+        if (!ok) return false;
         const gguf::Tensor* gu = f->tensor(L + "mlp.experts.gate_up_proj");
         const gguf::Tensor* dn = f->tensor(L + "mlp.experts.down_proj");
         M.n_exp = int(gu->ne[2]);
@@ -233,6 +363,7 @@ bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
     M.emb = fa(size_t(R) * e);
     M.en = fa(size_t(R) * e);
     M.ev = fa(size_t(R) * e);
+    if (M.eh.p) M.eh_in = fa(size_t(R) * size_t(hc) * 2 * size_t(e));
     const size_t qw = size_t(cc.n_head) * cc.hd, kvw = size_t(cc.n_head_kv) * cc.hd;
     M.qfull = fa(size_t(R) * 2 * qw);
     M.kbuf = fa(size_t(R) * kvw);
@@ -261,10 +392,9 @@ bool Gpu::Impl::q4e_mtp_load(const model::Model& m) {
         std::fprintf(stderr, "q4e MTP: not loaded (%s)\n", !ok ? "a device allocation or copy failed" : "no window workspace");
         return false;
     }
-    uint64_t bytes = 0;
-    for (const auto& t : f->tensors()) bytes += t.nbytes;
-    std::fprintf(stderr, "q4e MTP: %s, %d experts (type %u), %.0f MiB on the device, %d cells\n", path.c_str(), M.n_exp,
-                 M.gu.type, double(bytes) / 1048576.0, M.cap);
+    const uint32_t exp_type = M.gu.p ? M.gu.type : M.ge.type;
+    std::fprintf(stderr, "q4e MTP: %s, %d experts (type %u), %.0f MiB on the device, %d cells\n", label.c_str(), M.n_exp,
+                 exp_type, double(bytes) / 1048576.0, M.cap);
     M.ready = true;
     return true;
 }
@@ -292,11 +422,16 @@ bool Gpu::Impl::q4e_mtp_rows(const int32_t* tokens, int T, int q0, bool h_from_m
     // the two inputs
     if (!embed_rows(embd.type, embd.p, M.d_tok, T, M.emb, e, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
     ops::rmsnorm_rows(M.emb, M.pre_e, M.en, T, e, eps, s);
-    if (!gemv_rows(M.fc_e.type, M.fc_e.p, M.en, e, M.ev, e, e, e, T, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
     ops::rmsnorm_rows(M.hin, M.pre_h, M.hn, T, pitch, eps, s);
-    for (int st = 0; st < hc; ++st)
-        if (!gemv_rows(M.fc_h.type, M.fc_h.p, M.hn + size_t(st) * e, pitch, M.h + size_t(st) * e, pitch, e, e, T, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
-    add_e_k<<<dim3(unsigned((pitch + 255) / 256), unsigned(T)), 256, 0, s>>>(M.st, M.h, M.ev, hc, e, T);
+    if (M.eh.p) {
+        concat_eh_k<<<dim3(unsigned((2 * e + 255) / 256), unsigned(T * hc)), 256, 0, s>>>(M.eh_in, M.en, M.hn, hc, e, T);
+        if (!gemv_rows(M.eh.type, M.eh.p, M.eh_in, 2 * e, M.st, e, e, 2 * e, T * hc, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
+    } else {
+        if (!gemv_rows(M.fc_e.type, M.fc_e.p, M.en, e, M.ev, e, e, e, T, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
+        for (int st = 0; st < hc; ++st)
+            if (!gemv_rows(M.fc_h.type, M.fc_h.p, M.hn + size_t(st) * e, pitch, M.h + size_t(st) * e, pitch, e, e, T, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
+        add_e_k<<<dim3(unsigned((pitch + 255) / 256), unsigned(T)), 256, 0, s>>>(M.st, M.h, M.ev, hc, e, T);
+    }
     // attention
     const int qw = cc.n_head * cc.hd, kvw = cc.n_head_kv * cc.hd;
     if (!q4e_hc_read_rows(M.hca, M.st, T)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
@@ -316,8 +451,17 @@ bool Gpu::Impl::q4e_mtp_rows(const int32_t* tokens, int T, int q0, bool h_from_m
     const int nu = M.n_used, pairs = T * nu;
     if (!gemv_rows(M.router.type, M.router.p, qrw.mixed, e, M.rlog, M.n_exp, M.n_exp, e, T, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
     if (!dec::topk(M.rlog, M.n_exp, nu, T, M.ids, M.wts, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
-    if (!gemv_experts(M.gu.type, M.gu.p, M.gu_bytes, M.ids, pairs, qrw.mixed, e, M.gub, 2 * M.nff, e, s, nu)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
-    swiglu_split_k<<<(pairs * M.nff + 255) / 256, 256, 0, s>>>(M.gub, M.hh, M.nff, pairs * M.nff);
+    if (M.ue.p) {
+        float* gb = M.gub;
+        float* ub = M.gub + size_t(pairs) * size_t(M.nff);
+        if (!gemv_experts(M.ge.type, M.ge.p, M.ge_bytes, M.ids, pairs, qrw.mixed, e, gb, M.nff, e, s, nu) ||
+            !gemv_experts(M.ue.type, M.ue.p, M.ue_bytes, M.ids, pairs, qrw.mixed, e, ub, M.nff, e, s, nu))
+            { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
+        ops::swiglu(gb, ub, M.hh, pairs * M.nff, s);
+    } else {
+        if (!gemv_experts(M.gu.type, M.gu.p, M.gu_bytes, M.ids, pairs, qrw.mixed, e, M.gub, 2 * M.nff, e, s, nu)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
+        swiglu_split_k<<<(pairs * M.nff + 255) / 256, 256, 0, s>>>(M.gub, M.hh, M.nff, pairs * M.nff);
+    }
     if (!gemv_experts(M.dn.type, M.dn.p, M.dn_bytes, M.ids, pairs, M.hh, M.nff, M.dnb, e, M.nff, s, 1)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
     if (!gemv_rows(M.sh_gate.type, M.sh_gate.p, qrw.mixed, e, M.gs, M.nsh, M.nsh, e, T, s) ||
         !gemv_rows(M.sh_up.type, M.sh_up.p, qrw.mixed, e, M.us, M.nsh, M.nsh, e, T, s))
@@ -354,11 +498,16 @@ bool Gpu::Impl::q4e_mtp_front(const float* R_rows, const int32_t* next_tokens, i
             !embed_rows(embd.type, embd.p, M.d_tok, T, M.emb, e, s))
             return false;
         ops::rmsnorm_rows(M.emb, M.pre_e, M.en, T, e, eps, s);
-        if (!gemv_rows(M.fc_e.type, M.fc_e.p, M.en, e, M.ev, e, e, e, T, s)) return false;
         ops::rmsnorm_rows(M.hin, M.pre_h, M.hn, T, pitch, eps, s);
-        for (int st = 0; st < hc; ++st)
-            if (!gemv_rows(M.fc_h.type, M.fc_h.p, M.hn + size_t(st) * e, pitch, M.h + size_t(st) * e, pitch, e, e, T, s)) return false;
-        add_e_k<<<dim3(unsigned((pitch + 255) / 256), unsigned(T)), 256, 0, s>>>(M.st, M.h, M.ev, hc, e, T);
+        if (M.eh.p) {
+            concat_eh_k<<<dim3(unsigned((2 * e + 255) / 256), unsigned(T * hc)), 256, 0, s>>>(M.eh_in, M.en, M.hn, hc, e, T);
+            if (!gemv_rows(M.eh.type, M.eh.p, M.eh_in, 2 * e, M.st, e, e, 2 * e, T * hc, s)) return false;
+        } else {
+            if (!gemv_rows(M.fc_e.type, M.fc_e.p, M.en, e, M.ev, e, e, e, T, s)) return false;
+            for (int st = 0; st < hc; ++st)
+                if (!gemv_rows(M.fc_h.type, M.fc_h.p, M.hn + size_t(st) * e, pitch, M.h + size_t(st) * e, pitch, e, e, T, s)) return false;
+            add_e_k<<<dim3(unsigned((pitch + 255) / 256), unsigned(T)), 256, 0, s>>>(M.st, M.h, M.ev, hc, e, T);
+        }
         if (!q4e_hc_read_rows(M.hca, M.st, T) ||   // no q: the prep's query output is not read
             !gemv_rows(M.k.type, M.k.p, qrw.mixed, e, M.kbuf, kvw, kvw, e, T, s) ||
             !gemv_rows(M.v.type, M.v.p, qrw.mixed, e, M.vbuf, kvw, kvw, e, T, s))
@@ -387,11 +536,19 @@ bool Gpu::Impl::q4e_mtp_prompt(const float* R_rows, const int32_t* next_tokens, 
             !embed_rows(embd.type, embd.p, qpf.ids, T, qpf.x, e, s))
             return false;
         ops::rmsnorm_rows(qpf.x, M.pre_e, qpf.out, T, e, eps, s);
-        if (!q4e_mm(M.fc_e, qpf.out, e, qpf.shared, e, e, e, T)) return false;
         ops::rmsnorm_rows(R_rows + size_t(i0) * pitch, M.pre_h, qpf.pkey, T, pitch, eps, s);
-        for (int st = 0; st < hc; ++st)
-            if (!q4e_mm(M.fc_h, qpf.pkey + size_t(st) * e, pitch, qpf.pgated + size_t(st) * e, pitch, e, e, T)) return false;
-        add_e_k<<<dim3(unsigned((pitch + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.pnrm, qpf.pgated, qpf.shared, hc, e, T);
+        if (M.eh.p) {
+            for (int st = 0; st < hc; ++st) {
+                concat_eh_stream_k<<<dim3(unsigned((2 * e + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.pgated, qpf.out, qpf.pkey, hc, e, st, T);
+                if (!q4e_mm(M.eh, qpf.pgated, 2 * e, qpf.x, e, e, 2 * e, T)) return false;
+                scatter_stream_k<<<dim3(unsigned((e + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.pnrm, qpf.x, hc, e, st, T);
+            }
+        } else {
+            if (!q4e_mm(M.fc_e, qpf.out, e, qpf.shared, e, e, e, T)) return false;
+            for (int st = 0; st < hc; ++st)
+                if (!q4e_mm(M.fc_h, qpf.pkey + size_t(st) * e, pitch, qpf.pgated + size_t(st) * e, pitch, e, e, T)) return false;
+            add_e_k<<<dim3(unsigned((pitch + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.pnrm, qpf.pgated, qpf.shared, hc, e, T);
+        }
         if (!q4e_hc_read_pf(M.hca, qpf.pnrm, T) || !q4e_mm(M.k, qpf.mixed, e, qpf.kbuf, kvw, kvw, e, T) ||
             !q4e_mm(M.v, qpf.mixed, e, qpf.vbuf, kvw, kvw, e, T))
             return false;
