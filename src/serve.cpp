@@ -1481,6 +1481,7 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         return;
     }
     ++stats_.completed;
+    vlog::note(stats_.completed.load(std::memory_order_relaxed));
     if (finish == "stop" && !msg.calls.empty()) finish = "tool_calls";
     if (msg.has_reasoning)
         remember_thinking(cr.messages,
@@ -1641,7 +1642,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
             o.cfg.api_keys.emplace_back(v);
         } else if (is("--log-prompts")) o.cfg.log_prompts = true;
         else if (is("-v") || is("--verbose")) o.cfg.verbose = std::max(o.cfg.verbose, 1);
-        else if (is("-vv")) o.cfg.verbose = 2;
+        else if (is("-vv") || is("--vvv")) o.cfg.verbose = 2;
         else if (is("--quiet")) o.cfg.log = false;
         else {
             usage(spec);
