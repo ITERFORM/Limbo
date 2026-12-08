@@ -221,7 +221,8 @@ int InkBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     ++S.cycles;
     S.drafted += nd;
     S.accepted += j;
-    S.ema_acc = 0.8 * S.ema_acc + 0.2 * double(j);
+    // Track the accepted fraction, not the raw accepted-token count: draft caps vary over time.
+    S.ema_acc = 0.8 * S.ema_acc + 0.2 * (double(j) / double(nd));
     if (j == 0 && S.ema_acc < 0.25) {
         S.cooldown = 4;
         S.dyn_k = std::max(1, S.dyn_k - 1);
