@@ -71,9 +71,23 @@ def fetch(files, sizes, look_local=True):
     return [have(f, look_local) or hf_hub_download(repo, f) for f in files]
 sizes = listing()
 shard = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+def sidecar(first):
+    """The n-gram table of a Qwen4 repo: one file for every build, shipped as ngram/<name>.gguf, and the last shard of a build
+    under another name. The one already here (BF16 before Q8_0), else the Q8_0 (half the download; LIMBO_HF_NGRAM=bf16 takes the BF16)."""
+    base = os.path.basename(first)
+    cands = [f for f in sizes if f.endswith(".gguf") and re.search(r"-ngram-", os.path.basename(f))]
+    if not cands:
+        return None
+    fam = lambda f: len(os.path.commonprefix([base, os.path.basename(f)]))
+    cands = [f for f in cands if fam(f) == max(fam(c) for c in cands)]
+    here = [f for f in cands if have(f, True)]
+    if here:
+        return sorted(here, key=lambda f: "bf16" not in os.path.basename(f).lower())[0]
+    want = os.environ.get("LIMBO_HF_NGRAM", "q8_0").lower()
+    return sorted(cands, key=lambda f: (want not in os.path.basename(f).lower(), sizes.get(f, 0)))[0]
 if mode == "model":
     skip = re.compile(r"mmproj|dflash|dspark|imatrix", re.I)
-    table = re.compile(r"-PLE-")   # a lookup table shipped beside a model: GGUF in name, not a model
+    table = re.compile(r"-(PLE|ngram)-")   # a lookup table shipped beside a model: GGUF in name, not a model
     firsts = [f for f in sizes if f.endswith(".gguf") and not skip.search(os.path.basename(f))
               and not table.search(os.path.basename(f))
               and (not shard.search(f) or shard.search(f).group(1) == "00001")]
@@ -107,11 +121,18 @@ if mode == "model":
     first = cand[0]
     m = shard.search(first)
     files = [first] if not m else [first[:m.start()] + "-%05d-of-%s.gguf" % (k, m.group(2)) for k in range(1, int(m.group(2)) + 1)]
+    side = None
     if m:
         # A split set can ship a shard under another name: the Engram tables of a DeepSeek-V4 build are the last shard
         # of it, shipped as its own file and linked to the shard's name. Fetch only names the repo holds or a local
         # file answers for, and never spend the download on a set with a gap in it.
         absent = [f for f in files if f not in sizes and not have(f, True)]
+        if absent == files[-1:]:   # only the last shard is missing: a Qwen4 repo ships it as ngram/<name>.gguf
+            side = sidecar(first)
+            if side:
+                print("limbo -hf: %s is the n-gram table of every build here and the last shard of this one; using it as %s"
+                      % (side, os.path.basename(files[-1])), file=sys.stderr)
+                absent = []
         if absent:
             names = ", ".join(os.path.basename(f) for f in absent)
             remedy = ("link the file to that name beside the other shards, or put it in LIMBO_MODEL_DIRS"
@@ -122,7 +143,19 @@ if mode == "model":
             print("limbo -hf: %s is neither in the repo nor local (%s); fetching the rest" % (names, remedy),
                   file=sys.stderr)
             files = [f for f in files if f not in absent]
-    print(fetch(files, sizes)[0])
+    if side:
+        paths = fetch(files[:-1] + [side], sizes)
+        link = os.path.join(os.path.dirname(paths[0]), os.path.basename(files[-1]))
+        if os.path.islink(link) and not os.path.exists(link):
+            os.remove(link)   # left by a table that has since moved
+        if not os.path.lexists(link):
+            try:
+                os.symlink(paths[-1], link)
+            except OSError as e:
+                fail("cannot link %s as %s (%s): link it there yourself" % (paths[-1], link, e))
+        print(paths[0])
+    else:
+        print(fetch(files, sizes)[0])
 elif mode == "file":
     print(fetch([arg], sizes)[0])
 elif mode == "repo":
