@@ -24,7 +24,7 @@ context into agent execution, **Limbo** executes the models underneath. Independ
 
 | | |
 |---|---|
-| Start | `limbo -hf ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_XXS` finds or fetches the file, then fits itself to the card |
+| Start | `limbo -hf ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_XXS` finds or fetches the file, checks the cached copy against the repo's hash at every start and, if the repo changed it, asks to replace it (y/n), then fits itself to the card |
 | Fits itself | drafter, K/V format, context up to 262,144 positions, checkpoints and slots, planned from free VRAM at open |
 | Speculation | Not either/or: the MTP block, n-gram matches and the DFlash2 drafter all draft, and every cycle takes the one expected to give the most tokens per millisecond (Inkling-2: DSpark). Every draft is verified before it is committed |
 | Verification | CPU reference against a llama.cpp oracle, GPU against the CPU, every measured number here checked against its artifact |

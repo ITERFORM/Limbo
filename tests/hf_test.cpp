@@ -84,5 +84,36 @@ int main() {
         CHECK(!ok && err.find("the lookup failed") != std::string::npos,
               "a split set with a gap and no table still fails (the helper's message goes to stderr, above)");
     }
+    {   // the cache names a blob by the repo's hash for the file: the same name is current, another is outdated
+        const std::string dir2 = "models--fresh--chk-GGUF";
+        const std::string h1(64, 'a'), h2(64, 'b');
+        const fs::path r = hub / dir2;
+        fs::create_directories(r / "refs");
+        fs::create_directories(r / "snapshots" / "abc123");
+        std::ofstream(r / "refs" / "main") << "abc123";
+        touch(r / "blobs" / h1, "weights");
+        fs::create_symlink(fs::path("../../blobs") / h1, r / "snapshots" / "abc123" / "chk-Q4_K_M.gguf");
+        const fs::path idents = root / "idents.json";
+        setenv("LIMBO_HF_IDENTS", idents.c_str(), 1);
+
+        touch(idents, "{\"chk-Q4_K_M.gguf\": \"" + h1 + "\"}");
+        bool ok = limbo::hf::model("fresh/chk-GGUF:Q4_K_M", &path, &err);
+        CHECK(ok && fs::path(path).filename() == "chk-Q4_K_M.gguf", "a cached file with the repo's hash is used as it is");
+
+        touch(idents, "{\"chk-Q4_K_M.gguf\": \"" + h2 + "\"}");
+        const fs::path link = r / "snapshots" / "abc123" / "chk-Q4_K_M.gguf";
+        unsetenv("LIMBO_HF_UPDATE");   // no terminal here: no question, the outdated copy stays
+        ok = limbo::hf::model("fresh/chk-GGUF:Q4_K_M", &path, &err);
+        CHECK(ok && fs::exists(path) && fs::exists(r / "blobs" / h1), "a changed file with nobody to ask is kept, not replaced");
+        setenv("LIMBO_HF_UPDATE", "no", 1);
+        ok = limbo::hf::model("fresh/chk-GGUF:Q4_K_M", &path, &err);
+        CHECK(ok && fs::exists(path) && fs::exists(r / "blobs" / h1), "LIMBO_HF_UPDATE=no keeps it too");
+        setenv("LIMBO_HF_UPDATE", "yes", 1);   // offline the new copy cannot be had: the outdated one is used, and not removed
+        ok = limbo::hf::model("fresh/chk-GGUF:Q4_K_M", &path, &err);
+        CHECK(ok && fs::exists(path) && fs::exists(r / "blobs" / h1) && fs::exists(link),
+              "LIMBO_HF_UPDATE=yes with the new copy out of reach falls back on the outdated one and does not remove it");
+        unsetenv("LIMBO_HF_UPDATE");
+        unsetenv("LIMBO_HF_IDENTS");
+    }
     return limbo::test::finish("hf");
 }
