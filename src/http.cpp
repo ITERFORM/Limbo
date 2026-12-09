@@ -383,6 +383,7 @@ std::unique_ptr<Server> Server::listen(const std::string& host, int port, std::s
 
 Server::~Server() {
     for (int fd : parked_) ::close(fd);
+    for (const auto& s : silent_) ::close(s.first);
     if (listen_fd_ >= 0) ::close(listen_fd_);
 }
 
@@ -481,6 +482,50 @@ bool Server::serve_one(const Handler& h, int timeout_ms) {
     if (fd < 0) return false;
     handle_fd(fd, h);
     return true;
+}
+
+bool Server::next(Incoming* out, int timeout_ms) {
+    auto now_ms = [] { return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    const long long until = now_ms() + std::max(0, timeout_ms);
+    std::vector<pollfd> p;
+    for (;;) {
+        for (int k = 0; k < 64; ++k) {
+            const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (fd < 0) break;
+            silent_.emplace_back(fd, now_ms() + opt_.header_timeout_ms);
+        }
+        for (size_t i = 0; i < silent_.size();) {
+            const int fd = silent_[i].first;
+            char c;
+            const ssize_t n = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+            const bool dead = n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) || (n < 0 && now_ms() > silent_[i].second);
+            if (n <= 0 && !dead) {
+                ++i;
+                continue;
+            }
+            silent_.erase(silent_.begin() + long(i));
+            if (dead) {
+                ::close(fd);
+                continue;
+            }
+            std::unique_ptr<Conn> conn(new Conn(fd, nullptr, opt_.write_timeout_ms));
+            Request req;
+            int status = 0;
+            std::string msg;
+            if (!read_request(fd, opt_, opt_.header_timeout_ms, &req, &status, &msg)) {
+                if (status) conn->respond(status, "application/json", json_error_body(msg, "invalid_request_error"));
+                continue;
+            }
+            out->request = std::move(req);
+            out->conn = std::move(conn);
+            return true;
+        }
+        const long long left = until - now_ms();
+        if (left <= 0) return false;
+        p.assign(1, pollfd{listen_fd_, POLLIN, 0});
+        for (const auto& s : silent_) p.push_back(pollfd{s.first, POLLIN, 0});
+        if (::poll(p.data(), nfds_t(p.size()), int(left)) < 0 && errno != EINTR) return false;
+    }
 }
 
 void Server::run(const Handler& h, const std::atomic<bool>& stop) {
