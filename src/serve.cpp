@@ -163,17 +163,40 @@ uint64_t Sampler::next() {
 
 double Sampler::uniform() { return double(next() >> 11) * (1.0 / 9007199254740992.0); }
 
+const float* Sampler::apply_penalties(const float* lg, int n) {
+    if (p_.presence_penalty == 0.0 || seen_ids_.empty() || n <= 0) return lg;
+    penalized_.assign(lg, lg + n);
+    const float pen = float(p_.presence_penalty);
+    for (int32_t id : seen_ids_)
+        if (id >= 0 && id < n) penalized_[size_t(id)] -= pen;
+    return penalized_.data();
+}
+
+void Sampler::observe(int32_t tok, int n) {
+    if (p_.presence_penalty == 0.0 || tok < 0 || tok >= n) return;
+    if (seen_.size() < size_t(n)) seen_.assign(size_t(n), 0);
+    if (!seen_[size_t(tok)]) {
+        seen_[size_t(tok)] = 1;
+        seen_ids_.push_back(tok);
+    }
+}
+
 int32_t Sampler::sample(const float* lg, int n) {
+    lg = apply_penalties(lg, n);
+    auto finish = [&](int32_t tok) {
+        observe(tok, n);
+        return tok;
+    };
     const int best = argmax(lg, n);
     const float lmax = lg[best];
-    if (p_.temperature <= 0 || n <= 1 || !std::isfinite(lmax)) return best;
+    if (p_.temperature <= 0 || n <= 1 || !std::isfinite(lmax)) return finish(best);
     const double inv_t = 1.0 / p_.temperature;
     auto weight = [&](int i) { return std::exp((double(lg[i]) - double(lmax)) * inv_t); };
 
     const bool truncate = p_.top_k > 0 || p_.top_p < 1.0 || p_.min_p > 0.0;
     if (!truncate) {  // an exact draw from the full softmax
         const double z = vocab::mass(lg, n, lmax, float(inv_t), &part_);
-        return draw(lg, n, lmax, uniform() * z, -1, 0, best);
+        return finish(draw(lg, n, lmax, uniform() * z, -1, 0, best));
     }
 
     double acc = 0;
@@ -182,9 +205,9 @@ int32_t Sampler::sample(const float* lg, int n) {
     double c = 0;
     for (size_t r = 0; r < kept; ++r) {
         c += weight(idx_[r]);
-        if (c > u) return idx_[r];
+        if (c > u) return finish(idx_[r]);
     }
-    return idx_[kept - 1];
+    return finish(idx_[kept - 1]);
 }
 
 int32_t Sampler::draw(const float* lg, int n, float lmax, double u, int skip, double wskip, int32_t fallback) {
@@ -246,13 +269,18 @@ size_t Sampler::kept_set(const float* lg, int n, float lmax, double* total) {
 
 int32_t Sampler::sample_draft(const float* lg, int n, int32_t draft, bool* kept) {
     *kept = false;
+    if (draft < 0 || draft >= n) return sample(lg, n);
+    lg = apply_penalties(lg, n);
+    auto finish = [&](int32_t tok) {
+        observe(tok, n);
+        return tok;
+    };
     const int best = argmax(lg, n);
     const float lmax = lg[best];
     if (p_.temperature <= 0 || n <= 1 || !std::isfinite(lmax)) {
         *kept = best == draft;
-        return best;
+        return finish(best);
     }
-    if (draft < 0 || draft >= n) return sample(lg, n);
     const double inv_t = 1.0 / p_.temperature;
     auto weight = [&](int i) { return std::exp((double(lg[i]) - double(lmax)) * inv_t); };
     const bool truncate = p_.top_k > 0 || p_.top_p < 1.0 || p_.min_p > 0.0;
@@ -268,20 +296,20 @@ int32_t Sampler::sample_draft(const float* lg, int n, int32_t draft, bool* kept)
     }
     if (uniform() * z < wd) {
         *kept = true;
-        return draft;
+        return finish(draft);
     }
     // the same distribution without the draft
     const double u = uniform() * (z - wd);
-    if (!truncate) return draw(lg, n, lmax, u, draft, wd, best != draft ? best : (draft == 0 ? 1 : 0));
+    if (!truncate) return finish(draw(lg, n, lmax, u, draft, wd, best != draft ? best : (draft == 0 ? 1 : 0)));
     double c = 0;
     int32_t last = -1;
     for (size_t r = 0; r < nk; ++r) {
         if (idx_[r] == draft) continue;
         last = idx_[r];
         c += weight(idx_[r]);
-        if (c > u) return idx_[r];
+        if (c > u) return finish(idx_[r]);
     }
-    return last >= 0 ? last : best;
+    return finish(last >= 0 ? last : best);
 }
 
 // ---- Service --------------------------------------------------------------------------------------
@@ -989,6 +1017,10 @@ bool Service::parse_request(const Value& body, ChatRequest* out, std::string* er
     if (const Value* v = body.find("top_k"); v && !v->is_null()) {
         if (!as_number(v, &d) || d < 0 || d != std::floor(d) || d > 1e9) return bad("'top_k' must be a non-negative integer");
         out->sampling.top_k = int(d);
+    }
+    if (const Value* v = body.find("presence_penalty"); v && !v->is_null()) {
+        if (!as_number(v, &d) || d < -2 || d > 2) return bad("'presence_penalty' must be a number in [-2, 2]");
+        out->sampling.presence_penalty = d;
     }
     if (const Value* v = body.find("seed"); v && !v->is_null()) {
         if (!v->is_int()) return bad("'seed' must be an integer");
@@ -1749,7 +1781,7 @@ Task Service::run(Job& j) {
     try {
         const double t0 = now_s();
         Sampler sampler(cr.sampling, uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^ counter_);
-        const bool greedy = cr.sampling.temperature <= 0;
+        const bool greedy = cr.sampling.temperature <= 0 && cr.sampling.presence_penalty == 0.0;
         const int nv = be_.n_vocab();
         // The selected token's log-probability plus the row's top few, in place: O(n_vocab) per generated token, nothing
         // against the step's own cost. log-sum-exp with the max cancelled first; the top few by nth_element.
@@ -2149,7 +2181,7 @@ void usage(const MainSpec& spec) {
     std::fprintf(stderr,
                  "usage: %s -m model.gguf | -hf org/repo[:QUANT]  [--host 127.0.0.1] [--port 8080] [--ctx auto|N|max] [--threads 6]\n"
                  "                   [--model-name NAME] [--max-tokens N (0: to the context end)] [--temperature T] [--top-k K]\n"
-                 "                   [--top-p P] [--min-p P] (sampling defaults: the model file's) [--log-prompts] [--quiet] [-v | -vv]\n"
+                 "                   [--top-p P] [--min-p P] [--presence-penalty P] (sampling defaults: the model file's) [--log-prompts] [--quiet] [-v | -vv]\n"
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
                  "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap N (0: automatic)] [--preserve-thinking on|off]\n"
                  "                   [--slots auto|N (requests served side by side, as many as fit up to 8; aliases --parallel -np --sessions)] [--vram-reserve-mib 256]%s\n",
@@ -2167,13 +2199,14 @@ SamplerParams model_sampling(const gguf::File& g, SamplerParams s) {
     if (auto v = in("general.sampling.top_k", 0, 1e9)) s.top_k = int(*v);
     if (auto v = in("general.sampling.top_p", 0, 1)) s.top_p = *v;
     if (auto v = in("general.sampling.min_p", 0, 1)) s.min_p = *v;
+    if (auto v = in("general.sampling.presence_penalty", -2, 2)) s.presence_penalty = *v;
     return s;
 }
 
 int run_main(int argc, char** argv, const MainSpec& spec) {
     MainOptions o;
     bool have_model = false, checkpoints_set = false, slots_set = false;
-    std::optional<double> temperature, top_k, top_p, min_p;  // flags: they beat the model file
+    std::optional<double> temperature, top_k, top_p, min_p, presence_penalty;  // flags: they beat the model file
     for (int i = 1; i < argc; ++i) {
         auto is = [&](const char* a) { return std::strcmp(argv[i], a) == 0; };
         auto val = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -2196,6 +2229,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (is("--top-k") && (v = val())) top_k = std::atoi(v);
         else if (is("--top-p") && (v = val())) top_p = std::atof(v);
         else if (is("--min-p") && (v = val())) min_p = std::atof(v);
+        else if (is("--presence-penalty") && (v = val())) presence_penalty = std::clamp(std::atof(v), -2.0, 2.0);
         else if (spec.gpu && is("--min-free-gb") && (v = val())) o.min_free_gb = std::atof(v);
         else if (spec.gpu && is("--kv") && (v = val())) o.kv = v;
         else if (spec.gpu && is("--prefill-planes") && (v = val())) o.prefill_planes = std::atoi(v);
@@ -2328,9 +2362,11 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     if (top_k) o.cfg.sampling.top_k = int(*top_k);
     if (top_p) o.cfg.sampling.top_p = *top_p;
     if (min_p) o.cfg.sampling.min_p = *min_p;
+    if (presence_penalty) o.cfg.sampling.presence_penalty = *presence_penalty;
     if (o.cfg.log && o.cfg.verbose >= 1)
-        vlog::line("boot", vlog::fmt("sampling defaults: temperature %g  top_k %d  top_p %g  min_p %g", o.cfg.sampling.temperature, o.cfg.sampling.top_k,
-                                     o.cfg.sampling.top_p, o.cfg.sampling.min_p));
+        vlog::line("boot", vlog::fmt("sampling defaults: temperature %g  top_k %d  top_p %g  min_p %g  presence_penalty %g",
+                                     o.cfg.sampling.temperature, o.cfg.sampling.top_k, o.cfg.sampling.top_p, o.cfg.sampling.min_p,
+                                     o.cfg.sampling.presence_penalty));
 
     Service service(*backend, tokenizer, *renderer, o.cfg);
     auto server = http::Server::listen(o.host, o.port, &err);
