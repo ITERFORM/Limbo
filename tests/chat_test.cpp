@@ -442,6 +442,68 @@ void check_roundtrip(const limbo::chat::Renderer& r) {
 
 }  // namespace
 
+// ---- media stripping: no vision pipeline means no orphan placeholders ----
+
+void check_strip_media(const limbo::chat::Renderer& r) {
+    using namespace limbo::chat;
+    const Value kw = json("{}");
+    const Value no_tools = Value::array();
+    // The paired render is the point: the same message with its image part intact renders an orphan
+    // <|image_pad|> (the confabulation trigger); stripped, the prompt carries the honest marker
+    // and no vision tokens at all.
+    {
+        const Value msgs = json(R"([{"role":"user","content":[
+            {"type":"image","url":"https://x.example/cat.jpg"},
+            {"type":"text","text":"who are u"}]}])");
+        std::string raw, out, err;
+        CHECK(r.apply(msgs, no_tools, true, kw, Value::undefined(), &raw, &err), "strip: the intact message renders");
+        CHECK(raw.find("<|image_pad|>") != std::string::npos, "strip: intact, the template emits an orphan vision placeholder");
+        int dropped = -1;
+        const Value n = strip_media(msgs, &dropped);
+        CHECK(dropped == 1, "strip: the image part is counted");
+        CHECK(msgs.list()[0].find("content")->list().size() == 2 &&
+                  msgs.list()[0].find("content")->list()[0].find("type")->s() == "image",
+              "strip: the input is not modified");
+        CHECK(r.apply(n, no_tools, true, kw, Value::undefined(), &out, &err), "strip: the stripped message renders");
+        CHECK(out.find("<|vision_start|>") == std::string::npos && out.find("<|image_pad|>") == std::string::npos,
+              "strip: no vision tokens survive");
+        CHECK(out.find("[limbo:") != std::string::npos && out.find("who are u") != std::string::npos,
+              "strip: the marker replaces the media, the text survives");
+    }
+    {  // OpenAI spelling, media-only content, audio and video
+        const Value oai = json(R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}])");
+        int dropped = 0;
+        const Value n = strip_media(oai, &dropped);
+        CHECK(dropped == 1 && n.list()[0].find("content")->list().size() == 1, "strip: an OpenAI image_url part is dropped");
+        CHECK(n.list()[0].find("content")->list()[0].find("type")->s() == "text", "strip: what remains is the marker alone");
+        const Value av = json(R"([{"role":"user","content":[
+            {"type":"input_audio","input_audio":{"data":"AA"}},
+            {"type":"video","video":"clip.mp4"},
+            {"type":"text","text":"hi"}]}])");
+        dropped = 0;
+        const Value n2 = strip_media(av, &dropped);
+        CHECK(dropped == 2, "strip: audio and video parts are counted");
+        CHECK(n2.list()[0].find("content")->list().size() == 2, "strip: the text part survives both");
+    }
+    {  // a part that carries both a text and a media key must not slip past as text
+        const Value mixed = json(R"([{"role":"user","content":[{"type":"text","text":"look","image":"x.png"}]}])");
+        int dropped = 0;
+        const Value n = strip_media(mixed, &dropped);
+        CHECK(dropped == 1, "strip: media keys veto, even beside a text part");
+    }
+    {  // string content and media-free conversations pass through untouched
+        const Value msgs = json(R"([{"role":"user","content":"who are u"},{"role":"assistant","content":"I am limbo."}])");
+        int dropped = -1;
+        const Value n = strip_media(msgs, &dropped);
+        CHECK(dropped == 0, "strip: nothing is dropped");
+        CHECK(n.list()[0].find("content")->s() == "who are u" && n.list()[1].find("content")->s() == "I am limbo.",
+              "strip: string content is untouched");
+        std::string out, err;
+        CHECK(r.apply(n, no_tools, true, kw, Value::undefined(), &out, &err), "strip: a text-only conversation renders");
+        CHECK(out.find("[limbo:") == std::string::npos, "strip: no marker without media");
+    }
+}
+
 int main() {
     const char* env = std::getenv("LIMBO_CHAT_FIXTURES");
     const fs::path dir = env && *env ? env : "bench/fixtures/chat";
@@ -463,6 +525,7 @@ int main() {
     check_jinja_cases(dir);
     check_parser();
     check_roundtrip(*r);
+    check_strip_media(*r);
 
     {  // the bytes of a utf-8 helper pair
         using limbo::chat::utf8_complete_prefix;
@@ -472,6 +535,101 @@ int main() {
               "utf8: an incomplete trailing sequence is cut off, a complete one kept");
         CHECK(utf8_sanitize("a\xFF""b\xC3") == "a\xEF\xBF\xBD""b\xEF\xBF\xBD", "utf8: invalid bytes become U+FFFD");
         CHECK(utf8_sanitize("\xC3\xA9\xE6\x97\xA5") == "\xC3\xA9\xE6\x97\xA5", "utf8: valid text is unchanged");
+    }
+
+    {  // the data mask: a special-token literal inside DATA stays ordinary text when the flat prompt
+        // is re-tokenized. collect_data_spans records the data leaves, mask_data_strings masks the
+        // rendered occurrences that contain one, so tok::Options::mask can protect them from
+        // match_special. The template's own markers (outside the mask) are still parsed.
+        using SVec = std::vector<std::pair<std::string_view, int32_t>>;
+        // Shaped like the qwen4 vocab: control + user-defined, longest-first. The literals are the
+        // real ones (tokenizer-compat/tokenizer_config.json 248044-248076): the im_start and im_end
+        // chat markers, the tool_call marker, and synthetics for the ordering cases.
+        const SVec specials = {
+            {"<​|im_start|>", 248045}, {"<​tool_call>", 248058}, {"<​|im_end|>", 248046},
+            {"abc", 1}, {"ab", 2},  // synthetic, for longest-first and one-byte cases
+            {"z", 9},
+        };
+
+        // collect_data_spans: content, reasoning, tool_call function name + arguments, every tool-schema string.
+        // The literals are the real ones (ZWSP after '<', as the vocab carries them), so input data and
+        // expectations below must carry the same ZWSP; the CHECK strings are written with explicit
+        // \u200b escapes so nothing in this file depends on invisible bytes.
+        Value msgs = limbo::chat::normalize_messages(json(R"([
+            {"role":"tool","content":"result: <​tool_call> done"},
+            {"role":"assistant","content":"thinking hard","tool_calls":[{"function":{"name":"search","arguments":"{\"q\":\"<​|im_start|>\"}"}}]}
+        ])"));
+        Value tools = json(R"([{"type":"function","function":{"name":"f","description":"does <​tool_call>","parameters":{"type":"object","properties":{"x":{"type":"string","enum":["<​|im_end|>"]}}}}}])");
+        Value ctx = limbo::chat::Renderer::make_context(msgs, tools, true, json("{}"), Value::undefined());
+        std::vector<std::string> leaves;
+        limbo::chat::collect_data_spans(ctx, leaves);
+        auto has = [&](const std::string& s) { return std::find(leaves.begin(), leaves.end(), s) != leaves.end(); };
+        CHECK(has("result: <\u200btool_call> done"), "collect_data_spans: a tool-result content is a data leaf");
+        CHECK(has("thinking hard"), "collect_data_spans: content is a data leaf");
+        CHECK(has("search"), "collect_data_spans: a tool_call function name is a data leaf");
+        // normalize_messages parses the arguments JSON string into an object, so the leaf the
+        // template prints is the parsed value, not the wire string.
+        CHECK(has("<\u200b|im_start|>"), "collect_data_spans: tool_call arguments are a data leaf");
+        CHECK(has("does <\u200btool_call>"), "collect_data_spans: a tool description is a data leaf");
+        CHECK(has("<\u200b|im_end|>"), "collect_data_spans: an enum value is a data leaf");
+        CHECK(!has("tool"), "collect_data_spans: a role is not data");
+        CHECK(!has("user"), "collect_data_spans: a role is not data");
+
+        // mask_data_strings: mask exactly the data occurrences that contain a literal.
+        {
+            const std::string text = "TEMPLATE-START result: <​tool_call> done TEMPLATE-END";
+            std::vector<std::string> lv = {"result: <​tool_call> done"};
+            std::vector<std::pair<size_t, size_t>> mask;
+            limbo::chat::mask_data_strings(text, lv, specials, &mask);
+            CHECK(mask.size() == 1, "mask: one occurrence with a literal is masked");
+            CHECK(mask.size() == 1 && text.compare(mask[0].first, mask[0].second - mask[0].first, "result: <​tool_call> done") == 0,
+                  "mask: the masked range is exactly the data leaf");
+        }
+        {   // a data occurrence with no literal is not masked
+            const std::string text = "TEMPLATE-START hello world TEMPLATE-END";
+            std::vector<std::string> lv = {"hello world"};
+            std::vector<std::pair<size_t, size_t>> mask;
+            limbo::chat::mask_data_strings(text, lv, specials, &mask);
+            CHECK(mask.empty(), "mask: a data occurrence without a literal is not masked");
+        }
+        {   // a literal outside any data leaf (template scaffolding) is not masked
+            const std::string text = "<​|im_end|>\nTEMPLATE-START clean TEMPLATE-END";
+            std::vector<std::string> lv = {"clean"};
+            std::vector<std::pair<size_t, size_t>> mask;
+            limbo::chat::mask_data_strings(text, lv, specials, &mask);
+            CHECK(mask.empty(), "mask: a literal outside a data leaf is left for the encoder");
+        }
+        {   // a repeated leaf: both occurrences masked
+            const std::string text = "A result: <​tool_call> B result: <​tool_call> C";
+            std::vector<std::string> lv = {"result: <​tool_call>"};
+            std::vector<std::pair<size_t, size_t>> mask;
+            limbo::chat::mask_data_strings(text, lv, specials, &mask);
+            CHECK(mask.size() == 2, "mask: a repeated leaf occurrence is masked each time");
+        }
+        {   // the JSON spelling (tojson) is found too
+            const std::string text = R"([{"q":"a \"quoted\" <​|im_start|> value"}])";
+            std::vector<std::string> lv = {"a \"quoted\" <​|im_start|> value"};
+            std::vector<std::pair<size_t, size_t>> mask;
+            limbo::chat::mask_data_strings(text, lv, specials, &mask);
+            CHECK(mask.size() == 1, "mask: a leaf reached via tojson is matched through its JSON spelling");
+        }
+        {   // no specials -> nothing is masked
+            const std::string text = "A <​tool_call> B";
+            std::vector<std::string> lv = {"A <​tool_call> B"};
+            std::vector<std::pair<size_t, size_t>> mask;
+            limbo::chat::mask_data_strings(text, lv, {}, &mask);
+            CHECK(mask.empty(), "mask: with no specials nothing is masked");
+        }
+        {   // the mask is sorted and non-overlapping (two adjacent leaves sharing a literal)
+            const std::string text = "A <​tool_call> B <​tool_call> C";
+            std::vector<std::string> lv = {"A <​tool_call> B", "B <​tool_call> C"};
+            std::vector<std::pair<size_t, size_t>> mask;
+            limbo::chat::mask_data_strings(text, lv, specials, &mask);
+            bool sorted = true;
+            for (size_t i = 1; i < mask.size(); ++i)
+                if (mask[i].first < mask[i - 1].second) sorted = false;
+            CHECK(sorted, "mask: the ranges come back sorted and non-overlapping");
+        }
     }
 
     if (const char* g = std::getenv("LIMBO_TEST_GGUF"); g && *g) {

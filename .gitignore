@@ -8,3 +8,4 @@ bench/corpus/long.txt
 *.so
 __pycache__/
 scripts/readme_claims.py
+data/nvfp4/

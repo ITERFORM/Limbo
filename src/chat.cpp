@@ -104,6 +104,55 @@ Value normalize_messages(const Value& messages) {
     return out;
 }
 
+Value strip_media(const Value& messages, int* dropped_out) {
+    if (dropped_out) *dropped_out = 0;
+    if (!messages.is_list()) return messages;
+    // A part is text when its type says so, or (with no type) when it carries a "text" key the way
+    // the template's own text branch reads it. Media keys veto: the templates branch on 'image' /
+    // 'video' key presence before the type, so a part holding both would render as a placeholder.
+    // Everything else -- typed media parts, bare strings (the templates substring-check those),
+    // malformed shapes -- is unrepresentable here and is dropped rather than left to raise or to
+    // smuggle an orphan <|image_pad|> past the encoder.
+    auto is_text_part = [](const Value& p) {
+        if (!p.is_dict()) return false;
+        if (p.find("image") || p.find("image_url") || p.find("video") || p.find("video_url") || p.find("audio")) return false;
+        const Value* ty = p.find("type");
+        if (ty && ty->is_string()) return ty->s() == "text";
+        return p.find("text") != nullptr;
+    };
+    Value out = Value::array();
+    bool changed = false;
+    for (const Value& m : messages.list()) {
+        const Value* c = m.is_dict() ? m.find("content") : nullptr;
+        if (!c || !c->is_list()) {
+            out.push(m);
+            continue;
+        }
+        int dropped = 0;
+        Value parts = Value::array();
+        for (const Value& p : c->list()) {
+            if (is_text_part(p)) parts.push(p);
+            else ++dropped;
+        }
+        if (!dropped) {
+            out.push(m);
+            continue;
+        }
+        changed = true;
+        if (dropped_out) *dropped_out += dropped;
+        Value marker = Value::object();
+        marker.set("type", Value::string("text"));
+        marker.set("text", Value::string("[limbo: " + std::to_string(dropped) +
+                                         " media part(s) omitted; this build has no vision, video or audio support]"));
+        parts.push(marker);
+        Value nm = Value::object();  // set() on an Undefined Value is a no-op: the copy must start as an object
+        for (const auto& kv : m.dict()) nm.set(kv.first, kv.second);
+        nm.set("content", parts);
+        out.push(nm);
+    }
+    return changed ? out : messages;
+}
+
 bool prompt_opens_think(std::string_view p) {
     while (!p.empty() && (p.back() == ' ' || p.back() == '\n' || p.back() == '\t' || p.back() == '\r')) p.remove_suffix(1);
     constexpr std::string_view tag = "<think>";
@@ -629,6 +678,164 @@ Message parse_output(std::string_view text, bool in_think, const Value& tools, b
         else m.calls.push_back(std::move(e.call));
     }
     return m;
+}
+
+// --- data mask ------------------------------------------------------------------------------------
+
+namespace {
+
+// The message fields the template renders as data (chat_test / the Qwen4 template read exactly
+// these). "role" is deliberately absent: it selects the message's structure, it is not content.
+bool is_data_field(const std::string& key) {
+    return key == "content" || key == "reasoning_content" || key == "reasoning";
+}
+
+// Recurse into a tool-call's `function` object: its `name` and every leaf of `arguments`. The
+// arguments arrive as an object after normalize_messages (a JSON string on the wire), so the values
+// the template prints are these leaves, not the original string.
+void collect_function_leaves(const Value& fn, std::vector<std::string>& leaves) {
+    if (!fn.is_dict()) return;
+    if (const Value* name = fn.find("name"); name && name->is_string()) leaves.push_back(name->s());
+    if (const Value* args = fn.find("arguments"); args) {
+        if (args->is_string()) {
+            leaves.push_back(args->s());  // not normalized: the template prints the string as-is
+        } else if (args->is_dict() || args->is_list()) {
+            for (const auto& kv : args->dict())
+                if (kv.second.is_string()) leaves.push_back(kv.second.s());
+            for (const Value& e : args->list())
+                if (e.is_string()) leaves.push_back(e.s());
+        }
+    }
+}
+
+void collect_message_leaves(const Value& m, std::vector<std::string>& leaves) {
+    if (!m.is_dict()) return;
+    for (const auto& kv : m.dict()) {
+        if (is_data_field(kv.first) && kv.second.is_string()) leaves.push_back(kv.second.s());
+    }
+    if (const Value* tc = m.find("tool_calls"); tc && tc->is_list()) {
+        for (const Value& c : tc->list()) {
+            if (!c.is_dict()) continue;
+            if (const Value* fn = c.find("function"); fn) collect_function_leaves(*fn, leaves);
+        }
+    }
+}
+
+// A tool schema is printed whole with tojson, so EVERY string in it is data: the function name,
+// the description, parameter names, enum values, defaults. Collect all string leaves.
+void collect_schema_leaves(const Value& v, std::vector<std::string>& leaves) {
+    if (v.is_string()) { leaves.push_back(v.s()); return; }
+    if (v.is_list()) { for (const Value& e : v.list()) collect_schema_leaves(e, leaves); return; }
+    if (v.is_dict()) { for (const auto& kv : v.dict()) collect_schema_leaves(kv.second, leaves); }
+}
+
+// Is [s, e) inside an existing mask range? Ranges are sorted and non-overlapping, so a linear scan
+// is exact; stop once a range starts at or after `e`.
+bool overlaps_mask(const std::vector<std::pair<size_t, size_t>>& mask, size_t s, size_t e) {
+    for (const auto& [ms, me] : mask) {
+        if (ms >= e) break;      // sorted: later ranges start even further right
+        if (me > s) return true;  // [ms, me) ∩ [s, e) ≠ ∅
+    }
+    return false;
+}
+
+// The two spellings a leaf can have in the rendered prompt: raw (the template emits the string via
+// {{ x }}) and JSON-escaped (the template reaches it via tojson). json_escape leaves <, >, | and
+// printable non-ASCII alone, so a special literal is identical in both spellings — but a leaf with
+// quotes, backslashes, newlines or control characters differs, and both spellings are searched.
+void leaf_spellings(const std::string& leaf, std::vector<std::string>& out) {
+    out.clear();
+    out.push_back(leaf);
+    const std::string j = jinja::json_escape_str(leaf, false);
+    if (j != leaf) out.push_back(j);  // the tojson spelling differs only when the leaf has escapables
+}
+
+}  // namespace
+
+void collect_data_spans(const Value& ctx, std::vector<std::string>& leaves) {
+    if (!ctx.is_dict()) return;
+    if (const Value* msgs = ctx.find("messages"); msgs && msgs->is_list())
+        for (const Value& m : msgs->list()) collect_message_leaves(m, leaves);
+    if (const Value* tools = ctx.find("tools"); tools && tools->is_list())
+        for (const Value& t : tools->list()) collect_schema_leaves(t, leaves);
+}
+
+void mask_data_strings(const std::string& text, const std::vector<std::string>& leaves,
+                       const std::vector<std::pair<std::string_view, int32_t>>& specials,
+                       std::vector<std::pair<size_t, size_t>>* mask) {
+    mask->clear();
+    if (specials.empty() || text.empty()) return;
+    // The specials bucketed by first byte, CSR form, so the scan below only probes positions whose
+    // byte can start a literal. specials is longest-first; within a byte the order is kept.
+    std::vector<uint32_t> offsets(257, 0);
+    for (const auto& e : specials)
+        if (!e.first.empty()) ++offsets[static_cast<unsigned char>(e.first[0]) + 1];
+    for (int b = 0; b < 256; ++b) offsets[b + 1] += offsets[b];
+    std::vector<uint32_t> pos(offsets.begin(), offsets.begin() + 256);
+    std::vector<std::pair<unsigned char, int32_t>> placed(specials.size());
+    size_t n = 0;
+    for (size_t i = 0; i < specials.size(); ++i) {
+        if (specials[i].first.empty()) continue;
+        placed[pos[static_cast<unsigned char>(specials[i].first[0])]++] = {static_cast<unsigned char>(specials[i].first[0]), int32_t(i)};
+        ++n;
+    }
+    std::vector<std::pair<unsigned char, int32_t>> by_byte(placed.begin(), placed.begin() + n);
+
+    // Every occurrence of any special literal in the text, as [start, end). A literal can only match
+    // at a position whose byte is its first byte; longest-first means the first hit at a position is
+    // the longest, but every literal is recorded (a shorter one inside a longer one is still data).
+    std::vector<std::pair<size_t, size_t>> hits;
+    const size_t tsz = text.size();
+    for (size_t i = 0; i < tsz;) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        for (uint32_t k = offsets[c]; k < offsets[c + 1]; ++k) {
+            const std::string_view lit = specials[static_cast<size_t>(by_byte[k].second)].first;
+            if (lit.size() <= tsz - i && text.compare(i, lit.size(), lit) == 0)
+                hits.emplace_back(i, i + lit.size());
+        }
+        ++i;
+    }
+    if (hits.empty()) return;
+    std::sort(hits.begin(), hits.end());
+
+    // For each data leaf, find its occurrences in the text and mask those that contain a special
+    // literal (a hit). An occurrence with no literal inside cannot inject anything and is left out;
+    // an occurrence already covered by an existing mask is not re-added. The whole leaf is masked,
+    // not just the literal, so the encoder sees one contiguous data range — exactly what the encoder's
+    // per-segment allow_special=false would do for that segment.
+    std::vector<std::string> spellings;
+    for (const std::string& leaf : leaves) {
+        if (leaf.empty()) continue;
+        leaf_spellings(leaf, spellings);
+        for (const std::string& spelling : spellings) {
+            if (spelling.empty()) continue;
+            size_t at = 0;
+            while ((at = text.find(spelling, at)) != std::string::npos) {
+                const size_t s = at, e = at + spelling.size();
+                // mask only if this occurrence actually contains a special literal
+                bool contains = false;
+                for (const auto& h : hits) {
+                    if (h.first >= e) break;        // sorted hits: nothing further can overlap [s, e)
+                    if (h.second > s) { contains = true; break; }
+                }
+                if (contains && !overlaps_mask(*mask, s, e)) mask->emplace_back(s, e);
+                at = e;  // advance past this occurrence (find is non-overlapping by construction)
+            }
+        }
+    }
+    std::sort(mask->begin(), mask->end());
+    // merge touching/overlapping ranges so tok::Options::mask sees sorted, non-overlapping ranges
+    if (mask->empty()) return;
+    size_t w = 0;
+    for (size_t r = 1; r < mask->size(); ++r) {
+        if ((*mask)[r].first <= (*mask)[w].second) {
+            (*mask)[w].second = std::max((*mask)[w].second, (*mask)[r].second);
+        } else {
+            ++w;
+            (*mask)[w] = (*mask)[r];
+        }
+    }
+    mask->resize(w + 1);
 }
 
 }  // namespace limbo::chat

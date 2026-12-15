@@ -125,6 +125,11 @@ std::string json_dump(const Value& v, const DumpOptions& o = {});
 std::string json_compact(const Value& v);
 // Python repr(float): shortest round trip, 'e+NN' exponent from 1e16, always a '.0' or an exponent.
 std::string py_float_repr(double d);
+// A string as a JSON string literal (quotes included), as tojson would emit it for a bare string:
+// '"' , \" and \\ and the control characters escaped, everything else (including <, >, | and
+// printable non-ASCII when ensure_ascii is false) passed through. Used to match a data leaf against
+// the rendered prompt where the template reached it through tojson.
+std::string json_escape_str(std::string_view s, bool ensure_ascii = false);
 
 // ---- templates ----------------------------------------------------------------------------------
 

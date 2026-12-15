@@ -763,8 +763,11 @@ def summarise_alone(runs: list[dict]) -> dict:
 def summarise_together(n: int, r: dict) -> dict:
     rooms = r["rooms"]
     streams = [x["generated"] / x["decode_ms"] * 1000 for x in rooms if x.get("decode_ms")]
+    # the fleet cannot decode faster than the streams that actually decoded at once;
+    # a naive n x mean overstates whenever the ladder exceeds slots
+    peak = r["slots_peak"] or n
     return {"n": n, "back": r["back"], "kick": r["kick"], "bled": r["bled"], "tok_s": r["tok_s"], "per_stream_tps": round(statistics.fmean(streams), 1) if streams else None,
-            "decode_tps_total": round(n * statistics.fmean(streams), 1) if streams else None,
+            "decode_tps_total": round(min(n, peak) * statistics.fmean(streams), 1) if streams else None,
             "cache_hit_pct": r["cache_hit_pct"], "slots_peak": r["slots_peak"], "wall_s": r["wall_s"]}
 
 
@@ -822,31 +825,61 @@ def run_all(a: argparse.Namespace, flags: list[str]) -> dict:
     RESULTS.mkdir(parents=True, exist_ok=True)
     out = RESULTS / f"{stamp}-{re.sub(r'[^A-Za-z0-9._-]+', '_', name)}.json"
     out.write_text(json.dumps(result, indent=1) + "\n")
-    print(f"inception: wrote {out.relative_to(REPO)}", flush=True)
+    print(f"inception: wrote {out.relative_to(REPO) if out.is_relative_to(REPO) else out}", flush=True)
     return result
 
 
 def table(results: list[dict]) -> str:
-    ladder = sorted({t["n"] for r in results for t in r["together"]})
+    """One column per run and one row per measure: there are few runs and many measures, so it reads down, not across.
+    The columns are padded to one width, so it reads the same in a terminal and rendered as markdown."""
+    runs = sorted(results, key=lambda r: (r["date"], r["name"]))
+    ladder = sorted({t["n"] for r in runs for t in r["together"]})
 
-    def fmt(v, nd=1):
-        return "-" if v is None else f"{v:.{nd}f}" if isinstance(v, float) else str(v)
+    def num(v, nd=1, unit=""):
+        if v is None:
+            return "-"
+        return (f"{v:,.{nd}f}" if isinstance(v, (int, float)) else str(v)) + unit
 
-    head = ["run", "kv", "spec", "ctx", "slots", "back", "depth", "decode", "prefill", "cache %", *[f"x{n}" for n in ladder], "back at once", "bled", "experts on card"]
-    rows = []
-    for r in sorted(results, key=lambda r: (r["date"], r["name"])):
-        al = r["alone"]
-        by = {t["n"]: t for t in r["together"]}
-        rows.append([f"{r['date']} {r['name']}", fmt(r["kv"]), fmt(r["spec"]), fmt(r["ctx"]), fmt(r["slots"]), f"{al['back']}/{al['dreams']}", fmt(al["mean_depth"], 2),
-                     fmt(al["decode_tps"]), fmt(al["prefill_tps"], 0), fmt(al["cache_hit_pct"]),
-                     *[fmt(round(n * by[n]["per_stream_tps"], 1) if n in by and by[n].get("per_stream_tps") else None) for n in ladder],
-                     " ".join(f"{t['back']}/{t['n']}" for t in r["together"]), str(sum(t["bled"] for t in r["together"])),
-                     fmt(r["server"].get("experts_on_card"))])
-    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)] + ["| " + " | ".join(row) + " |" for row in rows]
-    lines += ["", "back: dreams escaped alone (of 3). depth: layers right, of 5. decode, prefill: tokens a second from the server's own timings while the agent plays.",
-              "x1, x2, ...: tokens a second decoded in total with that many agents at once (agents times the mean speed of one stream while it generates, server timings; a room that thinks",
-              "for ever cannot hold it up). back at once: agents that came back, per step. bled: words that crossed from one room into another (always 0).",
-              "Compare rows with the same model file only."]
+    def together(r, n):
+        t = {t["n"]: t for t in r["together"]}.get(n)
+        return num(round(n * t["per_stream_tps"], 1)) if t and t.get("per_stream_tps") else "-"
+
+    groups = [
+        ("the setting", [
+            ("date", lambda r: r["date"]),
+            ("K/V cache", lambda r: num(r["kv"])),
+            ("speculation", lambda r: num(r["spec"])),
+            ("context", lambda r: num(r["ctx"], 0)),
+            ("slots", lambda r: num(r["slots"], 0)),
+            ("experts on the card", lambda r: num(r["server"].get("experts_on_card"), 0)),
+        ]),
+        ("one agent, alone", [
+            ("dreams escaped", lambda r: f"{r['alone']['back']} of {r['alone']['dreams']}"),
+            ("layers right", lambda r: f"{r['alone']['mean_depth']:.2f} of 5"),
+            ("decode, tokens a second", lambda r: num(r["alone"]["decode_tps"])),
+            ("prefill, tokens a second", lambda r: num(r["alone"]["prefill_tps"], 0)),
+            ("answered from the cache", lambda r: num(r["alone"]["cache_hit_pct"], 1, " %")),
+        ]),
+        ("agents at once, tokens a second in total", [
+            (f"{n} agent{'s' if n > 1 else ''}", lambda r, n=n: together(r, n)) for n in ladder
+        ]),
+        ("did they all get out", [
+            ("agents back, per step", lambda r: " · ".join(f"{t['back']}/{t['n']}" for t in r["together"])),
+            ("words that crossed rooms (must be 0)", lambda r: str(sum(t["bled"] for t in r["together"]))),
+        ]),
+    ]
+    rows = [["run", *[r["name"] for r in runs]]]
+    for title, measures in groups:
+        rows.append([f"**{title}**", *[""] * len(runs)])
+        rows += [[name, *[fn(r) for r in runs]] for name, fn in measures]
+    w = [max(len(row[c]) for row in rows) for c in range(len(rows[0]))]
+    line = lambda row: "| " + " | ".join(row[0].ljust(w[0]) if c == 0 else row[c].rjust(w[c]) for c in range(len(row))) + " |"
+    lines = [line(rows[0]), "|:" + "-" * (w[0] + 1) + "|" + "|".join("-" * (w[c] + 1) + ":" for c in range(1, len(w))) + "|"]
+    lines += [line(row) for row in rows[1:]]
+    lines += ["", "Alone: one agent plays the puzzle three times by itself; decode and prefill are the server's own timings while it plays.",
+              "At once: tokens a second decoded in total with that many agents on the server (agents times the mean speed of one stream",
+              "while it generates, server timings; a room that thinks for ever cannot hold it up). Back: agents that got out, per step.",
+              "Crossed rooms: words that moved from one agent's room into another's. Compare columns of one model file only."]
     return "\n".join(lines)
 
 
@@ -1113,7 +1146,9 @@ def self_test(agent: Path, scratch: Path) -> int:
             check("run: one result file with the alone part and the ladder",
                   rc == 0 and len(files) == 1 and got["alone"]["back"] == 3 and got["alone"]["decode_tps"] == 100.0 and got["alone"]["prefill_tps"] == 2000.0
                   and [t["n"] for t in got["together"]] == [1, 2, 4, 8] and got["ctx"] == 65536, json.dumps(got)[:400])
-            check("report: one table row per result", table([got]).count("\n| ") == 1 and "stand-in" in table([got]), table([got])[:400])
+            t = table([got])
+            check("report: one column per result, a row per measure", t.splitlines()[0].count("|") == 3 and "stand-in" in t.splitlines()[0]
+                  and "| decode, tokens a second" in t and "| 8 agents" in t, t[:600])
             check("run: server flags cannot change a running server", _quiet_exit(lambda: bench_main(["run", "--port", "1", "--kv", "q8"])))
         finally:
             globals()["dive"], globals()["undertow"], RESULTS = real
@@ -1146,7 +1181,7 @@ def main() -> int:
     ap.add_argument("--generate", type=Path, help="only write a dream there (to look at it)")
     args = ap.parse_args()
     if args.self_test:
-        scratch = Path(os.environ.get("GOAT_TMP") or tempfile.gettempdir())
+        scratch = Path(os.environ.get("GOAT_TMP") or REPO / "build" / "tmp")   # in the repo: the shared /tmp is RAM
         scratch.mkdir(parents=True, exist_ok=True)
         return self_test(args.agent, scratch)
     if args.generate:

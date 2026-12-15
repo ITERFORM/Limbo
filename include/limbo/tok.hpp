@@ -79,6 +79,12 @@ struct Vocab {
 struct Options {
     bool add_bos = false;        // prepend bos when the model asks for it (tokenizer.ggml.add_bos_token)
     bool parse_special = false;  // take control/user-defined tokens written literally in the text
+    // Byte ranges [start, end) of `text` that are DATA, not template: special tokens written literally
+    // inside them are NOT taken out, even when parse_special is on. This is the flat-string equivalent of
+    // the encoder's per-segment allow_special=false — a control-token literal in message data must stay
+    // ordinary text, while the template's own markers (outside the mask) are still parsed. Ranges must be
+    // sorted and non-overlapping; empty = no masking.
+    std::vector<std::pair<size_t, size_t>> mask;
 };
 
 class Tokenizer {

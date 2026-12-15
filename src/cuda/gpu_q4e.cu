@@ -161,6 +161,29 @@ __global__ void q4e_bell_kernel(const int32_t* __restrict__ ids, int n, const in
     }
 }
 
+// NVFP4's per-expert global scales (the *_exps.scale companions, 1/wgs). gemv's raw products are W_stored = W_real /
+// scale, so every product must be multiplied by its expert's scale before the next nonlinearity. One thread per
+// (row, element); ids[p] is the true expert id of row p. A file without the companions never launches these (the
+// scale pointer is null at every site).
+__global__ void q4e_scale_gu_kernel(float* __restrict__ g, float* __restrict__ u,
+                                    const float* __restrict__ g_scale, const float* __restrict__ u_scale,
+                                    const int32_t* __restrict__ ids, int nff) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nff) return;
+    int64_t id = ids[blockIdx.y];
+    if (id < 0) return;
+    if (g_scale) g[size_t(blockIdx.y) * nff + i] *= g_scale[id];
+    if (u_scale) u[size_t(blockIdx.y) * nff + i] *= u_scale[id];
+}
+__global__ void q4e_scale_dn_kernel(float* __restrict__ dn, const float* __restrict__ scale,
+                                    const int32_t* __restrict__ ids, int e) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e) return;
+    int64_t id = ids[blockIdx.y];
+    if (id < 0) return;
+    dn[size_t(blockIdx.y) * e + i] *= scale[id];
+}
+
 // The split alone: every selection's slot, for a pass that has all its experts on the card.
 __global__ void q4e_split_kernel(const int32_t* __restrict__ ids, int n, const int32_t* table, int32_t* d_sel) {
     if (threadIdx.x < n) d_sel[threadIdx.x] = __ldcv(table + ids[threadIdx.x]);
@@ -407,6 +430,8 @@ bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::s
         cudaHostAlloc(reinterpret_cast<void**>(&qq.split_h), sizeof(int32_t) * 2 * npair, cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer(reinterpret_cast<void**>(&qq.split_d), qq.split_h, 0) != cudaSuccess ||
         !(qq.d_sel = dalloc<int32_t>(npair)) ||
+        cudaHostAlloc(reinterpret_cast<void**>(&qq.dma_ids_h), sizeof(int32_t) * Q4e::kDma, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(reinterpret_cast<void**>(&qq.dma_ids_d), qq.dma_ids_h, 0) != cudaSuccess ||
         cudaHostAlloc(reinterpret_cast<void**>(&qq.flag_h), sizeof(uint32_t) * Q4e::kFlags, cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer(reinterpret_cast<void**>(&qq.flag_d), qq.flag_h, 0) != cudaSuccess ||
         cudaHostAlloc(reinterpret_cast<void**>(&qq.ctl_h[0]), 2 * sizeof(Q4eCtl), cudaHostAllocMapped) != cudaSuccess ||
@@ -1408,11 +1433,24 @@ bool Gpu::Impl::q4e_moe(int l) {
     const Q4e::Slab& sb = qq.slab[static_cast<size_t>(l)];
     if (cudaMemsetAsync(dn, 0, sizeof(float) * e * nu, s) != cudaSuccess) return false;
     if (sb.base) {
-        if (!limbo::cuda::gemv_experts(y.geh.type, sb.base, sb.blob, qq.d_sel, nu, qq.mixed, 0, gbuf, nff, e, s) ||
-            !limbo::cuda::gemv_experts(y.ueh.type, sb.base + sb.ge, sb.blob, qq.d_sel, nu, qq.mixed, 0, ubuf, nff, e, s))
-            return false;
-        ops::swiglu(gbuf, ubuf, hbuf, nu * nff, s);
-        if (!limbo::cuda::gemv_experts(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel, nu, hbuf, nff, dn, e, nff, s)) return false;
+        if (!limbo::cuda::gemv_experts_gate_up(y.geh.type, sb.base, sb.base + sb.ge, sb.blob, qq.d_sel, nu, qq.mixed, hbuf, nff, e,
+                                               s, 0, 0, ids, reinterpret_cast<const float*>(y.gsc.p),
+                                               reinterpret_cast<const float*>(y.usc.p))) {
+            if (!limbo::cuda::gemv_experts(y.geh.type, sb.base, sb.blob, qq.d_sel, nu, qq.mixed, 0, gbuf, nff, e, s) ||
+                !limbo::cuda::gemv_experts(y.ueh.type, sb.base + sb.ge, sb.blob, qq.d_sel, nu, qq.mixed, 0, ubuf, nff, e, s))
+                return false;
+            if (y.gsc.p || y.usc.p)
+                q4e_scale_gu_kernel<<<dim3(static_cast<unsigned>((nff + 255) / 256), static_cast<unsigned>(nu)), 256, 0, s>>>(
+                    gbuf, ubuf, reinterpret_cast<const float*>(y.gsc.p), reinterpret_cast<const float*>(y.usc.p), ids, nff);
+            ops::swiglu(gbuf, ubuf, hbuf, nu * nff, s);
+        }
+        if (!limbo::cuda::gemv_experts_down_fast(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel, nu, hbuf, dn, e, nff, s, ids,
+                                                 reinterpret_cast<const float*>(y.dsc.p))) {
+            if (!limbo::cuda::gemv_experts(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel, nu, hbuf, nff, dn, e, nff, s)) return false;
+            if (y.dsc.p)
+                q4e_scale_dn_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(nu)), 256, 0, s>>>(
+                    dn, reinterpret_cast<const float*>(y.dsc.p), ids, e);
+        }
     }
     // The shared expert, beside the lane: SwiGLU down through the sigmoid gate of ffn_gate_inp_shexp.
     if (y.sgate.type == y.sup.type) {
@@ -1550,6 +1588,10 @@ bool Gpu::Impl::q4e_moe_serve(int l) {
         job.nrows = 1;
         job.act_row = nullptr;
         job.out = qq.host_dn + static_cast<size_t>(m) * e;
+        // NVFP4: the lane scales its own products by the expert's global scale; a non-NVFP4 job gets 1.0 (no-op).
+        job.g_scale = y.gscale_h.empty() ? 1.0f : y.gscale_h[size_t(sel[i])];
+        job.u_scale = y.uscale_h.empty() ? 1.0f : y.uscale_h[size_t(sel[i])];
+        job.dn_scale = y.dscale_h.empty() ? 1.0f : y.dscale_h[size_t(sel[i])];
     }
     std::string lerr;
     const auto t_lane = std::chrono::steady_clock::now();
@@ -1560,29 +1602,62 @@ bool Gpu::Impl::q4e_moe_serve(int l) {
     // in), then the PCIe share's (the blob over the bus first). The device's mixed stays put until done. Launched after
     // the lane's submit, so they cost the lane nothing.
     cudaStream_t ds = qq.dma_stream;
+    // NVFP4: the device misses' true ids — staged rows first, then the PCIe share's, the order dma_g/dma_u and dn_dma
+    // hold their rows in. Mapped pinned: the host write is visible to the scale kernels at launch, no copy needed.
+    if ((y.gsc.p || y.usc.p || y.dsc.p) && (n_st > 0 || n_dma > 0)) {
+        for (int k = 0; k < n_st; ++k) qq.dma_ids_h[k] = sel[st_of[k]];
+        for (int j = 0; j < n_dma; ++j) qq.dma_ids_h[n_st + j] = sel[dma_of[j]];
+    }
     if (n_st > 0) {
         for (int k = 0; k < n_st; ++k) qq.pf_slot_h[k] = st_slot[k];
         const uint8_t* pb = qq.pf_buf + uint64_t(pset) * Q4e::kPf * qq.dma_blob;
-        if (cudaStreamWaitEvent(ds, qq.pf_ev[pset], 0) != cudaSuccess ||
-            !limbo::cuda::gemv_experts(y.geh.type, pb, qq.dma_blob, qq.pf_slot_d, n_st, qq.mixed, 0, qq.dma_g, nff, e, ds) ||
-            !limbo::cuda::gemv_experts(y.ueh.type, pb + sb.ge, qq.dma_blob, qq.pf_slot_d, n_st, qq.mixed, 0, qq.dma_u, nff, e, ds))
-            return false;
-        ops::swiglu(qq.dma_g, qq.dma_u, qq.dma_h, n_st * nff, ds);
-        if (!limbo::cuda::gemv_experts(y.deh.type, pb + 2 * sb.ge, qq.dma_blob, qq.pf_slot_d, n_st, qq.dma_h, nff, qq.dn_dma, e, nff, ds))
-            return false;
+        if (cudaStreamWaitEvent(ds, qq.pf_ev[pset], 0) != cudaSuccess) return false;
+        if (!limbo::cuda::gemv_experts_gate_up(y.geh.type, pb, pb + sb.ge, qq.dma_blob, qq.pf_slot_d, n_st, qq.mixed, qq.dma_h, nff,
+                                               e, ds, 0, 0, qq.dma_ids_d, reinterpret_cast<const float*>(y.gsc.p),
+                                               reinterpret_cast<const float*>(y.usc.p))) {
+            if (!limbo::cuda::gemv_experts(y.geh.type, pb, qq.dma_blob, qq.pf_slot_d, n_st, qq.mixed, 0, qq.dma_g, nff, e, ds) ||
+                !limbo::cuda::gemv_experts(y.ueh.type, pb + sb.ge, qq.dma_blob, qq.pf_slot_d, n_st, qq.mixed, 0, qq.dma_u, nff, e, ds))
+                return false;
+            if (y.gsc.p || y.usc.p)
+                q4e_scale_gu_kernel<<<dim3(static_cast<unsigned>((nff + 255) / 256), static_cast<unsigned>(n_st)), 256, 0, ds>>>(
+                    qq.dma_g, qq.dma_u, reinterpret_cast<const float*>(y.gsc.p), reinterpret_cast<const float*>(y.usc.p), qq.dma_ids_d, nff);
+            ops::swiglu(qq.dma_g, qq.dma_u, qq.dma_h, n_st * nff, ds);
+        }
+        if (!limbo::cuda::gemv_experts_down_fast(y.deh.type, pb + 2 * sb.ge, qq.dma_blob, qq.pf_slot_d, n_st, qq.dma_h, qq.dn_dma, e,
+                                                 nff, ds, qq.dma_ids_d, reinterpret_cast<const float*>(y.dsc.p))) {
+            if (!limbo::cuda::gemv_experts(y.deh.type, pb + 2 * sb.ge, qq.dma_blob, qq.pf_slot_d, n_st, qq.dma_h, nff, qq.dn_dma, e, nff, ds))
+                return false;
+            if (y.dsc.p)
+                q4e_scale_dn_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(n_st)), 256, 0, ds>>>(
+                    qq.dn_dma, reinterpret_cast<const float*>(y.dsc.p), qq.dma_ids_d, e);
+        }
     }
     if (n_dma > 0) {
         float *g = qq.dma_g + size_t(n_st) * nff, *u = qq.dma_u + size_t(n_st) * nff, *h = qq.dma_h + size_t(n_st) * nff;
         for (int k = 0; k < n_dma; ++k)
             if (cudaMemcpyAsync(qq.dma_buf + uint64_t(k) * qq.dma_blob, src[dma_of[k]].g, sb.blob, cudaMemcpyHostToDevice, ds) != cudaSuccess)
                 return false;
-        if (!limbo::cuda::gemv_experts(y.geh.type, qq.dma_buf, qq.dma_blob, qq.dev_iota, n_dma, qq.mixed, 0, g, nff, e, ds) ||
-            !limbo::cuda::gemv_experts(y.ueh.type, qq.dma_buf + sb.ge, qq.dma_blob, qq.dev_iota, n_dma, qq.mixed, 0, u, nff, e, ds))
-            return false;
-        ops::swiglu(g, u, h, n_dma * nff, ds);
-        if (!limbo::cuda::gemv_experts(y.deh.type, qq.dma_buf + 2 * sb.ge, qq.dma_blob, qq.dev_iota, n_dma, h, nff,
-                                       qq.dn_dma + size_t(n_st) * e, e, nff, ds))
-            return false;
+        if (!limbo::cuda::gemv_experts_gate_up(y.geh.type, qq.dma_buf, qq.dma_buf + sb.ge, qq.dma_blob, qq.dev_iota, n_dma, qq.mixed, h,
+                                               nff, e, ds, 0, 0, qq.dma_ids_d + n_st, reinterpret_cast<const float*>(y.gsc.p),
+                                               reinterpret_cast<const float*>(y.usc.p))) {
+            if (!limbo::cuda::gemv_experts(y.geh.type, qq.dma_buf, qq.dma_blob, qq.dev_iota, n_dma, qq.mixed, 0, g, nff, e, ds) ||
+                !limbo::cuda::gemv_experts(y.ueh.type, qq.dma_buf + sb.ge, qq.dma_blob, qq.dev_iota, n_dma, qq.mixed, 0, u, nff, e, ds))
+                return false;
+            if (y.gsc.p || y.usc.p)
+                q4e_scale_gu_kernel<<<dim3(static_cast<unsigned>((nff + 255) / 256), static_cast<unsigned>(n_dma)), 256, 0, ds>>>(
+                    g, u, reinterpret_cast<const float*>(y.gsc.p), reinterpret_cast<const float*>(y.usc.p), qq.dma_ids_d + n_st, nff);
+            ops::swiglu(g, u, h, n_dma * nff, ds);
+        }
+        if (!limbo::cuda::gemv_experts_down_fast(y.deh.type, qq.dma_buf + 2 * sb.ge, qq.dma_blob, qq.dev_iota, n_dma, h,
+                                                 qq.dn_dma + size_t(n_st) * e, e, nff, ds, qq.dma_ids_d + n_st,
+                                                 reinterpret_cast<const float*>(y.dsc.p))) {
+            if (!limbo::cuda::gemv_experts(y.deh.type, qq.dma_buf + 2 * sb.ge, qq.dma_blob, qq.dev_iota, n_dma, h, nff,
+                                           qq.dn_dma + size_t(n_st) * e, e, nff, ds))
+                return false;
+            if (y.dsc.p)
+                q4e_scale_dn_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(n_dma)), 256, 0, ds>>>(
+                    qq.dn_dma + size_t(n_st) * e, reinterpret_cast<const float*>(y.dsc.p), qq.dma_ids_d + n_st, e);
+        }
         qq.dma_n += uint64_t(n_dma);
     }
     const int n_dev = n_st + n_dma;
@@ -1757,12 +1832,25 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
     if (cudaMemsetAsync(qrw.dn + P0 * e, 0, sizeof(float) * size_t(np) * size_t(e), s) != cudaSuccess) return false;
     if (sb.base) {
         float *gb = qrw.gbuf + P0 * nff, *ub = qrw.ubuf + P0 * nff, *hb = qrw.hbuf + P0 * nff;
-        if (!limbo::cuda::gemv_experts(y.geh.type, sb.base, sb.blob, qq.d_sel + P0, np, mixed, e, gb, nff, e, s, nu) ||
-            !limbo::cuda::gemv_experts(y.ueh.type, sb.base + sb.ge, sb.blob, qq.d_sel + P0, np, mixed, e, ub, nff, e, s, nu))
-            return false;
-        ops::swiglu(gb, ub, hb, np * nff, s);
-        if (!limbo::cuda::gemv_experts(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel + P0, np, hb, nff, qrw.dn + P0 * e, e, nff, s))
-            return false;
+        if (!limbo::cuda::gemv_experts_gate_up(y.geh.type, sb.base, sb.base + sb.ge, sb.blob, qq.d_sel + P0, np, mixed, hb, nff, e,
+                                               s, nu, e, qrw.ids + P0, reinterpret_cast<const float*>(y.gsc.p),
+                                               reinterpret_cast<const float*>(y.usc.p))) {
+            if (!limbo::cuda::gemv_experts(y.geh.type, sb.base, sb.blob, qq.d_sel + P0, np, mixed, e, gb, nff, e, s, nu) ||
+                !limbo::cuda::gemv_experts(y.ueh.type, sb.base + sb.ge, sb.blob, qq.d_sel + P0, np, mixed, e, ub, nff, e, s, nu))
+                return false;
+            if (y.gsc.p || y.usc.p)
+                q4e_scale_gu_kernel<<<dim3(static_cast<unsigned>((nff + 255) / 256), static_cast<unsigned>(np)), 256, 0, s>>>(
+                    gb, ub, reinterpret_cast<const float*>(y.gsc.p), reinterpret_cast<const float*>(y.usc.p), qrw.ids + P0, nff);
+            ops::swiglu(gb, ub, hb, np * nff, s);
+        }
+        if (!limbo::cuda::gemv_experts_down_fast(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel + P0, np, hb, qrw.dn + P0 * e,
+                                                 e, nff, s, qrw.ids + P0, reinterpret_cast<const float*>(y.dsc.p))) {
+            if (!limbo::cuda::gemv_experts(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel + P0, np, hb, nff, qrw.dn + P0 * e, e, nff, s))
+                return false;
+            if (y.dsc.p)
+                q4e_scale_dn_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(np)), 256, 0, s>>>(
+                    qrw.dn + P0 * e, reinterpret_cast<const float*>(y.dsc.p), qrw.ids + P0, e);
+        }
     }
     // the shared expert, beside the lane
     if (!q4e_gemv_rows(y.sgate.type, y.sgate.p, mixed, e, qrw.gs + R * ns, ns, ns, e, n, s) ||
@@ -1867,6 +1955,10 @@ bool Gpu::Impl::q4e_rows_submit(int l, int r0, int n, int g, bool last) {
             job.w.n_ff = nff;
             job.act_row = qrw.miss_row + P0 + n_miss;
             job.out = qrw.dn_h + static_cast<size_t>(P0 + n_miss) * e;
+            // NVFP4: the lane scales its own products by the expert's global scale; a non-NVFP4 job gets 1.0 (no-op).
+            job.g_scale = y.gscale_h.empty() ? 1.0f : y.gscale_h[size_t(ms[a].ex)];
+            job.u_scale = y.uscale_h.empty() ? 1.0f : y.uscale_h[size_t(ms[a].ex)];
+            job.dn_scale = y.dscale_h.empty() ? 1.0f : y.dscale_h[size_t(ms[a].ex)];
             job.nrows = 0;
             for (int b = a; b < nm; ++b) {
                 if (taken[b] || ms[b].ex != ms[a].ex) continue;

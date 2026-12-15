@@ -91,9 +91,9 @@ __device__ __forceinline__ float ue8m0_half_f(uint8_t e) {
 
 __device__ __forceinline__ float ue4m3_f(uint8_t x) {
     if (x == 0 || x == 0x7f) return 0.0f;
-    const int ex = (x >> 3) & 0xf, man = x & 0x7;
-    const float raw = ex == 0 ? ldexpf(float(man), -9) : ldexpf(1.0f + float(man) / 8.0f, ex - 7);
-    return raw * 0.5f;
+    const uint32_t ex = (x >> 3) & 0xfu, man = x & 0x7u;
+    return ex ? __uint_as_float(((ex + 119u) << 23) | (man << 20))
+              : static_cast<float>(man) * 0x1.0p-10f;
 }
 
 struct Tabs {

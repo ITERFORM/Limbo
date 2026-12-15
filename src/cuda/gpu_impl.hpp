@@ -73,6 +73,11 @@ struct Layer {
     // The routed experts stay in the file's own mapping (23.4 GiB do not fit the card): p is HOST memory,
     // one expert's slices are p + ex * ge_bytes / de_bytes, computed by the CPU lane.
     W geh, ueh, deh;
+    // NVFP4's per-expert global scales (the *_exps.scale companions, 1/wgs). Empty for files without them (BF16
+    // experts, the MTP layer): every scale site then reads as a no-op. p is the arena copy the device kernels read;
+    // the host vectors feed the CPU lane's ExpertJobs.
+    W gsc, usc, dsc;
+    std::vector<float> gscale_h, uscale_h, dscale_h;
 };
 
 struct Cfg {
@@ -333,6 +338,7 @@ struct Gpu::Impl {
         float* dn_dma = nullptr;                 // [kDma][n_embd]
         float *dma_g = nullptr, *dma_u = nullptr, *dma_h = nullptr;   // [kDma][n_ff_exp]
         int32_t* dev_iota = nullptr;
+        int32_t *dma_ids_h = nullptr, *dma_ids_d = nullptr;   // NVFP4: the device misses' true ids, staged rows first then the PCIe share's
         static constexpr int kDma = Q4eCtl::kDma, kDmaShare = 4;
         int dma_min = 3;
         // The prefetch (LIMBO_Q4E_PREFETCH=n): layer l+1's router on layer l's MoE input names the experts l+1 will likely

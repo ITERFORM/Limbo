@@ -448,6 +448,28 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
             const gguf::Tensor* ge = need(l, "ffn_gate_exps.weight");
             const gguf::Tensor* ue = need(l, "ffn_up_exps.weight");
             const gguf::Tensor* de = need(l, "ffn_down_exps.weight");
+            // NVFP4's per-expert global scales: the companion tensors blk.N.ffn_{gate,up,down}_exps.scale, F32[n_expert]
+            // (= 1 / weight_global_scale). Soft: a file without them (BF16 experts, the MTP layer) leaves gsc/usc/dsc
+            // empty and every scale site a no-op. The device kernels read the arena copies (y.gsc.p / y.usc.p / y.dsc.p);
+            // the host vectors feed the CPU lane's ExpertJobs.
+            const gguf::Tensor* gsc = m.tensor(l, "ffn_gate_exps.scale");
+            const gguf::Tensor* usc = m.tensor(l, "ffn_up_exps.scale");
+            const gguf::Tensor* dsc = m.tensor(l, "ffn_down_exps.scale");
+            y.gsc = put(gsc, false);
+            y.usc = put(usc, false);
+            y.dsc = put(dsc, false);
+            if (!dry) {
+                const uint32_t f32 = static_cast<uint32_t>(Type::F32);
+                if (gsc && gsc->type == f32 && gsc->n_elements() == int64_t(c.n_expert))
+                    y.gscale_h.assign(reinterpret_cast<const float*>(gsc->data),
+                                      reinterpret_cast<const float*>(gsc->data) + size_t(gsc->n_elements()));
+                if (usc && usc->type == f32 && usc->n_elements() == int64_t(c.n_expert))
+                    y.uscale_h.assign(reinterpret_cast<const float*>(usc->data),
+                                      reinterpret_cast<const float*>(usc->data) + size_t(usc->n_elements()));
+                if (dsc && dsc->type == f32 && dsc->n_elements() == int64_t(c.n_expert))
+                    y.dscale_h.assign(reinterpret_cast<const float*>(dsc->data),
+                                      reinterpret_cast<const float*>(dsc->data) + size_t(dsc->n_elements()));
+            }
             if (ge && ue && de && !dry) {
                 y.geh = {ge->data, ge->type};
                 y.ueh = {ue->data, ue->type};

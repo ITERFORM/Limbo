@@ -281,7 +281,7 @@ struct Config {
     // --preserve-thinking (on): the template's preserve_thinking is true unless the request sets it (Qwen3.6/3.8 then render an
     // earlier answer's thinking, not only the current tool round's), and an assistant message that comes back without its
     // reasoning_content gets the thinking this server generated for it. The history then reads as the model wrote it -- its
-    // own reasoning kept, and the prompt equal to the slot's tape, so the turn is read from the cache instead of again.
+    // --preserve-thinking on|off (default on)
     bool preserve_thinking = true;
 };
 

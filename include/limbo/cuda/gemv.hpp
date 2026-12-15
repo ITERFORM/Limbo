@@ -102,10 +102,12 @@ bool gemv_swiglu(uint32_t type, const void* W, const float* g, const float* u, f
 // With slots_per_row > 0 the slots are the rows of a verify window (row = slot / slots_per_row, ids and h indexed by slot,
 // x row r at x + r * x_stride); with 0 every slot reads the one row x.
 bool gemv_experts_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_t expert_bytes, const int32_t* ids, int n_sel,
-                          const float* x, float* h, int n_out, int n_in, cudaStream_t s, int slots_per_row = 0, int x_stride = 0);
-// IQ3_S down with 512 columns: y[e * n_out + r] = Wd[ids[e]][r] . h[e * n_in .. e * n_in + n_in).
+                          const float* x, float* h, int n_out, int n_in, cudaStream_t s, int slots_per_row = 0, int x_stride = 0,
+                          const int32_t* true_ids = nullptr, const float* g_scale = nullptr, const float* u_scale = nullptr);
+// IQ3_S / NVFP4 down with 512 columns: y[e * n_out + r] = Wd[ids[e]][r] . h[e * n_in .. e * n_in + n_in).
 bool gemv_experts_down_fast(uint32_t type, const void* W, uint64_t expert_bytes, const int32_t* ids, int n_sel, const float* h,
-                            float* y, int n_out, int n_in, cudaStream_t s);
+                            float* y, int n_out, int n_in, cudaStream_t s,
+                            const int32_t* true_ids = nullptr, const float* d_scale = nullptr);
 // Q6_K products (src/cuda/gemv_q6k.cu), used by gemv / gemv_cols / gemv_dual / gemv_swiglu for Q6_K weights whose n_in is a
 // multiple of 512: C columns, one or two matrices (n_z), the input x or silu(x) * x2.
 bool q6k_launch(const void* W, const void* W2, const float* x, const float* x2, int x_stride, float* y, float* y2, int y_stride, int n_out,

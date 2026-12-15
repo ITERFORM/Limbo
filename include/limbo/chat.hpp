@@ -19,8 +19,10 @@
 // complete tool call, so the streaming and non-streaming paths share one implementation.
 
 #include <memory>
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "limbo/jinja.hpp"
@@ -62,6 +64,17 @@ private:
 // on the wire and the template needs the object. Anything that does not parse to an object is left
 // alone (the template then prints no parameters for it).
 Value normalize_messages(const Value& messages);
+
+// This build has no vision/video/audio pipeline: the Qwen-family templates render typed non-text
+// content parts as orphan placeholders (<|vision_start|><|image_pad|><|vision_end|>) with no
+// feature to back them, and a model given such a placeholder confabulates over it instead of
+// answering. strip_media reduces each message's content list to text parts and appends one honest
+// marker when something was dropped; string content passes through untouched, and a conversation
+// with no droppable parts is returned as-is. A part is text when it carries type "text" (or a
+// "text" key with no type key); media keys (image, image_url, video, video_url, audio) veto,
+// because the templates branch on those keys before the type. dropped_out, when set, receives
+// the total number of parts dropped.
+Value strip_media(const Value& messages, int* dropped_out = nullptr);
 
 // True when the rendered prompt leaves the model inside an open think block (ends in "<think>").
 bool prompt_opens_think(std::string_view prompt);
@@ -108,5 +121,33 @@ bool parse_tool_block(std::string_view block, const Value& tools, ToolCall* out)
 // character can arrive in pieces.
 size_t utf8_complete_prefix(std::string_view s);
 std::string utf8_sanitize(std::string_view s);
+
+// --- data mask ------------------------------------------------------------------------------------
+// A flattened prompt is re-tokenized with special parsing on, so a special-token literal written in
+// message data would become a control id. The encoder tokenizes each data segment with
+// allow_special=false, so it never does. The fix is structural, not textual: render exactly as the
+// template says (byte-identical), then tell the encoder which byte ranges are DATA and must not have
+// special tokens cut out of them (tok::Options::mask). This is the flat-string equivalent of the
+// encoder's per-segment allow_special=false.
+//
+// `specials` is the vocab's special list (control + user-defined, longest-first, as in
+// tok::Vocab::specials); it decides which literals count as "data" when scanning the rendered text.
+// `mask` is filled with sorted, non-overlapping [start, end) byte ranges, ready for tok::Options::mask.
+//
+// collect_data_spans walks the rendered context (the object Renderer::apply passes to the template:
+// "messages" and "tools") and records every data-bearing leaf — message content / reasoning_content /
+// reasoning, each tool-call's function name and argument values, and every string in the tool schemas
+// (names, descriptions, parameter names, enum values, defaults). Structural keys and roles are left
+// out: the template's own markers and the message scaffolding stay unmasked and are still parsed.
+//
+// mask_data_strings locates each recorded leaf's text in the rendered prompt and masks its
+// occurrences. A leaf is matched raw where the template emits it raw, and through json_escape where
+// the template reaches it via tojson (tool schemas), so both spellings are found. An occurrence that
+// lies inside an already-masked range is not re-added (idempotent). A leaf whose text does not appear
+// in the prompt (an empty string, or one the template transformed) contributes nothing.
+void collect_data_spans(const Value& ctx, std::vector<std::string>& leaves);
+void mask_data_strings(const std::string& text, const std::vector<std::string>& leaves,
+                       const std::vector<std::pair<std::string_view, int32_t>>& specials,
+                       std::vector<std::pair<size_t, size_t>>* mask);
 
 }  // namespace limbo::chat

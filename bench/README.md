@@ -30,24 +30,43 @@ It plays a seeded five-layer puzzle (follow signed notes, filter a ledger, find 
 override, undo a letter shift) with the headless Ariadne agent in a sandbox without network, first alone three times, then
 1, 2, 4 and 8 agents at once on the same server. The numbers come from the server's own timings while the agent plays.
 
-| question | column of the table |
+| question | row of the table |
 |---|---|
-| does the model finish a job on its own | `back` (of 3), `depth` (layers right, of 5) |
+| does the model finish a job on its own | `dreams escaped` (of 3), `layers right` (of 5) |
 | how fast is one request | `decode`, `prefill` (tokens a second) |
-| how much comes from the cache | `cache %` |
-| how fast are several at once | `x1` `x2` `x4` `x8` (tokens a second in total, tool time included) |
-| does one room leak into another | `bled` (must be 0) |
-| where did the weights go | `experts on card` (qwen4exp) |
-| what does a setting cost | run again with that flag; the rows sit side by side |
+| how much comes from the cache | `answered from the cache` |
+| how fast are several at once | `1 agent` to `8 agents` (tokens a second in total, tool time included) |
+| does one room leak into another | `words that crossed rooms` (must be 0) |
+| where did the weights go | `experts on the card` (qwen4exp) |
+| what does a setting cost | run again with that flag; the runs sit side by side, one column each |
 
 The card must be free: a run says who holds it and ends, it never stops another process. Compare rows of one model file only.
 
-What a result looks like (Qwen4-35B-A3B GSQ IQ3_XXS, the same file with two K/V formats, [the note](qwen4-gsq-kv-2026-12-09.md#the-same-model-through-the-benchmark)):
+What the report looks like (Qwen4-35B-A3B GSQ IQ3_XXS, the same file with two K/V formats, [the note](qwen4-gsq-kv-2026-12-09.md#the-same-model-through-the-benchmark)):
 
-| run | kv | spec | ctx | slots | back | depth | decode | prefill | cache % | x1 | x2 | x4 | x8 | back at once | bled | experts on card |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 2026-12-09 gsq-iq3xxs | q8 | auto | 65536 | 8 | 3/3 | 5.00 | 110.2 | 999 | 82.4 | 104.2 | 91.6 | 129.2 | 212.8 | 1/1 2/2 4/4 5/8 | 0 | 7802 |
-| 2026-12-09 gsq-iq3xxs-kv-f16 | f16 | auto | 65536 | 8 | 3/3 | 5.00 | 117.5 | 1078 | 79.9 | 101.0 | 101.6 | 126.4 | 168.8 | 1/1 2/2 4/4 7/8 | 0 | 7313 |
+| run                                          |            gsq-iq3xxs |     gsq-iq3xxs-kv-f16 |
+|:---------------------------------------------|----------------------:|----------------------:|
+| **the setting**                              |                       |                       |
+| date                                         |            2026-12-09 |            2026-12-09 |
+| K/V cache                                    |                    q8 |                   f16 |
+| speculation                                  |                  auto |                  auto |
+| context                                      |                65,536 |                65,536 |
+| slots                                        |                     8 |                     8 |
+| experts on the card                          |                 7,802 |                 7,313 |
+| **one agent, alone**                         |                       |                       |
+| dreams escaped                               |                3 of 3 |                3 of 3 |
+| layers right                                 |             5.00 of 5 |             5.00 of 5 |
+| decode, tokens a second                      |                 110.2 |                 117.5 |
+| prefill, tokens a second                     |                   999 |                 1,078 |
+| answered from the cache                      |                82.4 % |                79.9 % |
+| **agents at once, tokens a second in total** |                       |                       |
+| 1 agent                                      |                 104.2 |                 101.0 |
+| 2 agents                                     |                  91.6 |                 101.6 |
+| 4 agents                                     |                 129.2 |                 126.4 |
+| 8 agents                                     |                 212.8 |                 168.8 |
+| **did they all get out**                     |                       |                       |
+| agents back, per step                        | 1/1 · 2/2 · 4/4 · 5/8 | 1/1 · 2/2 · 4/4 · 7/8 |
+| words that crossed rooms (must be 0)         |                     0 |                     0 |
 
 `bench/inception.py --self-test` checks the whole path without a GPU.
 

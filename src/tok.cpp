@@ -530,18 +530,32 @@ void Tokenizer::bpe(std::string_view piece, std::vector<int32_t>& out) const {
     }
 }
 
+// Is byte position `at` inside one of the masked (data) ranges? Ranges are [start, end), sorted and
+// non-overlapping, so a linear scan is exact.
+namespace {
+bool in_mask(const std::vector<std::pair<size_t, size_t>>& mask, size_t at) {
+    for (const auto& [s, e] : mask) {
+        if (at < s) break;      // sorted: later ranges start even further right
+        if (at < e) return true;
+    }
+    return false;
+}
+}  // namespace
+
 void Tokenizer::encode(std::string_view text, std::vector<int32_t>& out, const Options& o) const {
     const Vocab& v = *v_;
     if (o.add_bos && v.bos >= 0) out.push_back(v.bos);
     // Special tokens written literally in the text are cut out first, then the gaps are encoded — the
     // same shape the oracle uses, so a symbol run cannot swallow a special token. User-defined tokens
     // are always cut out; control tokens only when the caller asked for them (see match_special).
+    // Inside a masked (data) range nothing is cut out at all — the flat-string form of the encoder's
+    // per-segment allow_special=false, so a control literal in message data stays ordinary text.
     size_t start = 0;
     size_t i = 0;
     while (i < text.size()) {
         int32_t id = -1;
         size_t len = 0;
-        if (v.match_special(text, i, o.parse_special, &id, &len)) {
+        if (!in_mask(o.mask, i) && v.match_special(text, i, o.parse_special, &id, &len)) {
             for (const std::string_view piece : split(text.substr(start, i - start))) bpe(piece, out);
             out.push_back(id);
             i += len;

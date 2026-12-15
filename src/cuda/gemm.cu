@@ -480,6 +480,9 @@ __global__ void __launch_bounds__(256 / MT) moe_kernel(const Args a) {
         }
     }
 
+    const float gs_e = (a.tiles && a.g_scale) ? a.g_scale[e] : 1.0f;
+    const float us_e = (a.tiles && a.u_scale) ? a.u_scale[e] : 1.0f;
+    const float ds_e = (a.tiles && a.d_scale) ? a.d_scale[e] : 1.0f;
     if constexpr (MODE == kGateUp && MT == 1) {
         // an odd warp holds the up rows of the gate rows its even neighbour holds: hand them over through shared memory
         float* ex = reinterpret_cast<float*>(smem);  // [warp pair][BM tokens][16 rows]
@@ -501,7 +504,7 @@ __global__ void __launch_bounds__(256 / MT) moe_kernel(const Args a) {
                     if (tok >= cnt) continue;
                     const int rr = gq + (q >= 2 ? 8 : 0), n = n0 + (wid >> 1) * 16 + rr;
                     if (n < a.n_out)
-                        a.y[static_cast<int64_t>(off + tok) * a.ldy + n] = silu_f(acc[0][tn][q]) * ex[((wid >> 1) * BM + tok) * 16 + rr];
+                        a.y[static_cast<int64_t>(off + tok) * a.ldy + n] = silu_f(acc[0][tn][q] * gs_e) * (ex[((wid >> 1) * BM + tok) * 16 + rr] * us_e);
                 }
         }
         return;
@@ -521,15 +524,15 @@ __global__ void __launch_bounds__(256 / MT) moe_kernel(const Args a) {
             if constexpr (MODE == kGateUp) {
                 if constexpr (MT == 2) {
                     const int n = n0 + wid * 16 + rr;
-                    if (n < a.n_out) yrow[n] = silu_f(acc[0][tn][q]) * acc[1][tn][q];
+                    if (n < a.n_out) yrow[n] = silu_f(acc[0][tn][q] * gs_e) * (acc[1][tn][q] * us_e);
                 }
             } else {
 #pragma unroll
                 for (int j = 0; j < MT; ++j) {
                     const int n = n0 + wid * (16 * MT) + j * 16 + rr;
                     if (n >= a.n_out) continue;
-                    if (MODE == kAcc && !(a.ksplit > 1 && !a.tiles)) yrow[n] += acc[j][tn][q];
-                    else yrow[n] = acc[j][tn][q];
+                    if (MODE == kAcc && !(a.ksplit > 1 && !a.tiles)) yrow[n] += acc[j][tn][q] * ds_e;
+                    else yrow[n] = acc[j][tn][q] * ds_e;
                 }
             }
         }
@@ -1432,7 +1435,7 @@ bool moe_build(const int32_t* ids, int T, int n_expert, int n_used, const MoeLis
 
 bool moe_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_t expert_bytes, const int8_t* xq,
                  const float* xs, int nt, int T, int n_pairs, const MoeLists& L, int n_expert, float* h, int n_ff,
-                 int K, cudaStream_t s, const float* xsum) {
+                 int K, cudaStream_t s, const float* xsum, const float* g_scale, const float* u_scale) {
     if (!gemm_supported(type) || K % kBK != 0 || n_ff % 64 != 0 || !g_t2s) return false;
     Args a = base_args(type, Wg, xq, xs, T, K, h, n_ff, n_ff);
     a.W1 = static_cast<const uint8_t*>(Wu);
@@ -1440,6 +1443,8 @@ bool moe_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_t expert_
     a.eptr = L.eptr;
     a.xrow_list = L.list_tok;
     a.xsum = xsum;
+    a.g_scale = g_scale;
+    a.u_scale = u_scale;
     const dim3 gs(static_cast<unsigned>(n_ff / 64), static_cast<unsigned>(moe_max_tiles_small(n_expert)));
     const dim3 gb(static_cast<unsigned>(n_ff / 64), static_cast<unsigned>(moe_max_tiles_big(n_pairs, n_expert)));
     if (mmq::ext_group(type)) {
@@ -1472,12 +1477,13 @@ bool moe_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_t expert_
 
 bool moe_down(uint32_t type, const void* Wd, uint64_t expert_bytes, const int8_t* hq, const float* hs, int nt,
               int n_pairs, const MoeLists& L, int n_expert, float* dn, int n_out, int K, cudaStream_t s,
-              const float* hsum) {
+              const float* hsum, const float* d_scale) {
     if (!gemm_supported(type) || K % kBK != 0 || !g_t2s) return false;
     Args a = base_args(type, Wd, hq, hs, n_pairs, K, dn, n_out, n_out);
     a.xsum = hsum;
     a.expert_bytes = expert_bytes;
     a.eptr = L.eptr;
+    a.d_scale = d_scale;
     const dim3 gs(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>(moe_max_tiles_small(n_expert)));
     const dim3 gb(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>(moe_max_tiles_big(n_pairs, n_expert)));
     if (mmq::ext_group(type)) {

@@ -287,13 +287,15 @@ bool Gpu::Impl::run_chunk(const int32_t* toks, int T, int pos0, int df_r0) {
         ok &= moe_build(P.ids, T, c.n_expert, c.n_used, P.L, s);
         mark("topk+lists");
         ok &= moe_gate_up(y.ge.type, y.ge.p, y.ue.p, y.ge_bytes, P.xq, P.xs, nt, T, pairs, P.L, c.n_expert, P.h,
-                          c.n_ff_exp, E, s, P.xsum);
+                          c.n_ff_exp, E, s, P.xsum, reinterpret_cast<const float*>(y.gsc.p),
+                          reinterpret_cast<const float*>(y.usc.p));
         mark("moe gate/up");
         if (par) cudaStreamWaitEvent(s, ev.e[kShared], 0);  // the shared expert has read xq; h quant overwrites it
         ok &= gemm_needs_sums(y.de.type) ? act_quant_sums(P.h, pairs, c.n_ff_exp, nt, P.xq, P.xs, P.xsum, s)
                                          : act_quant(P.h, pairs, c.n_ff_exp, nt, P.xq, P.xs, s);
         mark("h quant");
-        ok &= moe_down(y.de.type, y.de.p, y.de_bytes, P.xq, P.xs, nt, pairs, P.L, c.n_expert, P.dn, E, c.n_ff_exp, s, P.xsum);
+        ok &= moe_down(y.de.type, y.de.p, y.de_bytes, P.xq, P.xs, nt, pairs, P.L, c.n_expert, P.dn, E, c.n_ff_exp, s,
+                       P.xsum, reinterpret_cast<const float*>(y.dsc.p));
         mark("moe down");
         ok &= act_quant(P.hs, T, c.n_ff_shexp, nt, P.xq, P.xs, s);
         ok &= sums({&y.sdown}, P.hs, c.n_ff_shexp);

@@ -24,8 +24,9 @@
 // slot that today resolves to the AVX2 kernels. detect_isa() never reports it.
 //
 // Formats (limbo::Type ids; layouts in quants.hpp): Q4_K Q5_K Q6_K Q3_K Q2_K IQ2_S IQ3_S IQ4_XS IQ3_XXS IQ4_NL
-// Q2_0. The kernels agree with the verified CPU decoder (quants.cpp): tests/cpu_lane_test.cpp holds every
-// format to dequant + double-precision dot on real expert rows of the ladder's files.
+// Q2_0 IQ1_S IQ1_M IQ2_XXS IQ2_XS NVFP4. The kernels agree with the verified CPU decoder (quants.cpp):
+// tests/cpu_lane_test.cpp holds every format to dequant + double-precision dot on real expert rows of the
+// ladder's files.
 
 #include <atomic>
 #include <cstddef>
@@ -48,7 +49,7 @@ constexpr int kMaxCols = kMaxRows * kMaxPlanes;
 
 // True when gemv_cols / the lane implement this limbo::Type id.
 bool lane_supports(uint32_t type);
-// Activation block size a weight format wants: 256 for the super-block formats, 32 for IQ4_NL and Q2_0.
+// Activation block size a weight format wants: 256 for the super-block formats, 32 for IQ4_NL, Q2_0 and NVFP4.
 int act_block(uint32_t type);
 // The weight block a format walks (elements) and its bytes.
 int weight_block_elems(uint32_t type);
@@ -92,6 +93,9 @@ struct ExpertJob {
     int nrows = 0;                  // rows (tokens) that picked this expert, 1..kMaxRows
     const int* act_row = nullptr;   // which row of the layer's input tile row i reads (nullptr: i)
     float* out = nullptr;           // [nrows][n_embd]: down(silu(gate x) * up x), UNWEIGHTED; the consumer scales and sums
+    float g_scale = 1.0f;           // NVFP4: the expert's gate global scale (1/wgs); gate products are multiplied by it before the silu
+    float u_scale = 1.0f;           // NVFP4: the expert's up global scale (1/wgs); up products are multiplied by it before the silu
+    float dn_scale = 1.0f;          // NVFP4: the expert's down global scale (1/wgs); down products are multiplied by it on the way out
 };
 
 struct PoolConfig {

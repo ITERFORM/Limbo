@@ -388,6 +388,7 @@ Service::Service(Backend& backend, const tok::Tokenizer& tok, const chat::Render
     auto add = [&](int32_t id) {
         if (id >= 0 && std::find(eog_.begin(), eog_.end(), id) == eog_.end()) eog_.push_back(id);
     };
+
     add(v.eos);
     add(v.id("<|im_end|>"));
     add(v.id("<|endoftext|>"));
@@ -898,7 +899,14 @@ bool Service::parse_request(const Value& body, ChatRequest* out, std::string* er
     for (const Value& m : msgs->list()) {
         if (!m.is_dict() || !m.find("role") || !m.find("role")->is_string()) return bad("every message needs a string 'role'");
     }
-    out->messages = *msgs;
+    // Media parts are stripped at ingestion: this build has no vision/video/audio pipeline, and the
+    // templates would render them as orphan vision placeholders the model confabulates over (or
+    // raise on, for part shapes it does not know). The honest marker keeps the turn answerable,
+    // and everything downstream -- thinking keys, the tape, slot routing -- sees one canonical set.
+    int dropped_media = 0;
+    out->messages = chat::strip_media(*msgs, &dropped_media);
+    if (dropped_media)
+        vline("chat", vlog::fmt("omitted %d media content part%s: no vision/video/audio pipeline", dropped_media, dropped_media == 1 ? "" : "s"), vlog::Tone::Warn);
 
     out->tools = Value::undefined();
     if (const Value* t = body.find("tools"); t && !t->is_null()) {
@@ -923,6 +931,12 @@ bool Service::parse_request(const Value& body, ChatRequest* out, std::string* er
     }
     if (const Value* et = body.find("enable_thinking"); et && et->is_bool() && !out->kwargs.find("enable_thinking"))
         out->kwargs.set("enable_thinking", *et);
+    // reasoning_effort: OpenAI clients (ariadne) send it top-level, but the Qwen4 template reads it
+    // from chat_template_kwargs only. Dropped, the template silently defaults effort to 'high' --
+    // every request thinks, and "off" in the client config cannot turn it off. "none" is the
+    // llama-server/Strata spelling of off; the template only knows 'off'.
+    if (const Value* re = body.find("reasoning_effort"); re && re->is_string() && !out->kwargs.find("reasoning_effort"))
+        out->kwargs.set("reasoning_effort", Value::string(re->s() == "none" ? std::string("off") : std::string(re->s())));
 
     if (const Value* s = body.find("stream"); s && !s->is_null()) {
         if (!s->is_bool()) return bad("'stream' must be a boolean");
@@ -1109,14 +1123,26 @@ bool Service::build_prompt(const ChatRequest& rq, Prompt* out, std::string* err)
     Value extra = Value::object();
     extra.set("bos_token", Value::string(v.add_bos && v.bos >= 0 ? tok_.decode(&v.bos, 1) : std::string()));
     extra.set("eos_token", Value::string(v.eos >= 0 ? tok_.decode(&v.eos, 1) : std::string()));
-    const Value messages = chat::normalize_messages(with_thinking(rq.messages));
+    Value messages = chat::normalize_messages(with_thinking(rq.messages));
+    Value tools = rq.tools_on ? rq.tools : Value::undefined();
     Value kwargs = rq.kwargs;
     if (cfg_.preserve_thinking && kwargs.is_dict() && !kwargs.find("preserve_thinking")) kwargs.set("preserve_thinking", Value::boolean(true));
-    if (!tpl_.apply(messages, rq.tools_on ? rq.tools : Value::undefined(), true, kwargs, extra, &out->text, err)) return false;
+    // The render context is built the same way Renderer::apply builds it, so the data spans below
+    // line up with what the template actually renders.
+    Value ctx = chat::Renderer::make_context(messages, tools, true, kwargs, extra);
+    if (!tpl_.render(ctx, &out->text, err)) return false;
     out->tokens.clear();
     tok::Options o;
     o.add_bos = v.add_bos;
     o.parse_special = true;
+    // Data mask: message data and tool schemas are tokenized with the encoder's allow_special=false,
+    // so a special-token literal written inside them stays ordinary text instead of being injected as
+    // a control id when the flat prompt is re-tokenized (chat.hpp: data mask).
+    std::vector<std::string> leaves;
+    chat::collect_data_spans(ctx, leaves);
+    chat::mask_data_strings(out->text, leaves, v.specials, &o.mask);
+    if (!o.mask.empty() && cfg_.log)
+        vlog::line("tok", "data-mask: " + std::to_string(o.mask.size()) + " data range(s) protected from special-token injection");
     tok_.encode(out->text, out->tokens, o);
     out->opens_think = chat::prompt_opens_think(out->text);
     return true;
@@ -2203,6 +2229,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (spec.gpu && is("--ngram-n") && (v = val())) o.ngram_n = std::atoi(v);
         else if (spec.gpu && is("--ngram-max") && (v = val())) o.ngram_max = std::atoi(v);
         else if (is("--preserve-thinking") && (v = val())) o.cfg.preserve_thinking = std::string(v) != "off";
+
         else if (spec.gpu && (is("--draft-model") || is("--dflash")) && (v = val())) {
             o.no_draft = std::string(v) == "none";
             o.draft_model = o.no_draft ? std::string() : std::string(v);

@@ -39,6 +39,7 @@ namespace {
 
 constexpr uint32_t kIQ2_S = static_cast<uint32_t>(Type::IQ2_S);
 constexpr uint32_t kIQ3_S = static_cast<uint32_t>(Type::IQ3_S);
+constexpr uint32_t kNVFP4 = static_cast<uint32_t>(Type::NVFP4);
 
 __device__ uint64_t d_g2[1024];
 __device__ uint32_t d_g3[512];
@@ -93,6 +94,127 @@ __device__ __forceinline__ float rscatter(const float (&v)[N], int lane) {
 }
 
 __device__ __forceinline__ float silu_e(float x) { return x / (1.0f + expf(-x)); }
+
+__device__ __forceinline__ float ue4m3_fast(uint8_t x) {
+    if (x == 0 || x == 0x7f) return 0.0f;
+    const uint32_t ex = (x >> 3) & 0xfu, man = x & 0x7u;
+    return ex ? __uint_as_float(((ex + 119u) << 23) | (man << 20))
+              : static_cast<float>(man) * 0x1.0p-10f;
+}
+
+// Decode 8 NVFP4 elements (one half of a 16-element sub-block) and dot against x0, x1.
+__device__ __forceinline__ float dot8_nvfp4(const uint8_t* sb, int lane, const float4& x0, const float4& x1) {
+    const int b = lane >> 3, s = (lane >> 1) & 3;
+    const uint8_t* p = sb + b * 36;
+    const float d = ue4m3_fast(p[s]);
+    const uint32_t* qw = reinterpret_cast<const uint32_t*>(p + 4 + s * 8);
+    const uint32_t q0 = qw[0], q1 = qw[1];
+    const int sh = (lane & 1) ? 4 : 0;
+    float w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t nib = ((i < 4 ? q0 : q1) >> (8 * (i & 3) + sh)) & 15u;
+        const int m = int(nib & 7u), e2 = m >> 1, m1 = m & 1;
+        const int mag = e2 ? ((2 + m1) << (e2 - 1)) : m1;
+        const float v = __int2float_rn(mag);
+        w[i] = __uint_as_float(__float_as_uint(v) ^ (nib & 8u ? 0x80000000u : 0u));
+    }
+    float psum = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w;
+    psum += w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w;
+    return d * psum;
+}
+
+template <int RPW>
+__global__ void __launch_bounds__(256, EXP_GU_BLK)
+    gate_up_nvfp4_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu, uint64_t expert_bytes,
+                         const int32_t* __restrict__ ids, const int32_t* __restrict__ true_ids,
+                         const float* __restrict__ g_scale, const float* __restrict__ u_scale,
+                         const float* __restrict__ x, float* __restrict__ h, int n_out, int n_sel,
+                         int slots_per_row, int x_stride) {
+    constexpr int NSB = 8, RB = NSB * 144;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float4 xr[NSB][2];
+    int xrow = -1;
+    const int chunks = n_out / (8 * RPW);
+    for (int item = blockIdx.x; item < chunks * n_sel; item += gridDim.x) {
+        const int slot = item / chunks, chunk = item - slot * chunks;
+        const int sid = ids[slot];
+        if (sid < 0) continue;
+        const uint64_t eoff = static_cast<uint64_t>(sid) * expert_bytes;
+        const int row0 = (chunk * 8 + warp) * RPW;
+        const int want = slots_per_row > 0 ? slot / slots_per_row : 0;
+        if (want != xrow) {
+            xrow = want;
+            const float* xp = x + static_cast<int64_t>(want) * x_stride;
+#pragma unroll
+            for (int s = 0; s < NSB; ++s) {
+                xr[s][0] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
+                xr[s][1] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
+            }
+        }
+        float acc[2 * RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+            for (int z = 0; z < 2; ++z) {
+                const uint8_t* wr = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB;
+                float a = 0.f;
+#pragma unroll
+                for (int s = 0; s < NSB; ++s) a += dot8_nvfp4(wr + s * 144, lane, xr[s][0], xr[s][1]);
+                acc[2 * r + z] = a;
+            }
+        }
+        const float v = rscatter<2 * RPW, 16>(acc, lane);
+        constexpr int G = 32 / (2 * RPW);
+        const float other = __shfl_down_sync(0xffffffffu, v, G);
+        if (lane % (2 * G) == 0) {
+            const int eid = true_ids ? true_ids[slot] : sid;
+            const float gs = g_scale ? g_scale[eid] : 1.0f;
+            const float us = u_scale ? u_scale[eid] : 1.0f;
+            h[static_cast<int64_t>(slot) * n_out + row0 + lane / (2 * G)] = silu_e(v * gs) * (other * us);
+        }
+    }
+}
+
+template <int RPW>
+__global__ void __launch_bounds__(256, EXP_DN_BLK)
+    down_nvfp4_kernel(const uint8_t* __restrict__ Wd, uint64_t expert_bytes, const int32_t* __restrict__ ids,
+                      const int32_t* __restrict__ true_ids, const float* __restrict__ d_scale,
+                      const float* __restrict__ h, float* __restrict__ y, int n_out, int n_sel) {
+    constexpr int NSB = 2, RB = NSB * 144;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int chunks = n_out / (8 * RPW);
+    for (int item = blockIdx.x; item < chunks * n_sel; item += gridDim.x) {
+        const int slot = item / chunks, chunk = item - slot * chunks;
+        const int sid = ids[slot];
+        if (sid < 0) continue;
+        const uint8_t* wbase = Wd + static_cast<uint64_t>(sid) * expert_bytes;
+        const float* hx = h + static_cast<int64_t>(slot) * 512;
+        float4 xr[NSB][2];
+#pragma unroll
+        for (int s = 0; s < NSB; ++s) {
+            xr[s][0] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8);
+            xr[s][1] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8 + 4);
+        }
+        const int row0 = (chunk * 8 + warp) * RPW;
+        float acc[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const uint8_t* wr = wbase + static_cast<uint64_t>(row0 + r) * RB;
+            float a = 0.f;
+#pragma unroll
+            for (int s = 0; s < NSB; ++s) a += dot8_nvfp4(wr + s * 144, lane, xr[s][0], xr[s][1]);
+            acc[r] = a;
+        }
+        const float v = rscatter<RPW, 16>(acc, lane);
+        constexpr int G = 32 / RPW;
+        if (lane % G == 0) {
+            const int eid = true_ids ? true_ids[slot] : sid;
+            const float ds = d_scale ? d_scale[eid] : 1.0f;
+            y[static_cast<int64_t>(slot) * n_out + row0 + lane / G] = v * ds;
+        }
+    }
+}
 
 // ---- IQ2_S gate/up with SwiGLU ---------------------------------------------------------------------------
 // Persistent blocks of 256 threads (the tables of the block are built once, then it walks work items). An item is
@@ -244,22 +366,37 @@ static int sm_count() {
 }
 
 bool gemv_experts_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_t expert_bytes, const int32_t* ids, int n_sel,
-                          const float* x, float* h, int n_out, int n_in, cudaStream_t s, int slots_per_row, int x_stride) {
+                          const float* x, float* h, int n_out, int n_in, cudaStream_t s, int slots_per_row, int x_stride,
+                          const int32_t* true_ids, const float* g_scale, const float* u_scale) {
     constexpr int RPW = EXP_GU_RPW;
-    if (type != kIQ2_S || n_in != 2048 || n_out % (8 * RPW) != 0 || n_sel <= 0 || !g_exp_ready) return false;
+    if (n_in != 2048 || n_out % (8 * RPW) != 0 || n_sel <= 0 || !g_exp_ready) return false;
     const int items = (n_out / (8 * RPW)) * n_sel;
     const int blocks = items < EXP_GU_BLK * sm_count() ? items : EXP_GU_BLK * sm_count();
+    if (type == kNVFP4) {
+        gate_up_nvfp4_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu),
+                                                         expert_bytes, ids, true_ids, g_scale, u_scale, x, h, n_out, n_sel,
+                                                         slots_per_row, x_stride);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (type != kIQ2_S || g_scale || u_scale) return false;
     gate_up_iq2s_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
                                                    ids, x, h, n_out, n_sel, slots_per_row, x_stride);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool gemv_experts_down_fast(uint32_t type, const void* W, uint64_t expert_bytes, const int32_t* ids, int n_sel, const float* h,
-                            float* y, int n_out, int n_in, cudaStream_t s) {
+                            float* y, int n_out, int n_in, cudaStream_t s,
+                            const int32_t* true_ids, const float* d_scale) {
     constexpr int RPW = EXP_DN_RPW;
-    if (type != kIQ3_S || n_in != 512 || n_out % (8 * RPW) != 0 || n_sel <= 0 || !g_exp_ready) return false;
+    if (n_in != 512 || n_out % (8 * RPW) != 0 || n_sel <= 0 || !g_exp_ready) return false;
     const int items = (n_out / (8 * RPW)) * n_sel;
     const int blocks = items < EXP_DN_BLK * sm_count() ? items : EXP_DN_BLK * sm_count();
+    if (type == kNVFP4) {
+        down_nvfp4_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, true_ids, d_scale,
+                                                      h, y, n_out, n_sel);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (type != kIQ3_S || d_scale) return false;
     down_iq3s_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel);
     return cudaGetLastError() == cudaSuccess;
 }

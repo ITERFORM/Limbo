@@ -93,12 +93,13 @@ bool moe_build(const int32_t* ids, int T, int n_expert, int n_used, const MoeLis
 // activations (T rows of K).
 bool moe_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_t expert_bytes, const int8_t* xq,
                  const float* xs, int nt, int T, int n_pairs, const MoeLists& L, int n_expert, float* h, int n_ff,
-                 int K, cudaStream_t s, const float* xsum = nullptr);
+                 int K, cudaStream_t s, const float* xsum = nullptr, const float* g_scale = nullptr,
+                 const float* u_scale = nullptr);
 
 // dn[pair][n] = sum_k Wd[expert][n][k] hq[pair][k], n < n_out; hq is act_quant of h (n_pairs rows of K).
 bool moe_down(uint32_t type, const void* Wd, uint64_t expert_bytes, const int8_t* hq, const float* hs, int nt,
               int n_pairs, const MoeLists& L, int n_expert, float* dn, int n_out, int K, cudaStream_t s,
-              const float* hsum = nullptr);
+              const float* hsum = nullptr, const float* d_scale = nullptr);
 
 // moe_down's product with the token rows of the lists as its input: y[pair][n] = sum_k W[expert][n][k] x[list_tok[pair]][k]
 // for n < n_out, x the act_quant of T token rows. Inkling-2's fused gate/up (2 * n_ff rows per expert, its own

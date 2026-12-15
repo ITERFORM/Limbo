@@ -122,6 +122,11 @@ void fill_blocks(std::mt19937& rng, uint32_t type, uint8_t* p, size_t nblocks, s
             case Type::Q2_K: put(b, 80, u(rng)); put(b, 82, u(rng)); break;
             case Type::Q3_K: put(b, 108, u(rng)); break;
             case Type::Q6_K: put(b, 208, u(rng)); break;
+            case Type::NVFP4:
+                // four UE4M3 scale bytes (one per 16 elements), exponent 1..6, mantissa anything: a small
+                // positive finite scale, never 0x00 or 0x7F (both decode to zero), never 0x7x NaN.
+                for (int s = 0; s < 4; ++s) b[s] = uint8_t(((1 + rng() % 6) << 3) | (rng() % 8));
+                break;   // the 32 code bytes are already random
             default: put(b, 0, u(rng)); break;   // IQ*, Q2_0, IQ4_NL: d first
         }
     }
@@ -129,7 +134,7 @@ void fill_blocks(std::mt19937& rng, uint32_t type, uint8_t* p, size_t nblocks, s
 
 void test_synthetic(Isa isa) {
     std::mt19937 rng(7);
-    const uint32_t types[] = {12, 13, 14, 11, 10, 22, 21, 23, 18, 20, 42, 16, 17, 19, 29};
+    const uint32_t types[] = {12, 13, 14, 11, 10, 22, 21, 23, 18, 20, 42, 16, 17, 19, 29, 40};
     for (uint32_t t : types) {
         const TypeInfo* ti = type_info(t);
         const int K = 1024;   // a multiple of every block

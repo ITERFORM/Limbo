@@ -28,6 +28,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -665,6 +666,82 @@ LIMBO_AVX2 void gemv_cb(const uint8_t* W, uint64_t row_bytes, int nrows, const A
     }
 }
 
+inline float ue4m3_half_ref(uint8_t x) {
+    if (x == 0 || x == 0x7f) return 0.0f;
+    const int exp = (x >> 3) & 0xf, man = x & 0x7;
+    const float raw = exp == 0 ? std::ldexp(float(man), -9) : std::ldexp(1.0f + float(man) / 8.0f, exp - 7);
+    return raw * 0.5f;
+}
+
+const std::array<float, 256>& ue4m3_half_tab() {
+    static const std::array<float, 256> t = [] {
+        std::array<float, 256> a{};
+        for (int i = 0; i < 256; ++i) a[size_t(i)] = ue4m3_half_ref(uint8_t(i));
+        return a;
+    }();
+    return t;
+}
+
+template <int NC>
+LIMBO_AVX2 LIMBO_AI void nvfp4_row(const uint8_t* rp, const ActQ& a, const int* cols, const float* uetab, __m256* acc) {
+    const int K = a.K, nb = K / 64, n32 = K / 32;
+    const __m256i fp4_lut = _mm256_setr_epi8(
+        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    const int8_t* aq[NC];
+    const float* ad[NC];
+    for (int c = 0; c < NC; ++c) {
+        const size_t col = size_t(cols[c]);
+        aq[c] = a.q + col * size_t(K);
+        ad[c] = a.d + col * size_t(n32);
+    }
+    for (int bi = 0; bi < nb; ++bi) {
+        const uint8_t* b = rp + size_t(bi) * 36;
+        const float d0 = uetab[b[0]], d1 = uetab[b[1]], d2 = uetab[b[2]], d3 = uetab[b[3]];
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 4));
+        const __m256i w_lo = _mm256_shuffle_epi8(fp4_lut, _mm256_and_si256(v, m4));
+        const __m256i w_hi = _mm256_shuffle_epi8(fp4_lut, _mm256_and_si256(_mm256_srli_epi16(v, 4), m4));
+        const __m256i w02 = _mm256_unpacklo_epi64(w_lo, w_hi);
+        const __m256i w13 = _mm256_unpackhi_epi64(w_lo, w_hi);
+        const __m256i wa02 = _mm256_abs_epi8(w02);
+        const __m256i wa13 = _mm256_abs_epi8(w13);
+        for (int c = 0; c < NC; ++c) {
+            const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq[c] + 64 * bi));
+            const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq[c] + 64 * bi + 32));
+            const __m256i a02 = _mm256_permute2x128_si256(a0, a1, 0x20);
+            const __m256i a13 = _mm256_permute2x128_si256(a0, a1, 0x31);
+            const __m256i p02 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa02, _mm256_sign_epi8(a02, w02)), ones);
+            const __m256i p13 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa13, _mm256_sign_epi8(a13, w13)), ones);
+            const float da0 = ad[c][2 * bi], da1 = ad[c][2 * bi + 1];
+            const __m256 s02 = _mm256_set_m128(_mm_set1_ps(d2 * da1), _mm_set1_ps(d0 * da0));
+            const __m256 s13 = _mm256_set_m128(_mm_set1_ps(d3 * da1), _mm_set1_ps(d1 * da0));
+            acc[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p02), s02, acc[c]);
+            acc[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p13), s13, acc[c]);
+        }
+    }
+}
+
+LIMBO_AVX2 void gemv_nvfp4_avx2(const uint8_t* W, uint64_t row_bytes, int nrows, const ActQ& a,
+                                const int* cols, int ncols, float* y, int ldy) {
+    const float* uetab = ue4m3_half_tab().data();
+    for (int r = 0; r < nrows; ++r) {
+        const uint8_t* rp = W + uint64_t(r) * row_bytes;
+        for (int c0 = 0; c0 < ncols; c0 += 4) {
+            const int n = std::min(4, ncols - c0);
+            __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+            switch (n) {
+                case 1: nvfp4_row<1>(rp, a, cols + c0, uetab, acc); break;
+                case 2: nvfp4_row<2>(rp, a, cols + c0, uetab, acc); break;
+                case 3: nvfp4_row<3>(rp, a, cols + c0, uetab, acc); break;
+                default: nvfp4_row<4>(rp, a, cols + c0, uetab, acc); break;
+            }
+            for (int c = 0; c < n; ++c) y[size_t(c0 + c) * size_t(ldy) + size_t(r)] = hsum256(acc[c]);
+        }
+    }
+}
+
 template <uint32_t TY>
 LIMBO_AVX2 void gemv_deq_avx2(const uint8_t* W, uint64_t row_bytes, int nrows, const ActQ& a,
                               const int* cols, int ncols, float* y, int ldy) {
@@ -712,6 +789,7 @@ GemvFn avx2_fn(uint32_t type) {
         case Type::IQ1_M: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ1_M)>;
         case Type::IQ2_XXS: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ2_XXS)>;
         case Type::IQ2_XS: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ2_XS)>;
+        case Type::NVFP4: return gemv_nvfp4_avx2;
         default: return nullptr;
     }
 }
@@ -724,6 +802,7 @@ int weight_block_elems(uint32_t type) {
     switch (static_cast<Type>(type)) {
         case Type::IQ4_NL: return 32;
         case Type::Q2_0: return 64;
+        case Type::NVFP4: return 64;   // the native NVFP4 block; the activation plane walks it at 32, as Q2_0 does
         default: return lane_supports(type) ? 256 : 0;
     }
 }

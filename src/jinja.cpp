@@ -787,6 +787,12 @@ std::string json_compact(const Value& v) {
     return json_dump(v, o);
 }
 
+std::string json_escape_str(std::string_view s, bool ensure_ascii) {
+    std::string out;
+    json_escape(std::string(s), ensure_ascii, out);
+    return out;
+}
+
 // ---- the template: lexing -------------------------------------------------------------------------
 
 namespace {

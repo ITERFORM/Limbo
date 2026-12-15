@@ -353,7 +353,9 @@ void Lane::Impl::run_task(int idx, int worker) {
                     g += yg[size_t(i * P + p) * kScratchRows + size_t(r)];
                     u += yu[size_t(i * P + p) * kScratchRows + size_t(r)];
                 }
-                h[size_t(i) * size_t(nf) + size_t(t.r0 + r)] = silu_f(g) * u;
+                // NVFP4: the gate/up products are W_stored = W_real / scale, so they take the expert's global scale
+                // before the silu; files without the companions carry g_scale = u_scale = 1.0 and this is the old expression.
+                h[size_t(i) * size_t(nf) + size_t(t.r0 + r)] = silu_f(g * j.g_scale) * (u * j.u_scale);
             }
         }
         if (st.a_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -372,7 +374,7 @@ void Lane::Impl::run_task(int idx, int worker) {
         for (int r = 0; r < rows; ++r) {
             float s = 0.0f;
             for (int p = P - 1; p >= 0; --p) s += y[size_t(i * P + p) * kScratchRows + size_t(r)];   // smallest plane first
-            j.out[size_t(i) * size_t(ne) + size_t(t.r0 + r)] = s;
+            j.out[size_t(i) * size_t(ne) + size_t(t.r0 + r)] = s * j.dn_scale;   // NVFP4: the down product's global scale
         }
 }
 

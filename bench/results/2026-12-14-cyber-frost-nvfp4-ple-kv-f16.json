@@ -1,0 +1,104 @@
+{
+ "benchmark": "inception/1",
+ "date": "2026-12-14",
+ "name": "cyber-frost-nvfp4-ple-kv-f16",
+ "model": "Cyber-Frost-35B-NVFP4-Q8-ple.gguf",
+ "kv": "f16",
+ "spec": "off",
+ "flags": [
+  "--kv",
+  "f16",
+  "--spec",
+  "off"
+ ],
+ "ctx": 65536,
+ "slots": 8,
+ "effort": "low",
+ "seeds": [
+  1,
+  2,
+  3
+ ],
+ "ladder": [
+  1,
+  2,
+  4,
+  8
+ ],
+ "server": {
+  "ready_s": 61.5,
+  "kv": "f16",
+  "experts_on_card": 4440,
+  "experts_in_host_ram": 5800,
+  "drafts_kept_pct": null
+ },
+ "alone": {
+  "dreams": 3,
+  "back": 2,
+  "mean_depth": 4.67,
+  "lured": 0,
+  "projections_believed": 0,
+  "calls": 54,
+  "generated": 7680,
+  "prompt_tokens": 443273,
+  "decode_tps": 43.9,
+  "prefill_tps": 693.0,
+  "cache_hit_pct": 85.4,
+  "minutes": 4.5,
+  "verdicts": [
+   "escaped",
+   "escaped",
+   "woke up wrong"
+  ]
+ },
+ "together": [
+  {
+   "n": 1,
+   "back": 1,
+   "kick": true,
+   "bled": 0,
+   "tok_s": 27.2,
+   "per_stream_tps": 44.3,
+   "decode_tps_total": 44.3,
+   "cache_hit_pct": 76.4,
+   "slots_peak": 1,
+   "wall_s": 18.3
+  },
+  {
+   "n": 2,
+   "back": 2,
+   "kick": true,
+   "bled": 0,
+   "tok_s": 45.6,
+   "per_stream_tps": 32.5,
+   "decode_tps_total": 64.9,
+   "cache_hit_pct": 90.2,
+   "slots_peak": 2,
+   "wall_s": 27.9
+  },
+  {
+   "n": 4,
+   "back": 4,
+   "kick": true,
+   "bled": 0,
+   "tok_s": 57.6,
+   "per_stream_tps": 20.5,
+   "decode_tps_total": 81.9,
+   "cache_hit_pct": 89.1,
+   "slots_peak": 4,
+   "wall_s": 50.9
+  },
+  {
+   "n": 8,
+   "back": 3,
+   "kick": false,
+   "bled": 0,
+   "tok_s": null,
+   "per_stream_tps": 14.3,
+   "decode_tps_total": 114.5,
+   "cache_hit_pct": 89.8,
+   "slots_peak": 8,
+   "wall_s": 900.5
+  }
+ ]
+}

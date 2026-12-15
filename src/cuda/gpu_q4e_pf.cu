@@ -351,8 +351,11 @@ bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int
     if (gemm_supported(w.type) && n_in % 128 == 0 && xs == n_in && ys == n_out) {
         const int nt = q4e_pf_planes();
         if (size_t(T) * size_t(n_in) > qpf.qelems) return false;   // a width the scratch was not sized for: refuse, do not write past it
-        if (!act_quant_sums(x, T, n_in, nt, qpf.xq, qpf.xs, qpf.xsum, s)) return false;
-        return gemm(w.type, w.p, qpf.xq, qpf.xs, nt, T, y, n_out, n_in, false, s, qpf.xsum);
+        const bool need_sum = gemm_needs_sums(w.type);
+        if (!(need_sum ? act_quant_sums(x, T, n_in, nt, qpf.xq, qpf.xs, qpf.xsum, s)
+                       : act_quant(x, T, n_in, nt, qpf.xq, qpf.xs, s)))
+            return false;
+        return gemm(w.type, w.p, qpf.xq, qpf.xs, nt, T, y, n_out, n_in, false, s, need_sum ? qpf.xsum : nullptr);
     }
     for (int t = 0; t < T; ++t)
         if (!limbo::cuda::gemv(w.type, w.p, x + size_t(t) * xs, y + size_t(t) * ys, n_out, n_in, false, s)) return false;
@@ -526,6 +529,10 @@ bool Gpu::Impl::q4e_moe_pf(int l, int T, int b) {
     const int e = cc.n_embd, ns = cc.n_ff_shexp, nu = cc.n_used, nff = cc.n_ff_exp, pairs = T * nu;
     const uint64_t ge = y.ge_bytes, blob = 2 * ge + y.de_bytes;
     const int nt = q4e_pf_planes();
+    const int nt_gu = y.geh.type == uint32_t(Type::NVFP4) ? 1 : nt;
+    const int nt_dn = y.deh.type == uint32_t(Type::NVFP4) ? 1 : nt;
+    const bool sum_gu = gemm_needs_sums(y.geh.type);
+    const bool sum_dn = gemm_needs_sums(y.deh.type);
     auto at = [](uint64_t o) { return reinterpret_cast<const void*>(uintptr_t(o)); };
     qpf.lists.eptr = qpf.eptr_d[b];
     static const bool bm64_env = !std::getenv("LIMBO_Q4E_PF_BM32");
@@ -537,16 +544,21 @@ bool Gpu::Impl::q4e_moe_pf(int l, int T, int b) {
     // the routing counts, accumulated per layer on the device side of the copy: the heat the residency is sorted by
     if (!q4e_count_add(qpf.lists.cnt, qpf.cnt_d + size_t(l) * size_t(cc.n_expert), cc.n_expert, s)) return false;
     mc.mark(1, s);
-    if (!act_quant_sums(qpf.mixed, T, e, nt, qpf.xq, qpf.xs, qpf.xsum, s)) return false;
+    if (!(sum_gu ? act_quant_sums(qpf.mixed, T, e, nt_gu, qpf.xq, qpf.xs, qpf.xsum, s)
+                 : act_quant(qpf.mixed, T, e, nt_gu, qpf.xq, qpf.xs, s)))
+        return false;
     mc.mark(2, s);
-    if (!moe_gate_up(y.geh.type, at(0), at(ge), blob, qpf.xq, qpf.xs, nt, T, pairs, qpf.lists, cc.n_expert, qpf.h, nff, e,
-                     s, qpf.xsum))
+    if (!moe_gate_up(y.geh.type, at(0), at(ge), blob, qpf.xq, qpf.xs, nt_gu, T, pairs, qpf.lists, cc.n_expert, qpf.h, nff, e,
+                     s, sum_gu ? qpf.xsum : nullptr, reinterpret_cast<const float*>(y.gsc.p),
+                     reinterpret_cast<const float*>(y.usc.p)))
         return false;
     mc.mark(3, s);
-    if (!act_quant_sums(qpf.h, pairs, nff, nt, qpf.xq, qpf.xs, qpf.xsum, s)) return false;
+    if (!(sum_dn ? act_quant_sums(qpf.h, pairs, nff, nt_dn, qpf.xq, qpf.xs, qpf.xsum, s)
+                 : act_quant(qpf.h, pairs, nff, nt_dn, qpf.xq, qpf.xs, s)))
+        return false;
     mc.mark(4, s);
-    if (!moe_down(y.deh.type, at(2 * ge), blob, qpf.xq, qpf.xs, nt, pairs, qpf.lists, cc.n_expert, qpf.dn, e, nff, s,
-                  qpf.xsum))
+    if (!moe_down(y.deh.type, at(2 * ge), blob, qpf.xq, qpf.xs, nt_dn, pairs, qpf.lists, cc.n_expert, qpf.dn, e, nff, s,
+                  sum_dn ? qpf.xsum : nullptr, reinterpret_cast<const float*>(y.dsc.p)))
         return false;
     mc.mark(5, s);
     if (!q4e_mm(y.sgate, qpf.mixed, e, qpf.gs, ns, ns, e, T) || !q4e_mm(y.sup, qpf.mixed, e, qpf.us, ns, ns, e, T))

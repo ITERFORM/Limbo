@@ -125,9 +125,9 @@ __device__ __forceinline__ float ue8m0_half_mmq(uint8_t e) {
 // (src/quants.cpp ue4m3_to_f32, value for value).
 __device__ __forceinline__ float ue4m3_mmq(uint8_t x) {
     if (x == 0 || x == 0x7f) return 0.0f;
-    const int ex = (x >> 3) & 0xf, man = x & 0x7;
-    const float raw = ex == 0 ? ldexpf(float(man), -9) : ldexpf(1.0f + float(man) / 8.0f, ex - 7);
-    return raw * 0.5f;
+    const uint32_t ex = (x >> 3) & 0xfu, man = x & 0x7u;
+    return ex ? __uint_as_float(((ex + 119u) << 23) | (man << 20))
+              : static_cast<float>(man) * 0x1.0p-10f;
 }
 // The doubled E2M1 code of a nibble as an int8 byte: magnitudes 0 1 2 3 4 6 8 12, bit 3 the sign.
 __device__ __forceinline__ uint32_t fp4_code(uint32_t n) {
@@ -396,6 +396,9 @@ struct Args {
     const uint8_t* const* eptr;  // MoE: expert -> its blob (W0 / W1 are then byte offsets into it); null: stacks
     int ksplit;                  // dense: K slices (blockIdx.z), 0/1 none
     float* part;                 // ksplit > 1: slice z's sums at part + z * T * ldy
+    const float* g_scale = nullptr;  // NVFP4: per-expert gate global scale [n_expert]
+    const float* u_scale = nullptr;  // NVFP4: per-expert up global scale [n_expert]
+    const float* d_scale = nullptr;  // NVFP4: per-expert down global scale [n_expert]
 };
 
 enum Mode { kStore = 0, kAcc = 1, kGateUp = 2 };
@@ -611,6 +614,9 @@ __global__ void __launch_bounds__(128) mmq_kernel(const Args a) {
     }
 
     // ---- results
+    const float gs_e = (a.tiles && a.g_scale) ? a.g_scale[e] : 1.0f;
+    const float us_e = (a.tiles && a.u_scale) ? a.u_scale[e] : 1.0f;
+    const float ds_e = (a.tiles && a.d_scale) ? a.d_scale[e] : 1.0f;
 #pragma unroll
     for (int tn = 0; tn < TN; ++tn) {
 #pragma unroll
@@ -621,14 +627,14 @@ __global__ void __launch_bounds__(128) mmq_kernel(const Args a) {
             float* yrow = a.y + static_cast<int64_t>(off + tok) * a.ldy;
             if constexpr (MODE == kGateUp) {
                 const int n = n0 + wid * 16 + rr;
-                if (n < a.n_out) yrow[n] = silu_f(acc[0][tn][i]) * acc[1][tn][i];
+                if (n < a.n_out) yrow[n] = silu_f(acc[0][tn][i] * gs_e) * (acc[1][tn][i] * us_e);
             } else {
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int n = n0 + wid * 32 + j * 16 + rr;
                     if (n >= a.n_out) continue;
-                    if constexpr (MODE == kAcc) yrow[n] += acc[j][tn][i];
-                    else yrow[n] = acc[j][tn][i];
+                    if constexpr (MODE == kAcc) yrow[n] += acc[j][tn][i] * ds_e;
+                    else yrow[n] = acc[j][tn][i] * ds_e;
                 }
             }
         }
