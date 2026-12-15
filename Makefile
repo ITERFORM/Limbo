@@ -41,6 +41,9 @@ TOOL_BINS := $(patsubst tools/%.cpp,$(BIN)/tools/%,$(TOOL_SRCS))
 -include mk/*.mk
 
 .PHONY: all lib test lane-test tools oracle probe parity clean cuda-arch-test
+# The mk/*.mk fragments are included BEFORE `all` is defined, and the first target in cuda.mk (cuda-info)
+# would otherwise become the default goal: bare `make` printed the CUDA report and built nothing. Pin it.
+.DEFAULT_GOAL := all
 all: $(LIB)
 lib: $(LIB)
 tools: $(TOOL_BINS)

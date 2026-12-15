@@ -1427,7 +1427,30 @@ Service::Admit Service::admit(Job& j) {
     return Admit::Started;
 }
 
-bool Service::evict_idle(int keep) {
+bool Service::evict_idle(int keep, bool force) {
+    int evictable = 0, last = -1;
+    for (int i = 0; i < int(slots_.size()); ++i) {
+        const Slot& s = slots_[size_t(i)];
+        if (i == keep || s.running || be_.slot_pages(i) <= 0) continue;
+        ++evictable;
+        last = i;
+    }
+    const bool any_running = std::any_of(slots_.begin(), slots_.end(), [](const Slot& s) { return s.running; });
+    if (evictable <= 1 && any_running && !force) {
+        // The -1 reserve: while work is in progress the last idle cache is held back instead of freeing every
+        // parallel slot for one job. It is given back once the last job is reaped (any_running then falls and
+        // the next eviction takes it), or immediately when `force` breaks the reserve -- grow() uses that only
+        // as a last resort so a reservation never truncates the running answer.
+        if (reserve_held_ != last) {
+            reserve_held_ = last;
+            if (last >= 0)
+                vline("slot", vlog::fmt("holding slot %d back as reserve (-1): work in progress, its %s cached tokens stay", last, vlog::thou(long(slots_[size_t(last)].tape.size())).c_str()),
+                      vlog::Tone::Warn);
+        }
+        return false;
+    }
+    reserve_held_ = -1;
+    if (!evictable) return false;
     int victim = -1;
     for (int i = 0; i < int(slots_.size()); ++i) {
         const Slot& s = slots_[size_t(i)];
@@ -1464,7 +1487,9 @@ bool Service::grow(Job& j, int positions) {
             j.reserved = positions;
             return true;
         }
-        if (!evict_idle(j.slot)) return false;
+        // Normal eviction first (the -1 reserve holds the last idle cache back); only when the running answer
+        // itself would otherwise truncate is the reserve broken.
+        if (!evict_idle(j.slot) && !evict_idle(j.slot, true)) return false;
     }
 }
 

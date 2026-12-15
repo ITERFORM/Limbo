@@ -375,8 +375,11 @@ private:
     void tick();                          // serve(): admit, one reading turn, one batched decode step, reap
     void resume(Job& j);
     void decode_step(Job* const* jobs, int n);
-    bool grow(Job& j, int positions);     // the slot's pages cover `positions` (idle slots' caches are given up for them)
-    bool evict_idle(int keep);            // drops the least recently used idle slot's cache; false: none holds anything
+    bool grow(Job& j, int positions);     // the slot's pages cover `positions` (idle slots' caches are given up for them;
+                                          //  the -1 reserve slot is broken only as a last resort, before truncating the answer)
+    // Drops the least recently used idle slot's cache; false: none holds anything. While any job runs, the LAST idle
+    // cache is held back as a -1 reserve (not every parallel slot is freed for one job); force breaks the reserve.
+    bool evict_idle(int keep, bool force = false);
     void reply_error(http::Conn& conn, int status, const std::string& msg, const char* type = "invalid_request_error");
     bool is_eog(int32_t t) const;
     bool authorized(const http::Request& rq) const;  // true when no key is configured or the bearer token is one of them
@@ -450,6 +453,7 @@ private:
     std::vector<std::unique_ptr<Job>> jobs_;  // running
     size_t turn_next_ = 0;           // round robin over the jobs that are reading
     uint64_t freed_ = 0;             // slots given back so far
+    int reserve_held_ = -1;          // the slot the -1 reserve is holding back right now (-1: none)
     double owed_ = 0;                // seconds of decoding due before the next piece of a long prompt
     int n_snaps_ = 0;                // checkpoint (snapshot) slots the backend gave
     uint64_t use_clock_ = 0;
