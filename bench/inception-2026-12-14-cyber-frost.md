@@ -11,6 +11,7 @@ connection to reality intact; otherwise it goes in the trash.
 |---|---|---|
 | provenance | spliced: Cyber-Frost brain + Qwen4-35B-A3B PLE/hyper-connection scaffolding | GSQ RCO quant of Qwen4-35B-A3B |
 | quant | NVFP4 experts, Q8 rest | IQ3_XXS |
+| file size | 40.9 GiB (43,873,856,672 bytes) | — |
 | spec decode | **off** (required: spexp q4e MoE draft crashes) | auto (drafts kept 71–88 %) |
 
 **Confounder, stated up front:** the GSQ columns ran with speculative decoding on,

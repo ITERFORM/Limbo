@@ -28,6 +28,7 @@ context into agent execution, **Limbo** executes the models underneath. Independ
 | Fits itself | drafter, K/V format, context up to 262,144 positions, checkpoints and slots, planned from free VRAM at open |
 | Speculation | Not either/or: the MTP block, n-gram matches and the DFlash2 drafter all draft, and every cycle takes the one expected to give the most tokens per millisecond (Inkling-2: DSpark). Every draft is verified before it is committed |
 | Verification | CPU reference against a llama.cpp oracle, GPU against the CPU, every measured number here checked against its artifact |
+| Fidelity | The spliced Cyber-Frost file keeps NVFP4 experts and Q8 for the rest — 40.9 GiB tiered from host RAM onto the 16 GB card — and clears the maze gate at the longest context |
 
 ---
 
@@ -164,6 +165,32 @@ tokens about it and never answered.
 
 No agent ever saw another one's text. Eight slots fit for Qwen3.6 at this context, so one agent waited. Running
 many at once makes each one slower.
+
+### Spliced Cyber-Frost: the fidelity bet
+
+The MoE rows above fit by crushing experts. `Cyber-Frost-35B-NVFP4-Q8-ple.gguf` goes the other way: a splice — the
+Cyber-Frost brain on the Qwen4-35B-A3B PLE/hyper-connection scaffolding — keeping NVFP4 experts and Q8 for the rest.
+It is a 40.9 GiB file on a 16 GB card, served by tiering: non-expert weights and a resident expert tier on the card,
+the remaining experts pinned in host RAM, K/V in f16. Speculative decoding is off (required: the q4e MoE draft path
+crashes the verifier), so every number below is without drafts.
+
+| | measured |
+|---|---|
+| Maze gate, 65536 context, q8 | escaped 3/3 at depth 5/5 — the first spliced file through it |
+| Maze gate, 262,144 context, f16, reasoning off | escaped 3/3 in 5.4 min — the best this model has ever done, and the only 3/3 run without thinking tokens |
+| Solo decode at 256k | 39.1 tok/s; the dip is expert residency — the 256k pool eats VRAM that held experts |
+| x8, 8 slots @ 65536 f16 | 114.4 aggregate / 14.3 per stream tok/s, 3/8 back |
+| x8, 2 slots @ 262144 f16 | ~52 aggregate / 26.2 per stream tok/s, 4/8 back |
+
+Serving shape is a dial, not a fix: two slots trade half the aggregate for 2× per-stream and the room for 256k
+context. The engine's ceiling is higher — [nine agents at once](#nine-agents-at-once) — but that is a different
+file, measured separately.
+
+What the table does not say, the reports do: GSQ still owns serving — 110–118 tok/s solo decode with speculation
+on, x8 7–8/8 back in 2–4 min — while Cyber-Frost cannot speculate and nobody finishes x8 inside 900 s. The gate is
+three seeds; before naming this model publicly, a 10-seed rerun at Ariadne's sampling is the standing
+recommendation. And the 256k run moved context, slots and effort together — a config study, not a controlled swap.
+([2026-12-14](bench/inception-2026-12-14-cyber-frost.md), [2026-12-15](bench/inception-2026-12-15-cyber-frost-2slot.md))
 
 ### Dense 27B
 
@@ -315,7 +342,7 @@ graph as one fixed launch sequence per token when every layer is resident. Detai
 | Quantization parity | 13/13 formats, 0 differences |
 | CPU step vs llama.cpp oracle | 49/50 positions agree |
 | Chat template vs Jinja2 | 32 fixtures, 76 interpreter cases |
-| CUDA kernel battery | 23 tests green |
+| CUDA kernel battery | 25 tests green |
 | CUDA GEMV vs CPU | Within 1e-5 of row sum |
 | CUDA GEMM vs GEMV | Bit-identical |
 | Prefill kernels vs saved logits | 0 of 248320 logits differ |
