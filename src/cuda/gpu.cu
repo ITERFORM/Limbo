@@ -116,7 +116,7 @@ void Gpu::sync() { cudaStreamSynchronize(p_->stream); }
 // Why a file's geometry is outside what the kernels are written for: one clause per limit, with the file's own value and the GGUF
 // key it came from. Empty when the geometry is inside. `dense` is qwen35, `q4e` is qwen4exp, anything else is qwen35moe. A clause
 // that divides by a field is asked only once that field is positive, so a malformed file is refused instead of trapping.
-static std::string geometry_refusal(const Cfg& c, int n_ctx, bool dense, bool q4e, int ssm_inner) {
+static std::string geometry_refusal(const Cfg& c, int n_ctx, bool dense, bool q4e, int ssm_inner, int max_ctx) {
     std::string why;
     auto lim = [&](bool bad, const char* key, long long have, const std::string& want) {
         if (!bad) return;
@@ -140,7 +140,7 @@ static std::string geometry_refusal(const Cfg& c, int n_ctx, bool dense, bool q4
     lim(c.n_head_kv > 0 && c.n_head % c.n_head_kv == 0 && c.n_head / c.n_head_kv > grp_ok, "attention.head_count", c.n_head,
         "at most " + std::to_string(grp_ok) + " query heads per KV head, head_count_kv is " + std::to_string(c.n_head_kv));
     lim(c.rope_dim > c.hd, "rope.dimension_count", c.rope_dim, "at most the head width " + std::to_string(c.hd));
-    lim(n_ctx < 1 || n_ctx > 262144, "context", n_ctx, "between 1 and 262144");
+    lim(n_ctx < 1 || n_ctx > max_ctx, "context", n_ctx, "between 1 and " + std::to_string(max_ctx) + " (--max-ctx raises it)");
     lim(c.n_k_head <= 0, "ssm.group_count", c.n_k_head, "at least 1");
     lim(c.n_k_head > 0 && c.n_v_head % c.n_k_head != 0, "ssm.time_step_rank", c.n_v_head,
         "a multiple of ssm.group_count " + std::to_string(c.n_k_head));
@@ -162,7 +162,7 @@ static std::string geometry_refusal(const Cfg& c, int n_ctx, bool dense, bool q4
 // GEOMETRY-REFUSAL-END
 
 std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err, KvFormat kv_fmt, int pool_pages,
-                               bool q4e_mtp, int slots) {
+                               bool q4e_mtp, int slots, int max_ctx_arg) {
     std::unique_ptr<Gpu> g(new Gpu());
     g->p_ = std::make_unique<Impl>();
     Impl& I = *g->p_;
@@ -217,10 +217,17 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
     c.rope_base = geo.rope_base > 0 ? geo.rope_base : 1e7;
     I.n_ctx = n_ctx;
     const bool dense = geo.arch == "qwen35";
+    // The context cap: the value the caller passed (the server's --max-ctx), else LIMBO_MAX_CTX, else 262144 -- what the
+    // kernels were written and run for. Raising it is the operator's choice: the pool then takes whatever the card holds.
+    int max_ctx = max_ctx_arg;
+    if (max_ctx <= 0) {
+        if (const char* e = std::getenv("LIMBO_MAX_CTX")) max_ctx = std::atoi(e);
+    }
+    if (max_ctx <= 0) max_ctx = 262144;
     if (dense) I.pf_planes = 2;  // no router to flip on activation rounding: 2 planes (1 part in 16192 of a block's amplitude) is 1.3x faster than 3
     // qwen4exp's q/kv group is 24/2 = 12 (the scorers instantiate G = 8 and 12), its FF widths are 640 (a gemv
     // tail), and the hyper-connection mixers replace the norms the other recipes carry.
-    if (const std::string why = geometry_refusal(c, n_ctx, dense, q4e, geo.ssm_inner); !why.empty()) {
+    if (const std::string why = geometry_refusal(c, n_ctx, dense, q4e, geo.ssm_inner, max_ctx); !why.empty()) {
         if (err) *err = "gpu: geometry outside what the kernels are written for, this file has: " + why;
         return nullptr;
     }

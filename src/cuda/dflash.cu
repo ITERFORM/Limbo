@@ -106,15 +106,15 @@ __global__ void df_tokens_k(int32_t* tok, const DArgs* a, int32_t mask) { tok[th
 // (token, side, tap, group) from the projection plus a per-(side, tap, channel) base; tap 1 reads the previous row of the block
 // (zero before row 0). dyn rows are [side][tap][group] = 2 * 2 * 128 floats.
 __global__ void df_conv_k(const float* __restrict__ in, const float* __restrict__ dyn, const float* __restrict__ base, int side,
-                          float* __restrict__ out, int E, int group, int n_groups) {
+                          float* __restrict__ out, int E, int group, int n_groups, float iscale, float dscale) {
     const int t = blockIdx.x;
     const int dyn_w = 2 * 2 * n_groups;
     for (int ch = threadIdx.x; ch < E; ch += blockDim.x) {
         const int g = ch / group;
-        const float w0 = dyn[size_t(t) * dyn_w + (side * 2 + 0) * n_groups + g] + base[(side * 2 + 0) * E + ch];
-        const float w1 = dyn[size_t(t) * dyn_w + (side * 2 + 1) * n_groups + g] + base[(side * 2 + 1) * E + ch];
-        float r = w0 * in[size_t(t) * E + ch];
-        if (t > 0) r += w1 * in[size_t(t - 1) * E + ch];
+        const float w0 = dyn[size_t(t) * dyn_w + (side * 2 + 0) * n_groups + g] * dscale + base[(side * 2 + 0) * E + ch];
+        const float w1 = dyn[size_t(t) * dyn_w + (side * 2 + 1) * n_groups + g] * dscale + base[(side * 2 + 1) * E + ch];
+        float r = iscale * w0 * in[size_t(t) * E + ch];
+        if (t > 0) r += iscale * w1 * in[size_t(t - 1) * E + ch];
         out[size_t(t) * E + ch] = r;
     }
 }
@@ -124,11 +124,27 @@ __global__ void df_add_k(const float* __restrict__ a, const float* __restrict__ 
     if (i < n) out[i] = a[i] + b[i];
 }
 
+// scale the gate/up projections' dequantised outputs by their NVFP4 global scales before the product (1.0 when not packed)
+__global__ void df_gscale_k(float* __restrict__ g, float* __restrict__ u, int n, float fg, float fu) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        g[i] *= fg;
+        u[i] *= fu;
+    }
+}
+
+// scale one buffer by the global scale of the projection that produced it, before a norm that is only scale-invariant
+// while eps stays negligible (1.0 when the projection is not packed)
+__global__ void df_scale_k(float* __restrict__ a, int n, float f) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] *= f;
+}
+
 // RMS norm over one head's 128 dims, then NEOX RoPE at position pos; each block is one (row, head), 128 threads.
 __device__ __forceinline__ void head_norm_rope(const float* __restrict__ src, const float* __restrict__ w, int pos, float eps, float rope_base, float* sm,
-                                               float* sy, float* dst /*[128] or null*/, __half* dsth /*[128] or null*/) {
+                                               float* sy, float* dst /*[128] or null*/, __half* dsth /*[128] or null*/, float g) {
     const int d = threadIdx.x;
-    const float v = src[d];
+    const float v = src[d] * g;
     const float ss = block_sum_f(v * v, sm);
     const float y = v * rsqrtf(ss / 128.0f + eps) * w[d];
     sy[d] = y;
@@ -151,21 +167,24 @@ __device__ __forceinline__ void head_norm_rope(const float* __restrict__ src, co
 
 // q (32 heads) and k (8 heads) of the block's rows: norm + rope at pos + row. in: q [8][4096], k [8][1024].
 __global__ void df_qkprep_k(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ qn, const float* __restrict__ kn,
-                            float* __restrict__ qr, float* __restrict__ kr, const DArgs* a, int n_head, int n_kv, float eps, float rope_base) {
+                            float* __restrict__ qr, float* __restrict__ kr, const DArgs* a, int n_head, int n_kv, float eps, float rope_base, float qg,
+                            float kg) {
     __shared__ float sm[4], sy[128];
     const int t = blockIdx.x, h = blockIdx.y, pos = a->pos;
-    if (h < n_head) head_norm_rope(q + (size_t(t) * n_head + h) * 128, qn, pos + t, eps, rope_base, sm, sy, qr + (size_t(t) * n_head + h) * 128, nullptr);
-    else head_norm_rope(k + (size_t(t) * n_kv + (h - n_head)) * 128, kn, pos + t, eps, rope_base, sm, sy, kr + (size_t(t) * n_kv + (h - n_head)) * 128, nullptr);
+    if (h < n_head)
+        head_norm_rope(q + (size_t(t) * n_head + h) * 128, qn, pos + t, eps, rope_base, sm, sy, qr + (size_t(t) * n_head + h) * 128, nullptr, qg);
+    else
+        head_norm_rope(k + (size_t(t) * n_kv + (h - n_head)) * 128, kn, pos + t, eps, rope_base, sm, sy, kr + (size_t(t) * n_kv + (h - n_head)) * 128, nullptr, kg);
 }
 
 // K (norm + rope at pos0 + row) and V of rows 0..n-1 into the ring: ring is [which][kv head][C][128] of one layer. Block (row, 0..15).
 __global__ void df_store_kv_k(const float* __restrict__ kb, const float* __restrict__ vb, const float* __restrict__ kn, __half* __restrict__ ring, int C, int pos0,
-                              int n_kv, float eps, float rope_base) {
+                              int n_kv, float eps, float rope_base, float kg) {
     __shared__ float sm[4], sy[128];
     const int t = blockIdx.x, h = blockIdx.y;
     const int p = pos0 + t, r = p % C;
     if (h < n_kv) {
-        head_norm_rope(kb + (size_t(t) * n_kv + h) * 128, kn, p, eps, rope_base, sm, sy, nullptr, ring + (size_t(h) * C + r) * 128);
+        head_norm_rope(kb + (size_t(t) * n_kv + h) * 128, kn, p, eps, rope_base, sm, sy, nullptr, ring + (size_t(h) * C + r) * 128, kg);
     } else {
         const int hv = h - n_kv;
         ring[(size_t(n_kv + hv) * C + r) * 128 + threadIdx.x] = __float2half(vb[(size_t(t) * n_kv + hv) * 128 + threadIdx.x]);
@@ -175,14 +194,15 @@ __global__ void df_store_kv_k(const float* __restrict__ kb, const float* __restr
 // Attention of the block's 8 rows (32 heads, 8 KV heads) over the context in the ring and the block's own 8 keys (non-causal inside
 // the block; a context key p is seen by row i when p > pos + i - window). One block = (KV head, key slice); one warp = one head of the
 // group of 4, 8 rows. Each warp writes (max, sum, numerator[128]) per row and slice; df_attn_combine_k merges the slices.
-__global__ void __launch_bounds__(128) df_attn_k(const float* __restrict__ qr, const float* __restrict__ kr, const float* __restrict__ vb,
+__global__ void __launch_bounds__(256) df_attn_k(const float* __restrict__ qr, const float* __restrict__ kr, const float* __restrict__ vb,
                                                  const DArgs* __restrict__ args, int layer_stride, int C, int n_head, int n_kv, int window, float scale,
                                                  float* __restrict__ part) {
     const int kvh = blockIdx.x, split = blockIdx.y;
     const int pos = args->pos, lo_eff = args->lo_eff, nctx = args->nctx;
     const __half* ring = reinterpret_cast<const __half*>(args->ring) + size_t(layer_stride);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int head = kvh * 4 + warp;
+    const int hpk = n_head / n_kv;  // query heads per KV head: 4 for the shipped checkpoint, 8 for the 16Q/2KV NVFP4 one
+    const int head = kvh * hpk + warp;
     float q[kRows][4], m[kRows], l[kRows], acc[kRows][4];
 #pragma unroll
     for (int i = 0; i < kRows; ++i) {
@@ -383,6 +403,7 @@ struct Dflash::Impl {
     struct W {   // a matrix on the card and its format (gemv_cols decodes every one it holds)
         const uint8_t* p = nullptr;
         uint32_t t = 0;
+        float gs_mul = 1.0f;  // the dequantised product is scaled by this before use: NVFP4 checkpoints store W/gs
     };
     struct Layer {
         W q, k, v, o, gate, up, down, cap, cfp;
@@ -517,6 +538,7 @@ struct WT {
     uint64_t n_elem = 0;
     uint32_t type = kBF16;
     int64_t ne[4] = {1, 1, 1, 1};
+    float gs = 1.0f;  // NVFP4 only: the file's global scale -- the dequantised product is W/gs
     bool shape_is(std::initializer_list<int64_t> s) const {
         int i = 0;
         for (int64_t v : s) { if (i > 3 || ne[i] != v) return false; ++i; }
@@ -524,6 +546,74 @@ struct WT {
         return true;
     }
 };
+
+// Repack a doth4580 NVFP4 triple into the engine's 36-byte blocks: the four UE4M3 scale bytes as stored (the decoder
+// halves them and the codebook is doubled, so the product is scale x e2m1), then 32 packed nibble bytes. The engine's
+// block interleaves within each group of 16 -- byte j holds element j (low) and element j + 8 (high) -- while doth4580
+// packs bytes linearly (byte m holds elements 2m and 2m + 1); interleave says which the file uses, low_first which
+// nibble of each packed byte carries the even element.
+static bool nvfp4_repack(const uint8_t* packed, const uint8_t* scale, int64_t out, int64_t in, bool low_first, bool interleave, std::vector<uint8_t>& dst) {
+    if (in <= 0 || out <= 0 || in % 64 != 0) return false;
+    dst.assign(size_t(out) * (in / 64) * 36, 0);
+    for (int64_t r = 0; r < out; ++r) {
+        const uint8_t* pr = packed + size_t(r) * (in / 2);
+        const uint8_t* sr = scale + size_t(r) * (in / 16);
+        for (int64_t b = 0; b < in / 64; ++b) {
+            uint8_t* dr = dst.data() + size_t(r) * (in / 64) * 36 + size_t(b) * 36;
+            for (int g = 0; g < 4; ++g) dr[g] = sr[b * 4 + g];
+            uint8_t* qs = dr + 4;
+            if (interleave) {
+                for (int g = 0; g < 4; ++g)
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t a = pr[b * 32 + g * 8 + (j >> 1)], c = pr[b * 32 + g * 8 + 4 + (j >> 1)];
+                        const uint8_t na = low_first ? (a & 0x0F) : (a >> 4), xa = low_first ? (a >> 4) : (a & 0x0F);
+                        const uint8_t nc = low_first ? (c & 0x0F) : (c >> 4), xc = low_first ? (c >> 4) : (c & 0x0F);
+                        qs[g * 8 + j] = (j & 1) ? static_cast<uint8_t>(xa | (xc << 4)) : static_cast<uint8_t>(na | (nc << 4));
+                    }
+            } else {
+                for (int j = 0; j < 32; ++j) {
+                    const uint8_t byte = pr[b * 32 + j];
+                    qs[j] = low_first ? byte : static_cast<uint8_t>((byte << 4) | (byte >> 4));
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// The parity gate's second voice: an independent decode of doth4580's flat (packed, scale) planes, straight from
+// the file layout the convention probe resolved -- element by element, no blocks involved. nvfp4_repack only
+// rearranges bytes and copies scale bytes across; if this decode disagrees with dequant_row over the repacked
+// blocks, the rearrangement moved or lost a value. The UE4M3 decode and the doubled E2M1 codebook are mirrors of
+// src/quants.cpp's ue4m3_to_f32/deq_nvfp4 and ggml's kvalues_fp4: the oracle must not share the decoder it is
+// checking, but it does share the constants, so if either side changes, this must change with it.
+static void nvfp4_flat_decode(const uint8_t* packed, const uint8_t* scale, int64_t out, int64_t in, bool low_first, bool interleave, std::vector<float>& dst) {
+    static constexpr int8_t kFp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    auto ue4m3 = [](uint8_t x) {
+        if (x == 0 || x == 0x7f) return 0.0f;
+        const int exp = (x >> 3) & 0xf, man = x & 0x7;
+        const float raw = exp == 0 ? std::ldexp(float(man), -9) : std::ldexp(1.0f + float(man) / 8.0f, exp - 7);
+        return raw * 0.5f;
+    };
+    dst.resize(size_t(out) * in);
+    for (int64_t r = 0; r < out; ++r) {
+        const uint8_t* pr = packed + size_t(r) * (in / 2);
+        const uint8_t* sr = scale + size_t(r) * (in / 16);
+        float* dr = dst.data() + size_t(r) * in;
+        for (int64_t e = 0; e < in; ++e) {
+            const int64_t g = e >> 4, k = e & 15;
+            // interleave=false: the file already stores engine order -- group byte g*8+(k&7) holds element k in
+            // the low nibble and element k+8 in the high, swapped when !low_first. interleave=true: the file packs
+            // linear pairs -- group bytes g*8..g*8+3 hold elements k=0..7 and bytes g*8+4..g*8+7 hold k=8..15,
+            // each byte a consecutive pair with the even element in the low nibble when low_first.
+            const int64_t bi = interleave ? (g * 8 + (k < 8 ? (k >> 1) : 4 + ((k - 8) >> 1))) : (g * 8 + (k & 7));
+            const bool is_low = interleave ? (low_first ? !(k & 1) : !!(k & 1)) : (low_first ? k < 8 : k >= 8);
+            const uint8_t byte = pr[bi];
+            const uint8_t nib = is_low ? static_cast<uint8_t>(byte & 0xF) : static_cast<uint8_t>(byte >> 4);
+            dr[e] = ue4m3(sr[e >> 4]) * float(kFp4[nib]);
+        }
+    }
+}
 
 }  // namespace
 
@@ -545,6 +635,7 @@ std::unique_ptr<Dflash> Dflash::load(const std::string& path, std::string* err, 
     std::string dir = path, file, text, jerr;   // `dir` stays `path` for the directory form, which is the common one
     std::unique_ptr<gguf::File> gf;
     std::unique_ptr<st::File> sf;
+    std::unique_ptr<st::File> nf;  // the sibling nvfp4.safetensors of a doth4580-style checkpoint, when there is one
     jinja::Value cfg;   // the safetensors branch fills it; the GGUF branch reads the same fields from metadata
     if (is_gguf) {
         gf = gguf::File::open(path, &jerr);
@@ -606,11 +697,15 @@ std::unique_ptr<Dflash> Dflash::load(const std::string& path, std::string* err, 
         if (const jinja::Value* tl = df->find("target_layer_ids"))
             if (tl->is_list())
                 for (const jinja::Value& v : tl->list()) c.target_layers.push_back(int(v.i()));
+        // this family's config leaves num_target_layers null; the bound comes off the ids the file does carry, as in the GGUF branch
+        for (int t : c.target_layers) c.n_target = std::max(c.n_target, t + 1);
+        if (!c.target_layers.empty()) c.n_target = std::max(c.n_target, c.target_layers.back() + 2);
     }
-    if (c.n_layer < 1 || c.n_layer > 16 || c.hd != 128 || c.n_kv < 1 || c.n_head != 4 * c.n_kv || c.block != 8 || c.conv_k != 2 || c.conv_group != 16 ||
+    if (c.n_layer < 1 || c.n_layer > 16 || c.hd != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 || c.n_head / c.n_kv > 8 || c.block != 8 || c.conv_k != 2 ||
+        c.conv_group != 16 ||
         c.top_k != 16 || c.rank < 2 || c.rank % 2 != 0 || c.rank > 512 || c.hidden % 256 != 0 || c.ffn % 256 != 0 || (c.n_head * c.hd) % 256 != 0 ||
         c.target_layers.empty() || c.target_layers.size() > 16)
-        return fail("config.json: a shape this engine does not run (head_dim 128, 4 query heads per KV head, block 8, conv kernel 2 in groups of 16, top-16 selector)");
+        return fail("config.json: a shape this engine does not run (head_dim 128, an integral number of query heads per KV head up to 8, block 8, conv kernel 2 in groups of 16, top-16 selector)");
     if (c.mask_token < 0 || c.n_target <= 0) return fail("config.json: mask_token_id or num_target_layers missing");
     for (int t : c.target_layers)
         if (t < 0 || t >= c.n_target) return fail("config.json: target layer id out of range");
@@ -628,11 +723,72 @@ std::unique_ptr<Dflash> Dflash::load(const std::string& path, std::string* err, 
     if (!is_gguf) {
         sf = st::File::open(file, &serr);
         if (!sf) return fail(serr);
+        // doth4580-style NVFP4 checkpoints keep the matrices in a sibling nvfp4.safetensors as
+        // <name>.weight_packed U8 [out, in/2] + <name>.weight_scale F8_E4M3 [out, in/16] + <name>.weight_global_scale F32;
+        // model.safetensors then carries only the norms, codebooks, base kernels and BF16 twins.
+        const std::string nfp = dir + "/nvfp4.safetensors";
+        if (std::ifstream(nfp).good()) {
+            std::string nerr;
+            nf = st::File::open(nfp, &nerr);
+            if (!nf) return fail(nerr);
+            I.native = true;  // the packed blocks are kept on the card as they are: gemv_cols decodes NVFP4 natively
+        }
+    }
+    // The convention probe: the packed weights decode to W/gs under one of three global-scale conventions and two
+    // nibble orders; the BF16 twin the checkpoint ships beside them (fc) says which. Resolved once at load, logged.
+    int conv_kind = 0;  // 0: W = dequant * gs   1: W = dequant   2: W = dequant / gs
+    bool conv_low = true;
+    bool conv_inter = true;
+    if (nf) {
+        const st::Tensor* tp = nf->find("fc.weight.weight_packed");
+        const st::Tensor* ts = nf->find("fc.weight.weight_scale");
+        const st::Tensor* tg = nf->find("fc.weight.weight_global_scale");
+        const st::Tensor* tw = sf->find("fc.weight");
+        if (!tw) tw = sf->find("model.fc.weight");
+        if (tp && ts && tg && tw && tw->dtype == "BF16" && tp->dtype == "U8" && ts->dtype == "F8_E4M3" && tg->dtype == "F32" && tp->shape.size() == 2 &&
+            ts->shape.size() == 2 && tp->shape[1] * 2 == ts->shape[1] * 16 && tg->nbytes == 4) {
+            const float gs = float(*reinterpret_cast<const float*>(tg->data));
+            const int64_t out = tp->shape[0], in = tp->shape[1] * 2;
+            const uint64_t rows = std::min<int64_t>(out, 256), ne = rows * uint64_t(in);
+            std::vector<float> ref(ne), got(ne);
+            const uint16_t* s16 = reinterpret_cast<const uint16_t*>(tw->data);
+            for (uint64_t j = 0; j < ne; ++j) ref[j] = bf16_to_f32(s16[j]);
+            double best = 1e300, denom = 0;
+            for (uint64_t j = 0; j < ne; ++j) denom += double(ref[j]) * ref[j];
+            for (int combo = 0; combo < 4; ++combo) {  // (interleave, low_first): the two layouts the file might pack in
+                const int il = combo >> 1, low = combo & 1;
+                std::vector<uint8_t> blk;
+                if (!nvfp4_repack(tp->data, ts->data, out, in, low != 0, il != 0, blk)) break;
+                if (!quants::dequant_row(static_cast<uint32_t>(Type::NVFP4), blk.data(), got.data(), ne)) break;
+                for (int kind = 0; kind < 3; ++kind) {
+                    const double f = kind == 0 ? double(gs) : (kind == 1 ? 1.0 : 1.0 / double(gs));
+                    double e = 0;
+                    for (uint64_t j = 0; j < ne; ++j) {
+                        const double d = double(got[j]) * f - double(ref[j]);
+                        e += d * d;
+                    }
+                    e = std::sqrt(e / std::max(denom, 1e-30));
+                    if (e < best) {
+                        best = e;
+                        conv_kind = kind;
+                        conv_low = low != 0;
+                        conv_inter = il != 0;
+                    }
+                }
+            }
+            std::fprintf(stderr, "dflash nvfp4: %s, %s-first nibble, %s, relative residual %.4g (gs %.4g)\n",
+                         conv_kind == 0 ? "W = dequant x gs" : conv_kind == 1 ? "W = dequant" : "W = dequant / gs", conv_low ? "low" : "high",
+                         conv_inter ? "interleaved" : "linear", best, gs);
+        } else {
+            std::fprintf(stderr, "dflash nvfp4: no fc twin to probe against; assuming W = dequant x gs, low-first nibble\n");
+        }
     }
     // One lookup over two name worlds. The GGUF conversion of a DFlash2 checkpoint renames every tensor to this engine's
     // own `blk.<N>.<role>` scheme, so each role is asked for under both names and only one of them exists. The returned
     // view is stable (a deque), and `ne` is normalised to the LOGICAL shape so the checks below are the same either way.
     std::deque<WT> keep;
+    std::vector<std::vector<uint8_t>> repacks;  // the repacked NVFP4 blocks the views below point into
+    int parity_checked = 0;                     // packed tensors verified bit-for-bit against the flat decode below
     auto look = [&](const std::string& st_name, const std::string& gg_name) -> const WT* {
         WT w;
         if (is_gguf) {
@@ -644,6 +800,55 @@ std::unique_ptr<Dflash> Dflash::load(const std::string& path, std::string* err, 
             w.type = t->type;
             for (uint32_t i = 0; i < t->n_dims && i < 4; ++i) w.ne[i] = t->ne[t->n_dims - 1 - i];
         } else {
+            if (nf) {
+                const st::Tensor* tp = nf->find(st_name + ".weight_packed");
+                if (tp) {
+                    const st::Tensor* ts = nf->find(st_name + ".weight_scale");
+                    const st::Tensor* tg = nf->find(st_name + ".weight_global_scale");
+                    if (!ts || !tg || tp->dtype != "U8" || ts->dtype != "F8_E4M3" || tg->dtype != "F32" || tp->shape.size() != 2 || ts->shape.size() != 2 ||
+                        tp->shape[1] * 2 != ts->shape[1] * 16 || tg->nbytes != 4) {
+                        serr = "tensor " + st_name + " is packed but its scale or global-scale companion is missing";
+                        return nullptr;
+                    }
+                    const int64_t out = tp->shape[0], in = tp->shape[1] * 2;
+                    std::vector<uint8_t> blk;
+                    if (!nvfp4_repack(tp->data, ts->data, out, in, conv_low, conv_inter, blk)) {
+                        serr = "tensor " + st_name + " cannot be repacked into NVFP4 blocks";
+                        return nullptr;
+                    }
+                    // Parity gate: an independent decode of the flat planes must agree with dequant_row over the
+                    // repacked blocks, value for value. The repack only rearranges; a disagreement means it moved
+                    // or lost a value, and the load fails here rather than drafting noise.
+                    {
+                        std::vector<float> flat, deq;
+                        nvfp4_flat_decode(tp->data, ts->data, out, in, conv_low, conv_inter, flat);
+                        deq.resize(flat.size());
+                        if (!quants::dequant_row(static_cast<uint32_t>(Type::NVFP4), blk.data(), deq.data(), flat.size())) {
+                            serr = "tensor " + st_name + " repacked, but dequant_row rejects the blocks";
+                            return nullptr;
+                       }
+                        for (size_t j = 0; j < flat.size(); ++j) {
+                            if (flat[j] != deq[j]) {
+                                serr = "tensor " + st_name + ": NVFP4 parity mismatch at element " + std::to_string(j);
+                                return nullptr;
+                            }
+                        }
+                        ++parity_checked;
+                    }
+                    repacks.push_back(std::move(blk));
+                    w.data = repacks.back().data();
+                    w.nbytes = uint64_t(out) * (in / 64) * 36;
+                    w.n_elem = uint64_t(out) * in;
+                    w.type = static_cast<uint32_t>(Type::NVFP4);
+                    w.gs = float(*reinterpret_cast<const float*>(tg->data));
+                    w.ne[0] = out;
+                    w.ne[1] = in;
+                    w.ne[2] = 1;
+                    w.ne[3] = 1;
+                    keep.push_back(w);
+                    return &keep.back();
+                }
+            }
             const st::Tensor* t = sf->find(st_name);
             if (!t) t = sf->find("model." + st_name);
             if (!t) { serr = "tensor " + st_name + " missing"; return nullptr; }
@@ -723,6 +928,8 @@ std::unique_ptr<Dflash> Dflash::load(const std::string& path, std::string* err, 
         return fail("the selector's codebooks are missing or are not [vocab][rank]");
     I.vocab_cb = int(pc->ne[0]);
     if (c.mask_token >= I.vocab_cb) return fail("mask token outside the vocabulary");
+    if (parity_checked)
+        std::fprintf(stderr, "dflash nvfp4: %d tensors parity-checked at load (flat decode == dequant_row, bit for bit)\n", parity_checked);
 
     // device: the BF16 matrices in one arena (256-byte aligned), the small tensors as fp32 in another
     const uint32_t kF32 = static_cast<uint32_t>(Type::F32);
@@ -771,7 +978,11 @@ std::unique_ptr<Dflash> Dflash::load(const std::string& path, std::string* err, 
         bool copied = false;
         const bool kept = kept_as_is(&w);
         if (kept || (w.type == kBF16 && !q8)) {
-            if (cudaMemcpy(dst, w.data, w.nbytes, cudaMemcpyHostToDevice) != cudaSuccess) return fail("weight upload failed");
+            const cudaError_t up = cudaMemcpy(dst, w.data, w.nbytes, cudaMemcpyHostToDevice);
+            if (up != cudaSuccess)
+                return fail("weight upload failed (mat " + std::to_string(i) + ", ne " + std::to_string(w.ne[0]) + "x" + std::to_string(w.ne[1]) +
+                            ", " + std::to_string(w.nbytes) + " B, " + (kept ? "kept" : "bf16") + ": " + std::string(cudaGetErrorString(up)) +
+                            ", arena " + std::to_string(total >> 20) + " MiB, dst " + (dst ? "ok" : "null") + ", src " + (w.data ? "ok" : "null") + ")");
             copied = true;
         }
         if (!copied) {
@@ -786,14 +997,20 @@ std::unique_ptr<Dflash> Dflash::load(const std::string& path, std::string* err, 
             if (q8) {
                 std::vector<uint8_t> q(size_t(w.n_elem) / 32 * 34);
                 quants::quantize_q8_0(f32.data(), q.data(), w.n_elem);
-                if (cudaMemcpy(dst, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess) return fail("weight upload failed");
+                if (cudaMemcpy(dst, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail("weight upload failed (mat " + std::to_string(i) + ", q8, " + std::to_string(q.size()) + " B: " + cudaGetErrorString(cudaGetLastError()) + ")");
             } else {
                 std::vector<uint16_t> b(f32.size());
                 for (size_t j = 0; j < f32.size(); ++j) b[j] = f32_to_bf16(f32[j]);
-                if (cudaMemcpy(dst, b.data(), b.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) return fail("weight upload failed");
+                if (cudaMemcpy(dst, b.data(), b.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail("weight upload failed (mat " + std::to_string(i) + ", bf16, " + std::to_string(b.size() * 2) + " B: " + cudaGetErrorString(cudaGetLastError()) + ")");
             }
         }
-        *mats[i].dst = Impl::W{dst, kept ? w.type : (w.type == kBF16 && !q8 ? kBF16 : I.wtype)};
+        Impl::W wo{dst, kept ? w.type : (w.type == kBF16 && !q8 ? kBF16 : I.wtype)};
+        // NVFP4 stores W/gs: scale the dequantised product back to the true weight wherever it is consumed
+        if (w.type == static_cast<uint32_t>(Type::NVFP4) && w.gs > 0.0f)
+            wo.gs_mul = conv_kind == 0 ? w.gs : (conv_kind == 1 ? 1.0f : 1.0f / w.gs);
+        *mats[i].dst = wo;
     }
     for (size_t i = 0; i < fs.size(); ++i) {
         const WT& w = *fs[i].t;
@@ -888,6 +1105,20 @@ uint64_t Dflash::estimate(const std::string& path, int slots, int stage_rows, in
         if (t.name == "hidden_norm.weight" || t.name == "model.hidden_norm.weight") hidden = uint64_t(t.shape[0]);
         if (t.name == "fc.weight" || t.name == "model.fc.weight") ntl = uint64_t(t.shape.at(1)) / std::max<uint64_t>(1, uint64_t(t.shape.at(0)));
     }
+    // A doth4580-style NVFP4 checkpoint keeps its matrices in the sibling file, packed: count what they will be on the
+    // card (the repacked 36-byte blocks plus their scales), not the BF16 twins beside them.
+    {
+        const std::string nfp = dir + "/nvfp4.safetensors";
+        if (std::ifstream(nfp).good()) {
+            std::string nerr;
+            auto nf = st::File::open(nfp, &nerr);
+            if (nf)
+                for (const st::Tensor& t : nf->tensors()) {
+                    if (t.shape.size() == 2 && t.name.size() > 16 && t.name.compare(t.name.size() - 16, 16, ".weight_packed") == 0)
+                        w += uint64_t(t.shape[0]) * (uint64_t(t.shape[1]) / 32) * 36 + uint64_t(t.shape[0]) * (uint64_t(t.shape[1]) / 8) + 256;
+                }
+        }
+    }
     if (nv == 0 || hidden == 0) return 0;
     const uint64_t fc = hidden * ntl;
     const uint64_t scratch = 4 * (uint64_t(kRows) * (fc + 40 * hidden) + 7 * nv + uint64_t(32) * kRows * kSplits * 132 + (4ull << 20)) + (2ull << 20);
@@ -961,12 +1192,13 @@ bool Dflash::bind(uint32_t embd_type, const void* embd, uint32_t head_type, cons
 
 int Dflash::column_of(int layer) const { return layer >= 0 && size_t(layer) < p_->col.size() ? p_->col[size_t(layer)] : -1; }
 
-void Dflash::capture(int layer, const float* x, int T, int stage, cudaStream_t s) const {
+void Dflash::capture(int layer, const float* x, int T, int stage, cudaStream_t s, int row0) const {
     const Impl& I = *p_;
     const int k = column_of(layer);
     if (k < 0 || T < 1) return;
     __nv_bfloat16* dst = stage == 0 ? I.stage0 : I.stage1;
     if (!dst) return;
+    dst += size_t(row0) * I.c.hidden * int(I.c.target_layers.size());
     df_capture_k<<<T, 256, 0, s>>>(x, I.c.hidden, dst, I.c.hidden * int(I.c.target_layers.size()), k * I.c.hidden);
 }
 
@@ -1068,13 +1300,14 @@ bool Dflash::ingest(int slot, int stage, int r0, int n, int pos0) {
         const int T = std::min(kRows, n - a);
         df_unstage_k<<<T, 256, 0, s>>>(sg, r0 + a, FC, I.xin);
         ok &= gemv_cols(I.fc.t, I.fc.p, I.xin, FC, I.g2, H, H, FC, T, false, s);
+        df_scale_k<<<(T * H + 255) / 256, 256, 0, s>>>(I.g2, T * H, I.fc.gs_mul);  // the norm below is only scale-invariant while eps stays negligible
         ok &= dec::rmsnorm(I.g2, I.hidden_norm, I.xn, H, c.eps, T, s);
         for (int l = 0; l < c.n_layer; ++l) {
             const Impl::Layer& y = I.L[size_t(l)];
             ok &= gemv_cols(y.k.t, y.k.p, I.xn, H, I.kb, c.n_kv * c.hd, c.n_kv * c.hd, H, T, false, s);
             ok &= gemv_cols(y.v.t, y.v.p, I.xn, H, I.vb, c.n_kv * c.hd, c.n_kv * c.hd, H, T, false, s);
             df_store_kv_k<<<dim3(unsigned(T), unsigned(2 * c.n_kv)), 128, 0, s>>>(I.kb, I.vb, y.kn, I.layer_ring(sl, l), kRing, pos0 + a, c.n_kv, c.eps,
-                                                                                  float(c.rope_base));
+                                                                                  float(c.rope_base), y.k.gs_mul);
         }
     }
     sl.n = pos0 + n;
@@ -1105,28 +1338,30 @@ bool Dflash::Impl::body() {
         const Layer& y = L[size_t(l)];
         ok &= dec::rmsnorm(x, y.in_norm, xn, H, cc.eps, kRows, s);
         ok &= gemv_cols(y.cap.t, y.cap.p, xn, H, dyna, DW, DW, H, kRows, false, s);
-        df_conv_k<<<kRows, 256, 0, s>>>(xn, dyna, y.cab, 0, xc, H, cc.conv_group, NG);
+        df_conv_k<<<kRows, 256, 0, s>>>(xn, dyna, y.cab, 0, xc, H, cc.conv_group, NG, 1.0f, y.cap.gs_mul);
         ok &= gemv_cols(y.q.t, y.q.p, xc, H, qb, QW, QW, H, kRows, false, s);
         ok &= gemv_cols(y.k.t, y.k.p, xc, H, kb, KW, KW, H, kRows, false, s);
         ok &= gemv_cols(y.v.t, y.v.p, xc, H, vb, KW, KW, H, kRows, false, s);
         mark("qkv");
-        df_qkprep_k<<<dim3(kRows, unsigned(cc.n_head + cc.n_kv)), 128, 0, s>>>(qb, kb, y.qn, y.kn, qr, kr, d_args, cc.n_head, cc.n_kv, cc.eps, float(cc.rope_base));
-        df_attn_k<<<dim3(unsigned(cc.n_kv), kSplits), 128, 0, s>>>(qr, kr, vb, d_args, l * 2 * cc.n_kv * Dflash::kRing * cc.hd, Dflash::kRing, cc.n_head, cc.n_kv,
+        df_qkprep_k<<<dim3(kRows, unsigned(cc.n_head + cc.n_kv)), 128, 0, s>>>(qb, kb, y.qn, y.kn, qr, kr, d_args, cc.n_head, cc.n_kv, cc.eps,
+                                                                                float(cc.rope_base), y.q.gs_mul, y.k.gs_mul);
+        df_attn_k<<<dim3(unsigned(cc.n_kv), kSplits), 32 * (cc.n_head / cc.n_kv), 0, s>>>(qr, kr, vb, d_args, l * 2 * cc.n_kv * Dflash::kRing * cc.hd, Dflash::kRing, cc.n_head, cc.n_kv,
                                                                   cc.window, scale, part);
         df_attn_combine_k<<<dim3(unsigned(cc.n_head), kRows), 128, 0, s>>>(part, attn, cc.n_head);
         mark("attention");
         ok &= gemv_cols(y.o.t, y.o.p, attn, QW, o, H, H, QW, kRows, false, s);
-        df_conv_k<<<kRows, 256, 0, s>>>(o, dyna, y.cab, 1, xc, H, cc.conv_group, NG);
+        df_conv_k<<<kRows, 256, 0, s>>>(o, dyna, y.cab, 1, xc, H, cc.conv_group, NG, y.o.gs_mul * y.v.gs_mul, y.cap.gs_mul);
         df_add_k<<<(kRows * H + 255) / 256, 256, 0, s>>>(xc, x, x1, kRows * H);
         ok &= dec::rmsnorm(x1, y.post_norm, hn, H, cc.eps, kRows, s);
         ok &= gemv_cols(y.cfp.t, y.cfp.p, hn, H, dynf, DW, DW, H, kRows, false, s);
-        df_conv_k<<<kRows, 256, 0, s>>>(hn, dynf, y.cfb, 0, xc, H, cc.conv_group, NG);
+        df_conv_k<<<kRows, 256, 0, s>>>(hn, dynf, y.cfb, 0, xc, H, cc.conv_group, NG, 1.0f, y.cfp.gs_mul);
         mark("o+conv");
         ok &= gemv_cols(y.gate.t, y.gate.p, xc, H, g, FF, FF, H, kRows, false, s);
         ok &= gemv_cols(y.up.t, y.up.p, xc, H, u, FF, FF, H, kRows, false, s);
+        df_gscale_k<<<(kRows * FF + 255) / 256, 256, 0, s>>>(g, u, kRows * FF, y.gate.gs_mul, y.up.gs_mul);
         ops::swiglu(g, u, h, kRows * FF, s);
         ok &= gemv_cols(y.down.t, y.down.p, h, FF, dn, H, H, FF, kRows, false, s);
-        df_conv_k<<<kRows, 256, 0, s>>>(dn, dynf, y.cfb, 1, xc, H, cc.conv_group, NG);
+        df_conv_k<<<kRows, 256, 0, s>>>(dn, dynf, y.cfb, 1, xc, H, cc.conv_group, NG, y.down.gs_mul, y.cfp.gs_mul);
         df_add_k<<<(kRows * H + 255) / 256, 256, 0, s>>>(xc, x1, x, kRows * H);
         mark("ffn");
     }

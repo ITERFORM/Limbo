@@ -9,3 +9,8 @@ bench/corpus/long.txt
 __pycache__/
 scripts/readme_claims.py
 data/nvfp4/
+
+# NVCC build intermediates (gpu.cpp1.ii, gpu.cudafe1.*, gpu.fatbin*, gpu.ptx, gpu.*.cubin, gpu.module_id)
+gpu.*
+!gpu.hpp
+!gpu.cu

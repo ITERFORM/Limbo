@@ -68,7 +68,8 @@ public:
     // Rows of the target's residual stream x [T][n_embd] (fp32) at the input of its layer `layer` (= the output of layer - 1) go to the
     // feature stage, row r of `stage` at column block k (the position of layer - 1 in target_layers), as BF16. A no-op for any other layer.
     // The stage has 8 rows (stage 0) or `rows` rows after reserve_stage(rows) (stage 1, never part of a captured graph).
-    void capture(int layer, const float* x, int T, int stage, cudaStream_t s) const;
+    // row0 offsets the write into the stage: a pass that micro-batches a chunk (q4e's prompt pass) captures piece by piece
+    void capture(int layer, const float* x, int T, int stage, cudaStream_t s, int row0 = 0) const;
     // the layer whose input is captured -> column block, -1 when it is not used
     int column_of(int layer) const;
     bool reserve_stage(int rows);  // stage 1 holds `rows` rows; false when it does not fit

@@ -56,8 +56,14 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
     b->model_ = model::Model::open(shards, err);
     if (!b->model_) return nullptr;
     const bool q4e = b->model_->geometry().arch == "qwen4exp";
-    if (q4e && (plan.spec == "dflash" || plan.spec == "dspark" || use_df)) {
-        if (err) *err = "qwen4exp drafts with its own MTP layer and the ngram tape (--spec auto); a DFlash drafter is not its architecture";
+    // qwen4exp: --spec auto keeps the Flash-Next policy (the model's own MTP layer + the ngram tape). A DFlash2 drafter is an
+    // explicit opt-in (--spec dflash --draft-model <ckpt>): Dflash::bind probes the geometry (target n_embd == the drafter's
+    // hidden, target vocab == the selector's codebook rows) and df_load checks every tap against the real layer count, so a
+    // mis-shaped checkpoint fails at load with the loader's own words. DSpark has no qwen4exp drafter yet.
+    if (q4e && (plan.spec == "dspark" || (use_df && plan.spec != "dflash"))) {
+        if (err) *err = plan.spec == "dspark"
+                            ? "qwen4exp has no DSpark drafter; --spec dflash with a DFlash2 checkpoint, or --spec auto for MTP + the ngram tape"
+                            : "qwen4exp's --spec auto drafts with its own MTP layer and the ngram tape; name a DFlash2 drafter explicitly: --spec dflash --draft-model <ckpt>";
         return nullptr;
     }
     // qwen4exp's K/V: f16 when asked for, else Q8 (Strata's int8 rows at 128K). Its expert slab takes every byte the pool
@@ -79,7 +85,7 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) b->device_ = prop.name;
     // a two-page pool: the real one is sized once the budget is known; the q4e slab leaves the MTP block's room only if it loads
-    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots));
+    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots), plan.max_ctx);
     if (!b->gpu_) return nullptr;
     b->n_ctx_ = n_ctx;
     {
@@ -266,11 +272,14 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
                           double(pool_b(KvFormat::F16, want_pages) + others(1)) / mib);
         b->kv_note_ = std::string(note) + snap_note;
     }
-    b->spec_.ngram = use_ngram;
-    // qwen4exp drafts with what its architecture brings and nothing else: its own MTP layer (gpu_q4e_mtp.cu) and the
-    // tape's ngram, chosen per round by the policy, verified in its own window (q4e_step_rows). No DFlash drafter.
+    // The tape can ride alongside an explicit DFlash2 drafter (LIMBO_DFLASH_NGRAM=1): deep in a long context the
+    // drafter's 2048-token window loses the thread while the tape still drafts verbatim repeats at any distance,
+    // and the policy's per-source probes then hand the rounds to whichever source the EMAs say is winning.
+    b->spec_.ngram = use_ngram || (use_df && std::getenv("LIMBO_DFLASH_NGRAM") != nullptr);
+    // qwen4exp drafts with what its architecture brings: its own MTP layer (gpu_q4e_mtp.cu) and the tape's ngram,
+    // chosen per round by the policy, verified in its own window (q4e_step_rows). A DFlash drafter joins when the
+    // geometry probe accepted one (--spec dflash + --draft-model); its captures ride the q4e passes.
     if (b->gpu_->is_q4e()) {
-        b->spec_.dflash = false;
         b->spec_.mtp = b->spec_.mtp && b->gpu_->mtp_ready();   // its own block (gpu_q4e_mtp.cu), or none
     }
     b->spec_.on = b->spec_.mtp || b->spec_.ngram || b->spec_.dflash;

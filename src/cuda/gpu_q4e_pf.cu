@@ -623,7 +623,7 @@ void Gpu::prompt_ahead(const int32_t* tokens, int n, int from) {
 
 // The piece tokens[0..n) at positions pos0.., layer-major; the state ends as n single steps leave it. `next` (optional):
 // the piece that follows, whose PLE rows are fetched while this one computes.
-bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_t* next, int next_n) {
+bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_t* next, int next_n, int df_r0) {
     Impl& I = *this;
     const Cfg& cc = c;
     Q4e& qq = q;
@@ -733,6 +733,14 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             // the attention half
             mark(l, mb, 1);
             if (!q4e_hc_read_pf(y.hca, st, T)) return false;
+            if (df && df_r0 >= 0 && b0 + T > df_r0) {  // the drafter reads the chunk's rows from df_r0 on: this micro-batch's share
+                // mixed holds THIS micro-batch's rows at its base: the share starts at row max(b0, df_r0) - b0 of it
+                // and lands on stage 1 at row max(b0, df_r0) - df_r0. Using the stage row as the source read the
+                // micro-batch's stale rows instead (prompts past one micro-batch fed the drafter garbage features).
+                const int lo = b0 > df_r0 ? b0 - df_r0 : 0;
+                const int src = b0 > df_r0 ? 0 : df_r0 - b0;
+                df->capture(l, qpf.mixed + size_t(src) * size_t(e), b0 + T - (b0 > df_r0 ? b0 : df_r0), 1, s, lo);
+            }
             mark(l, mb, 2);
             if (y.full) {
                 if (!q4e_mm(y.q, qpf.mixed, e, qpf.qfull, 2 * qw, 2 * qw, e, T) ||

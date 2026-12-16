@@ -329,6 +329,10 @@ struct Entry {
 };
 constexpr Entry kZoo[] = {
     {"qwen35moe", 2048, 248320, "dflash", "incoai/Qwen3.6-35B-A3B-DFlash2", nullptr, "Qwen3.6-35B-A3B"},
+    // Qwen4 family: the Cyber-Frost finetune of the RadixArk drafter (same geometry, warm-started 81/81 tensors,
+    // 55M on-policy Cyber-Frost tokens). A drafter must match the TARGET's distribution: against a Cyber-Frost
+    // target the base-Qwen4 drafter kept 0-26% of drafts, this one 36-80% (bench 2026-12-16, docs/dflash2.md).
+    {"qwen4exp", 2048, 248320, "dflash", "Blackfrost-AI/Cyber-Frost-35B-DFlash2", nullptr, "Cyber-Frost-35B"},
     {"qwen35", 5120, 248320, "dflash", "Anbeeld/Qwen3.8-27B-DFlash2-GGUF",
      "Qwen3.8-27B-DFlash2-Q6_K.gguf|Qwen3.8-27B-DFlash2-Q4_K_M.gguf|Qwen3.8-27B-DFlash2-Q2_K.gguf", "Qwen3.8-27B"},
     {"inkling2_loop", 0, 0, "dspark", "unsloth/Inkling-2-Mini-GGUF", "dspark-Inkling-2-Mini-Q8_0.gguf", "Inkling-2-Mini"},

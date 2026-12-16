@@ -480,6 +480,7 @@ struct MainOptions {
     int threads = 6;
     double min_free_gb = 0;     // the GPU entry's VRAM floor (--min-free-gb; 0: the model's weights + 1 GiB); the CPU entry has none
     std::string kv = "auto";    // the GPU entry's K/V cache format (--kv auto|f16|q8|q4; limbo::cuda::GpuOptions)
+    int max_ctx = 262144;       // --max-ctx / LIMBO_MAX_CTX: the GPU entry's context cap the operator may raise (the pool then takes what fits)
     int prefill_planes = 2;     // the GPU entry's batched-prefill activation planes (--prefill-planes 1|2|3)
     std::string spec = "auto";  // the GPU entry's speculation (--spec auto|mtp|ngram|off; auto: both, per cycle: MTP when the model has the block and it fits)
     int ngram_n = 0;            // --ngram-n: tokens that must repeat before an ngram draft is made (0: the backend's default)

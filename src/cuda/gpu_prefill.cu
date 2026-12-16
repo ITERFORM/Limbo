@@ -371,8 +371,12 @@ bool Gpu::prefill(const int32_t* tokens, int n, int pos0, bool head_on_last) {
                 for (; done < body;) {
                     const int T = std::min(Impl::kQ4ePfMax, body - done);
                     const int nn = std::min(Impl::kQ4ePfMax, body - done - T);
-                    if (!I.prefill_q4e(tokens + done, T, pos0 + done, nn >= 64 ? tokens + done + T : nullptr, nn >= 64 ? nn : 0))
+                    // the drafter reads the window below the end of the prompt: the rows of this piece at or past df_from, at most its stage
+                    const int p0 = pos0 + done;
+                    const int r0 = I.df ? std::max({0, I.df_from - p0, T - I.df_stage_rows}) : T;
+                    if (!I.prefill_q4e(tokens + done, T, p0, nn >= 64 ? tokens + done + T : nullptr, nn >= 64 ? nn : 0, r0 < T ? r0 : -1))
                         return false;
+                    if (I.df && r0 < T) I.df_ingest(1, 0, T - r0, p0 + r0);
                     // the MTP block's K/V over the piece: its final residuals and the token after each
                     if (I.q4mtp.ready && !I.q4e_mtp_prompt(I.qpf.st, tokens + done + 1, std::min(T, n - 1 - done), pos0 + done)) return false;
                     done += T;

@@ -4,13 +4,22 @@
 
   scripts/dflash_bench.py --model file.gguf --draft DIR [--modes off,mtp,ngram,dflash,auto] [--tasks prose1,prose2,code,repeat,edit] [--kv q8]
                           [--ctx 32768] [--slots 2] [--max-tokens 400] [--extra "--draft-vocab 65536"] [--dump out.json]
+                          [--depths 0,65536,262144]
+
+Mode names must be ones limbo_serve_gpu accepts (--spec off, mtp, ngram, dflash, auto, dspark); unknown names fail before any server is
+spawned. Per-mode server flags ride after a colon (dflash:--draft-vocab 248320). A run whose drafter did NOT load (VRAM squeeze etc.)
+fails loudly instead of silently measuring plain rows.
 
 A mode may carry flags after a colon (dflash:--draft-quant bf16). Tasks: two prose prompts, a code prompt, the ngram_bench repeat and edit tasks.
+--depths sweeps a prompt depth: each task's prompt is padded with filler to roughly that many tokens before the question, so acceptance and
+speed can be read against how deep into the context the drafter has to work (the measured prompt_tokens lands in the dump as "depth").
+LIMBO_DFLASH_NGRAM=1 in the environment lets the ngram tape ride alongside --spec dflash for the same run.
 Starts and stops only its own server processes; run it under `flock build/gpu.lock`."""
 import argparse, json, os, pathlib, re, signal, subprocess, sys, time, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TMP = pathlib.Path(os.environ.get("LIMBO_TEST_TMP", ROOT / "build/tmp"))
+SPECS = ("off", "mtp", "ngram", "dflash", "auto", "dspark")  # exactly what limbo_serve_gpu --spec accepts
 
 def snap(path, a=None, b=None):
     t = subprocess.run(["git", "-C", str(ROOT), "show", f"50af5ec:{path}"], capture_output=True, text=True, check=True).stdout.splitlines()
@@ -28,6 +37,22 @@ def tasks():
                 "changing nothing else.\n\n```cpp\n" + hdr + "\n```",
     }
 
+FILLER = ("The river kept its own counsel, sliding past the old mill where children once counted their savings. "
+          "Every ledger in the archive had a margin note, and every margin note had a story nobody would print. "
+          "Engineers of the third generation treated the protocol as weather: something to be measured, respected, and worked around. "
+          "A drawer of index cards survived the fire, the flood, and three owners who never quite agreed on what it meant. "
+          "The orchard on the ridge produced fruit that was too small to sell and too stubborn to give up on. "
+          "In the observatory log, one night stands out: seventeen objects, none of them where the catalog said they should be. "
+          "The translator missed the joke entirely, which made the delegation laugh harder than they had any reason to. "
+          "By the time the train reached the coast, the map in everyone's hands had quietly stopped agreeing with the terrain. ")
+
+def task_keys(tasks_arg, depths):
+    keys = []
+    for t in tasks_arg.split(","):
+        for dp in depths:
+            keys.append(t if dp <= 0 else f"{t}@{dp // 1024}k")
+    return keys
+
 def ask(port, text, max_tokens, temperature=0, seed=None):
     body = {"model": "limbo", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "temperature": temperature,
             "chat_template_kwargs": {"enable_thinking": False}, "cache_prompt": False}
@@ -38,7 +63,9 @@ def ask(port, text, max_tokens, temperature=0, seed=None):
 
 def run(a, mode):
     name, _, flags = mode.partition(":")
-    log = open(TMP / f"dflash-bench-{name}.log", "w")
+    TMP.mkdir(parents=True, exist_ok=True)
+    tag = re.sub(r"[^A-Za-z0-9._-]", "_", mode) + "-" + time.strftime("%H%M%S")
+    log = open(TMP / f"dflash-bench-{tag}.log", "w")
     cmd = [a.server, "-m", a.model, "--port", str(a.port), "--ctx", str(a.ctx), "--spec", name, "--kv", a.kv, "--slots", str(a.slots), "-v"]
     if name in ("dflash", "auto") and a.draft: cmd += ["--draft-model", a.draft]
     cmd += a.extra.split() + flags.split()
@@ -51,11 +78,26 @@ def run(a, mode):
             except Exception:
                 if srv.poll() is not None: raise SystemExit("server exited: " + open(log.name).read()[-2000:])
                 time.sleep(1)
+        # a dflash/auto run that came up as plain rows would silently measure nothing: refuse to report it.
+        # Only the dflash line or the listening line count — "mtp not loaded" rides along in every non-MTP boot.
+        if name in ("dflash", "auto"):
+            bad = [l.strip() for l in open(log.name, errors="replace")
+                   if "no speculation" in l or ("dflash" in l and "not loaded" in l)]
+            if bad:
+                raise SystemExit(f"[{mode}] came up WITHOUT speculation — results would be plain rows:\n  "
+                                 + "\n  ".join(bad) + f"\n(full boot log: {log.name})")
         ask(a.port, "Say hi.", 8)
         ts = tasks()
+        depths = [int(x) for x in a.depths.split(",") if x.strip()]
         for t in a.tasks.split(","):
-            d = ask(a.port, ts[t], a.max_tokens)
-            out[t] = dict(text=d["choices"][0]["message"]["content"], n=d["usage"]["completion_tokens"], tps=d["timings"]["predicted_per_second"])
+            for dp in depths:
+                # 3.6 chars/token is a conservative estimate for the filler: the padded prompt lands under the
+                # nominal depth, never over it (the measured prompt_tokens is the truth, dumped as "depth")
+                q = ts[t] if dp <= 0 else FILLER * max(1, int(dp * 3.6 // len(FILLER)) + 1) + "\n\n" + ts[t]
+                d = ask(a.port, q, a.max_tokens)
+                key = t if dp <= 0 else f"{t}@{dp // 1024}k"
+                out[key] = dict(text=d["choices"][0]["message"]["content"], n=d["usage"]["completion_tokens"],
+                                tps=d["timings"]["predicted_per_second"], depth=d["usage"]["prompt_tokens"])
         if a.sampled:
             d = ask(a.port, ts["prose1"], a.max_tokens, 0.7, seed=7)
             out["sampled"] = dict(text=d["choices"][0]["message"]["content"], n=d["usage"]["completion_tokens"], tps=d["timings"]["predicted_per_second"])
@@ -65,7 +107,7 @@ def run(a, mode):
         except subprocess.TimeoutExpired: srv.kill()
         log.close()
     spec = [l.split("spec ")[1].strip() for l in open(log.name) if " decode " in l and "spec " in l]
-    names = ["warm"] + a.tasks.split(",") + (["sampled"] if a.sampled else [])
+    names = ["warm"] + task_keys(a.tasks, [int(x) for x in a.depths.split(",") if x.strip()]) + (["sampled"] if a.sampled else [])
     for n, s in zip(names[1:], spec[1:]):
         m = re.match(r"(\d+)/(\d+) \(([\d.]+) tokens a pass, (\d+) of (\d+) drafts kept", s)
         if m and n in out: out[n]["tpp"], out[n]["kept"], out[n]["drafted"] = float(m.group(3)), int(m.group(4)), int(m.group(5))
@@ -81,7 +123,12 @@ def main():
     ap.add_argument("--kv", default="q8"); ap.add_argument("--ctx", type=int, default=32768); ap.add_argument("--port", type=int, default=18097)
     ap.add_argument("--slots", type=int, default=2); ap.add_argument("--max-tokens", type=int, default=400)
     ap.add_argument("--extra", default=""); ap.add_argument("--dump", default=""); ap.add_argument("--sampled", action="store_true")
+    ap.add_argument("--depths", default="0", help="comma-separated approximate prompt depths (tokens) to sweep; 0 = no filler")
     a = ap.parse_args()
+    for mode in a.modes.split(","):
+        if mode.partition(":")[0] not in SPECS:
+            raise SystemExit(f"unknown mode {mode!r}: --spec takes {', '.join(SPECS)}. Per-mode server flags go after a colon, "
+                             f"e.g. dflash:--draft-vocab 248320")
     res = {}
     for mode in a.modes.split(","):
         print(f"[{mode}] running ...", flush=True)
@@ -89,7 +136,7 @@ def main():
     base = res.get("off")
     print(f"\n{'task':8} {'mode':28} {'tokens':>6} {'tok/s':>7} {'vs off':>7} {'tok/pass':>8} {'kept':>9} {'text':>6}")
     ok = True
-    for name in a.tasks.split(",") + (["sampled"] if a.sampled else []):
+    for name in task_keys(a.tasks, [int(x) for x in a.depths.split(",") if x.strip()]) + (["sampled"] if a.sampled else []):
         for mode, r in res.items():
             if name not in r: continue
             x = r[name]

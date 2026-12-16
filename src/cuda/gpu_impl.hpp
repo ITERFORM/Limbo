@@ -541,7 +541,7 @@ struct Gpu::Impl {
     bool q4e_hc_read_pf(const Layer::Hc& m, const float* st, int T);
     bool q4e_stage_layer(int l, int b);
     bool q4e_moe_pf(int l, int T, int b);
-    bool prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_t* next = nullptr, int next_n = 0);
+    bool prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_t* next, int next_n, int df_r0 = -1);
     void q4e_ple_start(const int32_t* tokens, int n, int pos0, int buf);
     bool ensure_qsa();
     // The indexer for T rows of `mixed` (rows `x_stride` apart) at positions pos0 (host) / pos_dev; when any row has more

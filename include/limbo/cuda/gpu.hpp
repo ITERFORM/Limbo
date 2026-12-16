@@ -19,7 +19,7 @@
 // block); prefill defaults to 2 planes there, and falls back to token-by-token when a weight type has no int8 GEMM (BF16, F32).
 // Rung 1: 40 main layers (the MTP block is not loaded), full attention at the interval the model's
 // geometry names, 256 experts top-8 with a gated shared expert, a K/V cache in F16, Q8 or Q4 (include/limbo/cuda/kv.hpp),
-// GDN state per linear layer, n_ctx up to 262144 (the model's trained length). The token embedding stays in mapped host
+// GDN state per linear layer, n_ctx up to a cap the caller raises with --max-ctx / LIMBO_MAX_CTX (default 262144; the pool then takes what fits). The token embedding stays in mapped host
 // memory (one row per token crosses the bus); LIMBO_EMBD_VRAM=1 puts it on the card.
 //
 // The K/V cache is one pool of 256-position pages (docs/paged-kv.md) shared by every slot (a slot is one conversation: its page
@@ -62,8 +62,9 @@ public:
     // kv: the format of the K/V pool (set_kv_format(f, 0) and set_pool change it later, while the state is empty); pool_pages: its
     // size in 256-position pages (0: enough for n_ctx positions). slots: how many the caller will make (set_slots): the batched
     // step's workspace is sized for them, and a model that fills the card with experts leaves their state's room free.
+    // max_ctx: the context cap of the geometry check (0: LIMBO_MAX_CTX, else 262144).
     static std::unique_ptr<Gpu> open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err,
-                                     KvFormat kv = KvFormat::F16, int pool_pages = 0, bool q4e_mtp = true, int slots = 1);
+                                     KvFormat kv = KvFormat::F16, int pool_pages = 0, bool q4e_mtp = true, int slots = 1, int max_ctx = 0);
     ~Gpu();
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;

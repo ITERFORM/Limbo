@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_dflash_test.cu — the DFlash2 drafter (src/cuda/dflash.cu) against a plain CPU implementation of the same math, on a small
-// synthetic checkpoint written here (2 layers, 512 wide, 8 heads over 2 KV heads, vocabulary 2048, random BF16 weights):
+// synthetic checkpoint written here (2 layers, 512 wide, 8 heads over 2 KV heads, vocabulary 2048, random BF16 weights;
+// DFLASH_TEST_NH=16 reruns the suite at the Qwen4 NVFP4 drafter's 16Q/2KV geometry, 8 query heads per KV head):
 //   1. 2,300 positions are ingested (more than the 2,064-position ring and the 2,048 window) and a block is drafted: the final hidden
 //      rows agree with the reference to 1e-3 (relative), the 7 drafts and their confidences are the reference's;
 //   2. a slot cut back and re-ingested, a slot shared into another, and a gap (the context starts again) draft what the reference drafts;
@@ -56,7 +57,8 @@ float from_bf16(uint16_t v) {
 }
 float rbf(float f) { return from_bf16(to_bf16(f)); }
 
-constexpr int H = 512, FF = 1024, NH = 8, NKV = 2, HD = 128, RANK = 64, NL = 2, NV = 2048, NG = H / 16, DW = 4 * NG, NT = 3, FC = H * NT;
+constexpr int H = 512, FF = 1024, NKV = 2, HD = 128, RANK = 64, NL = 2, NV = 2048, NG = H / 16, DW = 4 * NG, NT = 3, FC = H * NT;
+int NH = 8;  // DFLASH_TEST_NH=16 covers the 16Q/2KV geometry; everything else about the checkpoint is fixed
 constexpr int kLayers[NT] = {2, 4, 6};  // the inputs of the layers after the checkpoint's target layers 1, 3, 5
 
 struct Tn {
@@ -220,7 +222,7 @@ struct Ref {
             std::vector<float> at(size_t(8) * NH * HD);
             for (int t = 0; t < 8; ++t)
                 for (int h = 0; h < NH; ++h) {
-                    const int kv = h / 4;
+                    const int kv = h / (NH / NKV);  // the kernel groups query heads contiguously per KV head: head = kvh * (NH/NKV) + warp
                     std::vector<double> sc;
                     std::vector<const float*> vv;
                     std::vector<float> vtmp;
@@ -324,6 +326,7 @@ struct Ref {
 }  // namespace
 
 int main() {
+    if (const char* e = std::getenv("DFLASH_TEST_NH")) NH = std::atoi(e);
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
         std::printf("SKIP cuda_dflash_test: no CUDA device\n");

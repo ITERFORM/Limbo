@@ -36,6 +36,7 @@ struct GpuOptions {
     int checkpoints = 0;
     uint64_t reserve = 0;
     int ctx_floor = 0;
+    int max_ctx = 262144;   // the context cap the kernels are written for; LIMBO_MAX_CTX or --max-ctx raises it and the pool takes what fits
     // the zoo's smaller quants of draft_model, best first: the planner takes the best that fits
     std::vector<std::string> draft_alts;   // --ctx auto: the pool may shrink to this many positions to keep a drafter (0: the context is fixed)
     int prefill_planes = 0;

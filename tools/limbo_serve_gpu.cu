@@ -14,7 +14,8 @@
 // the request field id_slot as llama-server has them. --kv picks the pool's format; auto (the default) takes the most exact of f16,
 // q8 and q4 whose pool covers --ctx with the MTP block, two checkpoint slots per slot and the reserve beside it, and when even q4 does
 // not, the pool is what fits (the start-up line says how many positions) and a request needing more gets a 400
-// (include/limbo/cuda/backend.hpp GpuOptions). --ctx goes to 262144.
+// (include/limbo/cuda/backend.hpp GpuOptions). --ctx goes to 262144 by default; --max-ctx N (or LIMBO_MAX_CTX=N) raises the
+// context cap the geometry check allows and the pool takes whatever the card holds.
 // --prefill-planes: 2 (the default) agrees with the llama.cpp captures as often as the exact 3 and is a fifth faster; 1 is
 // llama.cpp's own activation rounding and faster again (bench/long-context-2026-11-21.md).
 // --spec auto (the default) decodes speculatively from two sources, chosen per cycle by expected tokens per millisecond: the model's MTP
@@ -75,7 +76,7 @@ int main(int argc, char** argv) {
             }
         }
         if (o.ctx <= 0) {
-            *err = "--ctx max is the inkling2 pass's fit; this architecture sizes its pool with --kv auto: give --ctx N (up to 262144)";
+            *err = "--ctx max is the inkling2 pass's fit; this architecture sizes its pool with --kv auto: give --ctx N (up to --max-ctx, 262144 by default)";
             return 2;
         }
         limbo::cuda::GpuOptions plan;
@@ -93,6 +94,7 @@ int main(int argc, char** argv) {
         plan.draft_quant = o.draft_quant;
         plan.draft_vocab = o.draft_vocab;
         plan.draft_k = o.draft_k;
+        plan.max_ctx = o.max_ctx;
         auto b = limbo::cuda::GpuBackend::open({o.model}, o.ctx, static_cast<uint64_t>(o.min_free_gb * 1e9), &e, plan);
         if (!b) {
             *err = "the GPU engine refused to load: " + e;

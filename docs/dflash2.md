@@ -80,3 +80,35 @@ chosen row of scores gives a confidence per draft (the fork stops the block when
   and every pass that keeps its rows then call `ingest`, which does `fc`, the norm, K/V of 6 layers into the slot's ring.
 * The block is 8 rows, the verify window kMaxRows = 8: anchor + 7 drafts fit exactly, so `dec::kMaxRows` is unchanged.
 * decode_spec picks the source per cycle by expected tokens per ms, with acceptance EMAs per draft position of its own.
+
+## The Qwen4 variant (qwen4exp), its NVFP4 bake, and why the drafter must match the target
+
+Qwen4-35B-A3B runs the same recipe with a smaller drafter: 5 layers, 16 query heads over 2 KV heads, head dim 128, hidden 2048, FFN 6144,
+block 8, MASK 248077, conv kernel 2 / group 16, selector rank 256 / top-k 16 — everything as above. The taps differ: `target_layer_ids`
+[19, 23, 27, 31, 35] (five 2048-wide residual outputs, `fc` [2048, 10240]). The file holds 81 tensors and no embedding or head — the
+target's are used, as above.
+
+Three checkpoints exist for it:
+
+| repo | format | VRAM | trained on |
+|---|---|---|---|
+| `RadixArk/Qwen4-35B-A3B-Dflash2` | BF16 safetensors, 790 MB | 631 MiB | base Qwen4-35B-A3B |
+| `doth4580/Qwen4-35B-A3B-Dflash2-NVFP4` | NVFP4 bake: 46 tensors E2M1 group 16 + BF16 remainder | 144 MiB | base Qwen4-35B-A3B |
+| `Blackfrost-AI/Cyber-Frost-35B-DFlash2` | BF16 safetensors, 790 MB, sha256 `8d34d6f5…d8a9b` | 631 MiB | **Cyber-Frost-35B** — warm-started from RadixArk (81/81 tensors), fine-tuned on 23,991 on-policy Cyber-Frost trajectories (55M tokens) |
+
+The NVFP4 bake quantizes the 46 projection/conv tensors to E2M1, group size 16. The engine repacks at load under the convention
+`W = dequant(nibble) / group_scale` — measured at load: residual 0.0867 = E2M1 noise (the wrong kind of factor would sit near 1.0) — and
+parity-checks all 46 tensors against a twin dequantization, bit-exact, before first use.
+
+**The drafter must be trained on the target's own distribution.** One trained elsewhere drafts the *base* model's continuations and the
+target rejects them. Measured on a 4060 Ti, Cyber-Frost-35B-NVFP4 target, ctx 262144, 2 slots, kv q8, 400-token greedy tasks:
+
+| task | base-Qwen4 drafter (NVFP4) | Cyber-Frost drafter (BF16) |
+|---|---|---|
+| prose | 1% of drafts kept, ~1.0x | 36–50% kept, 1.11–1.40x |
+| code | 26% kept, ~1.0x | 79% kept, AL 4.5, 2.42x |
+| repeat / edit | 0% kept, 0.82–1.0x | 79–80% kept, AL 3.6–3.9, 2.20–2.36x, text identical to `--spec off` |
+
+`-hf` fetches the Blackfrost repo automatically for a qwen4exp target (the zoo entry above); `--draft-model DIR --draft-quant bf16` loads
+either BF16 checkpoint. If the drafter does not fit beside the KV pool the server degrades to plain decoding ("did not fit beside the
+slots"), never to wrong tokens. The codebooks stay in mapped host memory, which is why 790 MB of file costs 631 MiB of VRAM.

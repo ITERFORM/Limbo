@@ -1735,6 +1735,7 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
     // The attention half: HC read, mixer, HC write.
     if (!I.q4e_hc_read_rows(y.hca, st, n, r0)) return false;
     const float* mixed = qrw.mixed + R * e;
+    if (I.df) I.df->capture(l, mixed, n, 0, s);  // the drafter reads some layers' inputs
     const int* pd = qrw.d_args + 2 * g + 1;
     if (y.full) {
         float *qfull = qrw.qfull + R * 2 * qw, *kbuf = qrw.kbuf + R * kvw, *vbuf = qrw.vbuf + R * kvw, *qbuf = qrw.qbuf + R * qw,
@@ -2067,6 +2068,7 @@ bool Gpu::Impl::step_q4e(int32_t token, int pos, bool head) {
 
         // The attention half: HC read, mixer, HC write.
         if (!I.q4e_hc_read(y.hca, qq.st)) return fail();
+        if (I.df) I.df->capture(l, qq.mixed, 1, 0, s);  // the drafter reads some layers' inputs
         if (y.full) {
             if (!I.q4e_attn(l, qq.mixed, qq.out)) return fail();
         } else if (!I.q4e_gdn(l, qq.mixed, qq.out)) {
@@ -2429,6 +2431,7 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wall).count(), what,
                      pos0, qq.cache_hits - h0, qq.cache_lookups - l0, qq.miss_ram - r0, qq.miss_file - f0);
     }
+    if (write_back) I.df_ingest(0, 0, T, pos0);  // a window that is not written back is ingested by commit(n), for the rows it keeps
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2734,6 +2737,7 @@ bool Gpu::q4e_step_rows(const int32_t* tokens, int T, int pos0, bool write_back)
         I.qrw.pos0 = pos0;
         I.qrw.last_T = 1;
         I.qrw.pending = 0;
+        if (I.df && pos0 >= I.df_from) I.df_ingest(0, 0, 1, pos0);  // a failure here only costs the drafter its context
         return true;
     }
     return I.step_q4e_rows(tokens, T, pos0, write_back);
@@ -2748,6 +2752,7 @@ bool Gpu::q4e_commit(int n) {
     }
     if (!I.launch_q4e_commit(n)) return false;
     I.qrw.pending = 0;
+    I.df_ingest(0, 0, n, I.qrw.pos0);  // the accepted rows join the drafter's context, as commit(n) does for the target
     return true;
 }
 
