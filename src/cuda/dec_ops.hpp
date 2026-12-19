@@ -26,9 +26,13 @@ constexpr int kAttnChunk = 256;   // positions per flash-decode chunk (a chunk b
 
 // Full-attention preparation for T rows, one launch: per-head RMS norm, NEOX partial RoPE and the f16 KV write of
 // position *pos0 + t. qfull is [T][n_head][q | gate], kbuf and vbuf [T][n_head_kv * hd], q_out [T][n_head * hd].
+// rope3 (device, [T][3]) overrides the rope position per row with its M-RoPE triple (pair i takes lane i % 3,
+// docs/vision.md §5); rope_shift (host scalar) moves every row's rope position by a constant (the image delta);
+// the KV write stays at *pos0 + t either way. Both null/zero: the plain rope at *pos0 + t, bit for bit.
 void attn_prep(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out,
                __half* kcache, __half* vcache, const int* pos0, int T, int vpitch, double eps, double rope_base,
-               int rope_dim, int n_head, int n_head_kv, int hd, cudaStream_t s, const int* pt = nullptr);
+               int rope_dim, int n_head, int n_head_kv, int hd, cudaStream_t s, const int* pt = nullptr,
+               const int* rope3 = nullptr, int rope_shift = 0);
 
 // Scratch of the split flash-decode: floats needed for up to max_rows rows at max_ctx positions.
 size_t attn_scratch_floats(int max_ctx, int max_rows, int n_head);
@@ -47,7 +51,7 @@ bool attention(const float* q, const __half* kcache, const __half* vcache, const
 // [pos][kv head][8] half. attn_prep_q8 quantises the K and V of positions *pos0 + t; attention_q8 reads them (the combine is shared).
 void attn_prep_q8(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out, int8_t* kq,
                   uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0, int T, double eps, double rope_base, int rope_dim, int n_head,
-                  int n_head_kv, int hd, cudaStream_t s, const int* pt = nullptr);
+                  int n_head_kv, int hd, cudaStream_t s, const int* pt = nullptr, const int* rope3 = nullptr, int rope_shift = 0);
 bool attention_q8(const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, const float* qfull, float* out,
                   float* scratch, const int* pos0, int T, int max_ctx, int n_head, int n_head_kv, int hd, float scale, cudaStream_t s,
                   const int* pt = nullptr);
@@ -57,7 +61,7 @@ bool attention_q8(const float* q, const int8_t* kq, const uint16_t* ks, const in
 // merged output back.
 void attn_prep_q4(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out, int8_t* kq,
                   uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0, int T, double eps, double rope_base, int rope_dim, int n_head,
-                  int n_head_kv, int hd, cudaStream_t s, const int* pt = nullptr);
+                  int n_head_kv, int hd, cudaStream_t s, const int* pt = nullptr, const int* rope3 = nullptr, int rope_shift = 0);
 bool attention_q4(const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, const float* qfull, float* out,
                   float* scratch, const int* pos0, int T, int max_ctx, int n_head, int n_head_kv, int hd, float scale, cudaStream_t s,
                   const int* pt = nullptr);

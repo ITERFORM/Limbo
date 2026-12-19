@@ -188,7 +188,6 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
                         }
                     }
         if (slots > 0 && pages < want_pages) b->n_ctx_ = (pages - want) * 256;   // the context auto kept beside the drafters
-        const uint64_t dfe = with_df ? df_b(std::max(1, slots)) : 0;
         char note[400];
         if (slots == 0) {  // not even the least exact format covers n_ctx: the pool is what fits, with one slot and no MTP block
             const uint64_t rest = budget > others(1) ? budget - others(1) : 0;
@@ -227,7 +226,29 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
                 std::fprintf(stderr, "q4e MTP: the block took %.0f MiB against the %.0f MiB reserved for it\n",
                              double(b->mtp_bytes_) / 1048576.0, double(want) / 1048576.0);
         }
-        if (use_df && !with_df) b->df_note_ = "it did not fit beside the slots (" + vlog::thou(static_cast<long long>(df_b(1) >> 20)) + " MiB with one context)";
+        if (use_df && !with_df) {
+            // The booking above rejected it against the budget made at open, and that budget reserves the window
+            // scratch -- which calibration allocates at boot, not open -- so the booking over-counts what the
+            // drafter needs beside the slots. The policy is every byte above an absolute floor: measure what is
+            // free now and re-admit when the drafter plus the scratch still leave the floor standing; the reserve
+            // and the slack are yielded to it first, and the yield is said out loud.
+            size_t f0 = 0, tb = 0;
+            cudaMemGetInfo(&f0, &tb);
+            const uint64_t free_now = uint64_t(f0);
+            const uint64_t need = df_b(std::max(1, slots)) + rows_only;
+            const uint64_t floor_b = 32ull << 20;  // nothing is allocated after this gate, so the floor is the driver's own breathing room
+            const uint64_t target = 450ull << 20;  // the policy: leave ~450 MiB free by default; under it, use the rest anyway
+            if (need > 0 && free_now > floor_b && free_now - floor_b >= need) {
+                with_df = true;
+                if (free_now < need + target)
+                    std::fprintf(stderr, "dflash: admitted leaving %.0f MiB free -- under the 450 MiB target; raise LIMBO_Q4E_HEADROOM_MB to shrink the expert slab and leave more\n",
+                                 double(free_now - need) / 1048576.0);
+            } else {
+                b->df_note_ = "it did not fit beside the slots (" + vlog::thou(static_cast<long long>(df_b(1) >> 20)) +
+                              " MiB with one context; " + vlog::thou(static_cast<long long>(free_now >> 20)) + " MiB free, " +
+                              vlog::thou(static_cast<long long>(need >> 20)) + " MiB wanted with the window scratch above the floor)";
+            }
+        }
         if (with_df) {
             size_t f0 = 0, f1 = 0, tb = 0;
             cudaMemGetInfo(&f0, &tb);
@@ -247,9 +268,14 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
             }
             cudaMemGetInfo(&f1, &tb);
             b->df_bytes_ = f0 > f1 ? uint64_t(f0 - f1) : 0;
+            // The load's own measurement against the estimate -- the number to raise the gate on when it overshoots.
+            if (const uint64_t est = df_b(std::max(1, slots)); est && b->df_bytes_ > est)
+                std::fprintf(stderr, "dflash: the drafter took %.0f MiB against the %.0f MiB estimated for it\n",
+                             double(b->df_bytes_) / 1048576.0, double(est) / 1048576.0);
         }
         {  // what each format needed, for the -v start-up block
             auto mb = [&](uint64_t v) { return vlog::thou(static_cast<long long>(v >> 20)); };
+            const uint64_t dfe = with_df ? df_b(std::max(1, slots)) : 0;
             std::string w = "kv: budget " + mb(budget) + " MiB (" + mb(have) + " free with the pool made at open, less the " + mb(plan.reserve) + " MiB reserve and a 160 MiB slack); " +
                             "the pool for " + std::to_string(want_pages) + " pages (" + std::to_string(n_ctx) + " positions + a page per slot) plus " + std::to_string(std::max(1, slots)) +
                             " slot(s) with " + std::to_string(ck) + " checkpoint slots each" + (with_mtp ? " and the MTP block" : "") + " needs:";
@@ -649,6 +675,30 @@ void GpuBackend::prefill(const int32_t* tokens, int n, int pos0) {
     if (!gpu_->prefill(tokens, n, pos0, false)) {
         char msg[160];
         std::snprintf(msg, sizeof msg, "GPU prefill of %d tokens at position %d failed (%s)", n, pos0, cudaGetErrorString(cudaGetLastError()));
+        throw std::runtime_error(msg);
+    }
+}
+
+void GpuBackend::prefill_rows(const int32_t* tokens, const RowInfo* rows, int n, int pos0) {
+    spec_.live = false;
+    if (gpu_->is_q4e()) spec_.base = 0;
+    if (spec_.ngram) ng_.cur().put(pos0, tokens, n, false);
+    // The engine takes the projector's row per token (null: a plain vocabulary lookup) and the M-RoPE triple per
+    // row; the tape's pseudo ids stay in the tokens, where the prompt pass maps them to the file's placeholder.
+    std::vector<const float*> embds(size_t(n), nullptr);
+    std::vector<int32_t> rope3(size_t(n) * 3, 0);
+    for (int i = 0; i < n; ++i) {
+        embds[size_t(i)] = rows[i].embd;
+        rope3[size_t(i) * 3] = rows[i].pt;
+        rope3[size_t(i) * 3 + 1] = rows[i].ph;
+        rope3[size_t(i) * 3 + 2] = rows[i].pw;
+    }
+    if (!gpu_->prefill_rows(tokens, embds.data(), rope3.data(), n, pos0)) {
+        // prefill_rows() clears the CUDA error state before returning, so the reason it names is the only one there is.
+        const char* why = gpu_->prefill_reject();
+        char msg[224];
+        std::snprintf(msg, sizeof msg, "GPU prefill_rows of %d tokens at position %d failed (%s)", n, pos0,
+                      why[0] ? why : "unknown reason");
         throw std::runtime_error(msg);
     }
 }

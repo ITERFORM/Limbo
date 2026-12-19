@@ -13,6 +13,7 @@
 #include "limbo/kvpool.hpp"
 #include "limbo/ngram.hpp"
 #include "limbo/serve.hpp"
+#include "limbo/vision.hpp"
 #include "limbo/vocab.hpp"
 #include "limbo/tok.hpp"
 #include "limbo/vlog.hpp"
@@ -784,7 +785,6 @@ int main() {
             {R"({"messages":[{"role":"user","content":"x"}],"tools":"nope"})", "tools"},
             {R"({"messages":[{"role":"user","content":"x"}],"tool_choice":"sometimes"})", "tool_choice"},
             {R"({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":5})", "chat_template_kwargs"},
-            {R"({"messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"x"}}]},{"role":"user","content":"x"}]})", "System message cannot contain images."},
         };
         int good = 0;
         for (const Bad& b : bads) {
@@ -823,6 +823,62 @@ int main() {
         CHECK(fake.n_reset.load() == 1 && fake.n_forward.load() == prompt_n + int(fake.script.size()) && fake.n_bad_pos.load() == 0,
               "completion: one reset, then prompt + generated tokens forwarded at consecutive positions");
         CHECK(svc.tape_size() == size_t(prompt_n) + fake.script.size(), "completion: the tape holds the prompt and everything generated but the end token");
+    }
+
+    // ---- the media policy, at the parse level: this build has no vision, so image parts never reach the template ----
+    // (A system message with an image is no longer a 400: the parts are dropped at ingestion and the
+    // request runs on the text — that is the policy, and running it over the shared fake would pollute
+    // the counters the checks above own, so it is asserted here, directly on media_policy().)
+    {
+        auto one_image_msg = [](const char* url) {
+            Value msgs = Value::array();
+            Value sys = Value::object();
+            sys.set("role", Value::string("system"));
+            Value parts = Value::array();
+            Value img = Value::object();
+            img.set("type", Value::string("image_url"));
+            Value iu = Value::object();
+            iu.set("url", Value::string(url));
+            img.set("image_url", iu);
+            parts.push(img);
+            sys.set("content", parts);
+            msgs.push(sys);
+            return msgs;
+        };
+        auto content_of = [](const Value& v) {
+            if (!v.is_list() || v.list().empty() || !v.list()[0].is_dict()) return std::vector<Value>{};
+            const Value* c = v.list()[0].find("content");
+            return (c && c->is_list()) ? c->list() : std::vector<Value>{};
+        };
+
+        const Value data = one_image_msg("data:image/png;base64,AAAA");
+        std::string note;
+        int dropped = -1;
+        const Value out = limbo::chat::media_policy(data, false, &note, &dropped);
+        CHECK(dropped == 1 && out.is_list() && out.list().size() == 1, "media policy: images_ok false — the image part is dropped");
+        bool marker = false;
+        for (const Value& p : content_of(out))
+            if (p.is_dict() && p.find("text") && p.find("text")->is_string() &&
+                p.find("text")->s().find("1 media part(s) omitted; this build has no vision") != std::string::npos)
+                marker = true;
+        CHECK(marker, "media policy: the drop leaves an honest marker in the message's own parts");
+
+        std::string note2;
+        int dropped2 = -1;
+        const Value out2 = limbo::chat::media_policy(data, true, &note2, &dropped2);
+        bool image_survives = false;
+        for (const Value& p : content_of(out2)) image_survives |= p.is_dict() && p.find("image_url") != nullptr;
+        CHECK(dropped2 == 0 && image_survives && note2.empty(),
+              "media policy: images_ok true — a data-URL part is kept for the template, nothing dropped, no note");
+
+        const Value remote = one_image_msg("https://example.com/x.png");
+        std::string note3;
+        int dropped3 = -1;
+        const Value out3 = limbo::chat::media_policy(remote, true, &note3, &dropped3);
+        bool remote_gone = true;
+        for (const Value& p : content_of(out3)) remote_gone &= !(p.is_dict() && p.find("image_url") != nullptr);
+        CHECK(dropped3 == 1 && remote_gone && note3.find("remote image URL") != std::string::npos,
+              "media policy: images_ok true — a remote URL is still dropped (the server fetches nothing) and the note says why");
     }
 
     // ---- thinking and reasoning_content ----
@@ -1523,6 +1579,95 @@ int main() {
     }
 
     // ---- preserve: the thinking kept, so a new turn continues the tape -- also from a client that drops reasoning_content ----
+    // ---- the root anchor: a short opening still gets its guaranteed checkpoint ----
+    // The plan promises two checkpoints always: the generation prompt of a user turn and the end of the opening.
+    // The root used to demand a full min_piece before it, like a plain boundary, so with a min_piece larger than
+    // the opening it was skipped -- and an edit inside the first user message then found no checkpoint at or
+    // before the divergence and re-read the whole prompt cold. The two guaranteed anchors each need only one
+    // batch on their sides, never the plain floor.
+    {
+        SnapFake sf(int(mv.v.tokens.size()), mv.im_end);
+        sf.chunk = 7;
+        sf.min_piece = 1;   // the backend's batch minimum stays small
+        sf.cut_min = 2000;  // every plain boundary would need 2000 tokens on both sides; the opening is far shorter
+        serve::Config c3 = cfg;
+        c3.checkpoints = 4;
+        c3.checkpoint_gap = 0;  // the backend's own figure: cut_min_tokens()
+        c3.slots = 1;
+        serve::Service s3(sf, tokenizer, *renderer, c3);
+        auto server3 = limbo::http::Server::listen("127.0.0.1", 0, &err, so);
+        CHECK(server3 != nullptr, "rootanchor: a server binds");
+        if (server3) {
+            const int port3 = server3->port();
+            std::atomic<bool> stop3{false};
+            std::thread th3([&] { server3->run([&](const limbo::http::Request& rq, limbo::http::Conn& c) { s3.handle(rq, c); }, stop3); });
+            auto toks = [&](const Value& body) {
+                serve::ChatRequest cr;
+                serve::Prompt p;
+                std::string e;
+                if (!s3.parse_request(body, &cr, &e) || !s3.build_prompt(cr, &p, &e)) {
+                    std::printf("FAIL rootanchor prompt: %s\n", e.c_str());
+                    ++limbo::test::failures();
+                }
+                return p.tokens;
+            };
+            auto ask = [&](const Value& body, const std::string& text) {
+                sf.script = enc(text);
+                sf.gen_from = int(toks(body).size());
+                return request(port3, "POST", "/v1/chat/completions", json_str(body));
+            };
+            auto cached_of = [&](const Resp& r) { return int(at(json(r.body), {"usage", "prompt_tokens_details", "cached_tokens"}).i()); };
+            auto cold_chain = [&](const Value& body) { return SnapFake::chain(toks(body), sf.script); };
+            // The first user message's boundary: the opening, the root's position. The tools block may render
+            // before it under a system role -- the opening is the first boundary that is NOT a system message.
+            const auto user_boundary = [&](const std::vector<int32_t>& t) {
+                static const char kUser[] = "user";
+                for (size_t i = 1; i + 4 < t.size(); ++i)
+                    if (t[i] == mv.im_start) {
+                        bool u = true;
+                        for (int k = 0; k < 4; ++k) u = u && t[size_t(i) + 1 + k] == int32_t(uint8_t(kUser[k]));
+                        if (u) return int(i);
+                    }
+                return 0;
+            };
+            // one cold request carrying a whole conversation: the first user message, its tool call, the tool
+            // result, a second user turn. The head lands on the LAST user boundary; the opening, far behind it,
+            // is the root's -- and shorter than the 2000-token plain floor.
+            Value msgs = Value::array();
+            for (const Value& m : tool_body.find("messages")->list()) msgs.push(m);
+            msgs.push(tool_assistant_msg.clone());
+            Value tool = Value::object();
+            tool.set("role", Value::string("tool"));
+            tool.set("tool_call_id", at(tool_assistant_msg, {"tool_calls", "0", "id"}));
+            tool.set("content", Value::string("sunny, 21 C"));
+            msgs.push(tool);
+            msgs.push(json(R"({"role":"user","content":"And in London?"})"));
+            Value b2 = tool_body.clone();
+            b2.set("messages", msgs);
+            const Resp r1 = ask(b2, "Sure.\n</think>\n\nLondon is sunny too.");
+            const int root_at = user_boundary(toks(b2));
+            CHECK(root_at > 0 && root_at < 2000, "rootanchor: the opening is shorter than the plain floor");
+            // an edit inside the first user message: the prompt diverges right after the opening, before every
+            // checkpoint but the root's
+            Value emsgs = Value::array();
+            {
+                Value first = msgs.list()[0].clone();
+                first.set("content", Value::string("Weather in Rome?"));
+                emsgs.push(first);
+            }
+            for (size_t i = 1; i < msgs.list().size(); ++i) emsgs.push(msgs.list()[i]);
+            Value edited = b2.clone();
+            edited.set("messages", emsgs);
+            const int resets0 = sf.n_reset.load();
+            const Resp r2 = ask(edited, "Ok.\n</think>\n\nDone.");
+            CHECK(cached_of(r2) == root_at && sf.n_restore == 1 && sf.n_reset.load() == resets0,
+                  "rootanchor: an edit in the first user message restores the root checkpoint at the end of the opening instead of a cold read");
+            CHECK(sf.home[0].h == cold_chain(edited) && sf.n_bad_pos.load() == 0, "rootanchor: ... and the state equals a cold read of the edited prompt, positions consecutive");
+            stop3 = true;
+            th3.join();
+        }
+    }
+
     {
         SnapFake sf(int(mv.v.tokens.size()), mv.im_end);
         sf.chunk = 7;
@@ -2221,6 +2366,11 @@ int main() {
             CHECK(props.status == 200 && at(pj, {"total_slots"}).i() == 2 && at(pj, {"default_generation_settings", "n_ctx"}).i() == 4096 && at(pj, {"n_ctx"}).i() == 4096 &&
                       str_at(pj, {"model_alias"}) == "limbo-test" && str_at(pj, {"chat_template"}).size() > 20 && str_at(pj, {"build_info"}).rfind("Limbo", 0) == 0,
                   "/props: n_ctx, total_slots, the model and its template in llama-server's shape");
+            CHECK(at(pj, {"vision"}).is_bool() && !at(pj, {"vision"}).b(),
+                  "/props: vision false without a projector — a client reads this and strips image parts itself");
+            CHECK(at(pj, {"pool", "positions"}).i() == 10240 && at(pj, {"pool", "total_pages"}).i() == 40 && at(pj, {"pool", "page"}).i() == 256 &&
+                      at(pj, {"pool", "free_positions"}).is_int() && at(pj, {"pool", "used_pages"}).is_int() && at(pj, {"pool", "shared_pages"}).is_int(),
+                  "/props: the live pool — positions, free_positions, the page arithmetic — so clients can scale watermarks to what is actually free");
             const Resp sl0 = request(port4, "GET", "/slots");
             const Value sj0 = json(sl0.body);
             CHECK(sl0.status == 200 && sj0.is_list() && sj0.list().size() == 2 && at(sj0, {"1", "id"}).i() == 1 && at(sj0, {"0", "n_past"}).i() == 0 &&
@@ -3097,6 +3247,22 @@ int main() {
         std::vector<float> tie(100, 0.f);
         tie[40] = tie[9] = 1.5f;
         CHECK(serve::Sampler::argmax(tie.data(), 100) == 9, "Sampler::argmax: the lowest id on a tie");
+    }
+
+    // ---- image pieces end on plain text: prefill_piece_len moves a piece boundary off image rows ------------------
+    {
+        std::vector<int32_t> toks = {1, 2, 3, 4, 5, -1, -2, -3, -4, 6, 7, 8, 9};
+        const size_t last = 12;
+        CHECK(limbo::vision::prefill_piece_len(toks, 0, 7, last) == 5, "piece len: ends inside an image run -> backs up to the last plain-text row");
+        CHECK(limbo::vision::prefill_piece_len(toks, 0, 5, last) == 5, "piece len: ends on a plain-text row -> unchanged");
+        CHECK(limbo::vision::prefill_piece_len(toks, 2, 3, last) == 3, "piece len: a plain-ending piece at i > 0 -> unchanged length (the unit is a length, not an end)");
+        CHECK(limbo::vision::prefill_piece_len(toks, 5, 4, last) == 5, "piece len: image run ends exactly at the piece end -> runs forward past it");
+        std::vector<int32_t> t2 = {7, -1, -2, 8, 9};
+        CHECK(limbo::vision::prefill_piece_len(t2, 1, 2, 4) == 3, "piece len: a whole-image piece -> runs forward to the first plain-text row");
+        std::vector<int32_t> t3 = {1, 2, -3, -4};
+        CHECK(limbo::vision::prefill_piece_len(t3, 2, 2, 4) == 0, "piece len: image runs to the prompt's end -> 0, no piece can be formed");
+        std::vector<int32_t> plain = {1, 2, 3, 4, 5, 6, 7, 8};
+        CHECK(limbo::vision::prefill_piece_len(plain, 0, 8, 7) == 8, "piece len: all plain-text -> unchanged");
     }
 
     return limbo::test::finish("serve");

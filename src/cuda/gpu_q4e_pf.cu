@@ -212,6 +212,7 @@ bool Gpu::Impl::ensure_q4e_pf() {
     qpf.st = f(P * pitch);
     qpf.posv = dalloc<int32_t>(P);
     qpf.tok = dalloc<int32_t>(P);
+    qpf.rope3 = dalloc<int32_t>(P * 3);
     qpf.xn = f(F * pitch);
     qpf.lo = f(F * size_t(qq.rank));
     qpf.gate = f(F * pitch);
@@ -623,7 +624,8 @@ void Gpu::prompt_ahead(const int32_t* tokens, int n, int from) {
 
 // The piece tokens[0..n) at positions pos0.., layer-major; the state ends as n single steps leave it. `next` (optional):
 // the piece that follows, whose PLE rows are fetched while this one computes.
-bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_t* next, int next_n, int df_r0) {
+bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_t* next, int next_n, int df_r0,
+                            const float* const* embds, const int32_t* rope3_h) {
     Impl& I = *this;
     const Cfg& cc = c;
     Q4e& qq = q;
@@ -635,14 +637,39 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     const int qn = cc.n_k_head * cc.gdn_head, qkn_w = 2 * qn, vn = cc.n_v_head * cc.gdn_head;
     const float gdn_scale = float(1.0 / std::sqrt(double(cc.gdn_head))), gdn_eps = float(cc.eps / cc.gdn_head);
     const float attn_scale = float(1.0 / std::sqrt(double(cc.hd))), inv_hc = 1.0f / float(hc), eps = float(cc.eps);
-    for (int t = 0; t < n; ++t) qq.tok_hist[size_t(pos0 + t)] = tokens[t];
-    if (cudaMemcpyAsync(qpf.tok, tokens, sizeof(int32_t) * size_t(n), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    // Image pieces: the tape's pseudo ids become the file's image token everywhere the model reads ids -- the
+    // device token buffer that feeds embed_rows (whose output the projector's rows then override), tok_hist, which
+    // the PLE's hash window reads, and `next`, which seeds it past the piece. The HF processor's input_ids carry
+    // the placeholder id at image positions; hashing the pseudo id instead would read different PLE rows.
+    std::vector<int32_t> tok_mapped, next_mapped;
+    const int32_t* tok_src = tokens;
+    const int32_t* next_src = next;
+    if (embds || rope3_h) {
+        const int img_tok = cc.ple_image_token >= 0 ? cc.ple_image_token : 0;
+        tok_mapped.resize(size_t(n));
+        for (int t = 0; t < n; ++t) tok_mapped[size_t(t)] = tokens[t] < 0 ? img_tok : tokens[t];
+        tok_src = tok_mapped.data();
+        if (next && next_n > 0) {
+            next_mapped.resize(size_t(next_n));
+            for (int t = 0; t < next_n; ++t) next_mapped[size_t(t)] = next[t] < 0 ? img_tok : next[t];
+            next_src = next_mapped.data();
+        }
+    }
+    for (int t = 0; t < n; ++t) qq.tok_hist[size_t(pos0 + t)] = tok_src[t];
+    if (cudaMemcpyAsync(qpf.tok, tok_src, sizeof(int32_t) * size_t(n), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
     iota_k<<<(n + 255) / 256, 256, 0, s>>>(qpf.posv, pos0, n);
+    if (rope3_h && cudaMemcpyAsync(qpf.rope3, rope3_h, sizeof(int32_t) * 3 * size_t(n), cudaMemcpyHostToDevice, s) != cudaSuccess)
+        return false;
 
     // the residual stack of every token
     for (int b0 = 0; b0 < n; b0 += kQ4eMb) {
         const int T = std::min(kQ4eMb, n - b0);
         if (!embed_rows(I.embd.type, I.embd.p, qpf.tok + b0, T, qpf.x, e, s)) return false;
+        if (embds)  // the projector's rows replace the vocabulary lookup for the image rows
+            for (int t = 0; t < T; ++t)
+                if (embds[b0 + t] &&
+                    cudaMemcpyAsync(qpf.x + size_t(t) * e, embds[b0 + t], sizeof(float) * size_t(e), cudaMemcpyHostToDevice, s) != cudaSuccess)
+                    return false;
         stack_fill_rows_k<<<dim3(unsigned((pitch + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.st + size_t(b0) * pitch,
                                                                                           qpf.x, hc, e, T);
     }
@@ -708,9 +735,9 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             // the next piece's rows while this one computes: its positions' tokens go into the history first. The
             // buffer is free once the copy above has run (a host wait at that piece's own PLE layer orders it).
             if (next && next_n > 0) {
-                for (int t = 0; t < next_n; ++t) qq.tok_hist[size_t(pos0 + n + t)] = next[t];
+                for (int t = 0; t < next_n; ++t) qq.tok_hist[size_t(pos0 + n + t)] = next_src[t];
                 if (cudaStreamSynchronize(s) != cudaSuccess) return false;
-                q4e_ple_start(next, next_n, pos0 + n, ple_buf ^ 1);
+                q4e_ple_start(next_src, next_n, pos0 + n, ple_buf ^ 1);
             }
         }
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l)), s);
@@ -752,7 +779,7 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                 } else {
                     vsrc = qpf.kbuf;
                 }
-                I.q4e_prep(l, qpf.qfull, qpf.kbuf, vsrc, y.qn, y.kn, qpf.qbuf, pv, T);
+                I.q4e_prep(l, qpf.qfull, qpf.kbuf, vsrc, y.qn, y.kn, qpf.qbuf, pv, T, rope3_h ? qpf.rope3 + 3 * size_t(b0) : nullptr);
                 const bool q8 = I.kv.fmt == KvFormat::Q8;
                 const size_t L = size_t(l);
                 // rows [0, nd) attend every earlier position (the tensor-core kernel); a row with more complete

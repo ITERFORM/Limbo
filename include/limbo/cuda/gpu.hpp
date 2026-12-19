@@ -223,6 +223,20 @@ public:
     // The prompt tokens[0..n), those from `from` on about to be read: what the passes will want that depends on tokens alone
     // (qwen4exp's per-layer embedding rows, off the drive) is fetched on host threads ahead of them.
     void prompt_ahead(const int32_t* tokens, int n, int from);
+
+    // ---- image input (docs/vision.md) ---------------------------------------------------------------------------
+    // prefill() for a prompt whose media rows are resolved: embds[i] (null: an ordinary lookup) is the projector's
+    // row for token i, rope3[i*3..] its M-RoPE triple; both align to `tokens`. qwen4exp only -- other
+    // architectures fall back to prefill() and the rows are ignored (the server gates on supports_image_rows).
+    bool prefill_rows(const int32_t* tokens, const float* const* embds, const int32_t* rope3, int n, int pos0);
+    // Why the last prefill_rows() was refused: every failure path in Gpu::prefill_rows() names itself, because the
+    // server's error log is the only place a refused piece becomes visible -- cudaGetLastError() is cleared by then.
+    const char* prefill_reject() const;
+    // A slot's decode rope position is its cache row plus this (an image prompt's delta: an image consumes
+    // max(nx,ny) positions but nx*ny rows). 0: the two are the same. Set per slot; select_slot swaps it like S.
+    void set_rope_shift(int slot, int v);
+    int ple_image_token() const;  // the <|image_pad|> id the PLE hashes for image rows (-1: the file does not say)
+    int n_embd() const;           // the model's embedding width
     // Whether the batched pass runs its independent work (delta-net alpha/beta/z, the shared expert) on the second
     // stream beside the critical path (default on). Off: one stream, the order of kernels is the same.
     void set_prefill_streams(bool on);

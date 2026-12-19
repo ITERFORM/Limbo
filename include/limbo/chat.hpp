@@ -76,6 +76,12 @@ Value normalize_messages(const Value& messages);
 // the total number of parts dropped.
 Value strip_media(const Value& messages, int* dropped_out = nullptr);
 
+// The capability-aware media policy: with images_ok (the server has an encoder behind image parts), image
+// parts carrying a data: URL are kept for the template to render; image parts with a remote URL, and every
+// video/audio part, are dropped with an honest marker naming the reason. With images_ok false this is
+// strip_media. note receives the marker text when anything was dropped; dropped_out, when set, the count.
+Value media_policy(const Value& messages, bool images_ok, std::string* note, int* dropped_out = nullptr);
+
 // True when the rendered prompt leaves the model inside an open think block (ends in "<think>").
 bool prompt_opens_think(std::string_view prompt);
 

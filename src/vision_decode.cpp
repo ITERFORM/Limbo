@@ -27,7 +27,7 @@
 namespace limbo::vision {
 
 bool decode_data_url(std::string_view url, std::vector<uint8_t>* bytes, std::string* err) {
-    auto bad = [&](const char* m) {
+    auto bad = [&](const std::string& m) {
         *err = m;
         return false;
     };
@@ -52,10 +52,27 @@ bool decode_data_url(std::string_view url, std::vector<uint8_t>* bytes, std::str
     bytes->reserve(b.size() / 4 * 3 + 3);
     uint32_t acc = 0;
     int nbits = 0;
-    for (unsigned char c : b) {
+    for (size_t i = 0; i < b.size(); ++i) {
+        const unsigned char c = b[i];
         if (c == '=' || c == '\n' || c == '\r' || c == ' ') continue;
         const int v = val(c);
-        if (v < 0) return bad("invalid base64 in the data url");
+        if (v < 0) {
+            // Name the offending byte and show its neighbourhood: a data url that
+            // fails here was mangled on the way in (percent-encoding, a wrap, a
+            // quote), and the snippet says which.
+            auto hex2 = [](unsigned x) {
+                static const char* d = "0123456789abcdef";
+                return std::string(1, d[(x >> 4) & 15u]) + d[x & 15u];
+            };
+            const size_t lo = i >= 12 ? i - 12 : 0;
+            std::string near;
+            for (size_t j = lo; j < std::min(b.size(), i + 5); ++j) {
+                const unsigned char k = b[j];
+                near += (k >= 32 && k < 127) ? std::string(1, char(k)) : std::string("\\x") + hex2(k);
+            }
+            return bad("invalid base64 in the data url: byte " + std::to_string(i) + " of " + std::to_string(b.size()) +
+                       " is 0x" + hex2(c) + ", near \"" + near + "\"");
+        }
         acc = (acc << 6) | uint32_t(v);
         nbits += 6;
         if (nbits >= 8) {

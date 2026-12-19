@@ -95,6 +95,14 @@ uint64_t hash_bytes(const uint8_t* p, size_t n, uint64_t seed = 0);
 // An image is n tokens on the tape: ids with the top bit set, a function of (key, row). Text ids are small and non-negative.
 inline bool is_image_token(int32_t t) { return t < 0; }
 int32_t image_token(uint64_t key, int row);
+// The length of a prefill piece over a prompt flattened with image rows. The backend ends a piece with a
+// single decode step, whose rope is the cache row plus the slot's shift: exact only for plain text, so a piece must
+// not end on an image row. tokens[0, last) is the prompt's image ids (the caller has already refused a prompt whose
+// last row is an image), [i, i + n) the piece as planned. The returned length backs the piece up to end on the last
+// plain-text row at or before i + n; a piece that is image all the way runs forward past the image to the first
+// plain-text row after it (then it is longer than a chunk: the window pass streams it either way); 0 when no
+// plain-text row can end a piece at [i, last), which the caller reports rather than guesses.
+size_t prefill_piece_len(const std::vector<int32_t>& tokens, size_t i, size_t n, size_t last);
 // The three M-RoPE positions of row r of an image whose first token is at text position p0 (docs/vision.md §5).
 inline void image_positions(int p0, int nx, int r, int32_t out[3]) {
     out[0] = p0;
@@ -119,8 +127,19 @@ public:
     std::shared_ptr<const std::vector<float>> embeddings(uint64_t key);
     void put_embeddings(uint64_t key, std::shared_ptr<const std::vector<float>> e);
 
+    // ---- the tape's identity registry ----------------------------------------------------------------------------
+    // image_tokens hands out the n pseudo-token ids of one prepared image and remembers what each id means, so a
+    // later pass that sees the id alone (a reused tape prefix, a decode row's neighbour) can recover (key, row,
+    // grid). The ids never leave the registry: they are the tape's way of saying "the r-th row of that image".
+    struct RowMeta {
+        uint64_t key = 0;
+        int row = 0, nx = 0, ny = 0;
+    };
+    std::vector<int32_t> image_tokens(uint64_t key, const Prepared& p);
+    bool meta(int32_t id, RowMeta* m) const;
+
 private:
-    Hparams hp_;
+    const Hparams& hp_;
     Limits lim_;
     size_t cap_prep_, cap_embd_, used_prep_ = 0, used_embd_ = 0;
     struct PEnt {
@@ -129,6 +148,7 @@ private:
     };
     std::list<PEnt> prep_;  // most recent first
     std::unordered_map<uint64_t, std::list<PEnt>::iterator> by_raw_, by_key_;
+    std::unordered_map<int32_t, RowMeta> by_id_;  // pseudo token id -> what the tape's row is
     struct EEnt {
         uint64_t key;
         std::shared_ptr<const std::vector<float>> e;

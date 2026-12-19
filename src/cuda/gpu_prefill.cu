@@ -424,4 +424,58 @@ bool Gpu::prefill(const int32_t* tokens, int n, int pos0, bool head_on_last) {
     return cudaGetLastError() == cudaSuccess;
 }
 
+// ---- image input (docs/vision.md) ----------------------------------------------------------------------------------
+
+bool Gpu::prefill_rows(const int32_t* tokens, const float* const* embds, const int32_t* rope3, int n, int pos0) {
+    Impl& I = *p_;
+    // Every refusal names itself: the server's error log is the only place a refused piece becomes visible, and
+    // cudaGetLastError() is cleared by the time the server reads it.
+    I.pf_reject[0] = 0;
+    auto reject = [&](const char* why) { std::snprintf(I.pf_reject, sizeof I.pf_reject, "%s", why); };
+    if (n < 0 || pos0 < 0 || pos0 + n > I.n_ctx) { reject("the piece does not fit the context range"); return false; }
+    if (n == 0) return true;
+    // A model without the layer-major pass has no rows recipe: the server only sends rows when the file declares
+    // ple.image_token_id and the projector loaded, so this is a caller bug rather than a fallback.
+    if (!I.q4e) { reject("the model has no rows recipe, and prefill() refused the piece"); return prefill(tokens, n, pos0, true); }
+    // The last row takes the single decode step, whose rope is its cache row plus the slot's shift: every row
+    // after an image is plain text, where M-RoPE's three lanes advance together, so the shift is exact. A prompt
+    // that ends inside an image would need that row's triple too -- refuse it rather than compute a wrong rope.
+    // (The server keeps piece ends off image rows; this is the contract's other half.)
+    if (tokens[n - 1] < 0) { reject("the piece ends on an image row, whose rope the decode step cannot take"); return false; }
+    if (!I.pages_for(pos0, pos0 + n)) { reject("the pool has no pages for the piece"); return false; }
+    const int body = n - 1;
+    if (body > 0 && !I.q4e_lend()) { reject("the stage loan failed"); return false; }
+    for (int done = 0; done < body;) {
+        const int T = std::min(Impl::kQ4ePfMax, body - done);
+        const int nn = std::min(Impl::kQ4ePfMax, body - done - T);
+        // the drafter reads the window below the end of the prompt: the rows of this piece at or past df_from, at most its stage
+        const int p0 = pos0 + done;
+        const int r0 = I.df ? std::max({0, I.df_from - p0, T - I.df_stage_rows}) : T;
+        if (!I.prefill_q4e(tokens + done, T, p0, nn >= 64 ? tokens + done + T : nullptr, nn >= 64 ? nn : 0, r0 < T ? r0 : -1,
+                           embds ? embds + done : nullptr, rope3 ? rope3 + 3 * size_t(done) : nullptr))
+            { reject("the layer-major window pass failed"); return false; }
+        if (I.df && r0 < T) I.df_ingest(1, 0, T - r0, p0 + r0);
+        // the MTP block's K/V over the piece: its final residuals and the token after each
+        if (I.q4mtp.ready && !I.q4e_mtp_prompt(I.qpf.st, tokens + done + 1, std::min(T, n - 1 - done), pos0 + done)) { reject("the MTP prompt pass failed"); return false; }
+        done += T;
+    }
+    if (body > 0) I.q4e_rebalance();
+    if (!I.step_q4e(tokens[n - 1], pos0 + n - 1, true)) { reject("the last row's decode step failed"); return false; }
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) { reject(cudaGetErrorString(err)); return false; }
+    return true;
+}
+
+const char* Gpu::prefill_reject() const { return p_->pf_reject; }
+
+void Gpu::set_rope_shift(int slot, int v) {
+    Impl& I = *p_;
+    if (slot < 0 || slot >= int(I.st.slots.size())) return;
+    I.st.slots[size_t(slot)].rope_shift = v;
+    if (I.st.cur == slot) I.rope_shift_ = v;
+}
+
+int Gpu::ple_image_token() const { return p_->c.ple_image_token; }
+int Gpu::n_embd() const { return p_->c.n_embd; }
+
 }  // namespace limbo::cuda

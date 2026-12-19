@@ -215,6 +215,7 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
     c.qkv_w = 2 * c.n_k_head * c.gdn_head + c.n_v_head * c.gdn_head;
     c.eps = geo.rms_eps > 0 ? geo.rms_eps : 1e-6;
     c.rope_base = geo.rope_base > 0 ? geo.rope_base : 1e7;
+    c.ple_image_token = geo.ple_image_token;  // the <|image_pad|> id the PLE hashes for image rows (-1: the file does not say)
     I.n_ctx = n_ctx;
     const bool dense = geo.arch == "qwen35";
     // The context cap: the value the caller passed (the server's --max-ctx), else LIMBO_MAX_CTX, else 262144 -- what the

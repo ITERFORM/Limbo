@@ -318,6 +318,8 @@ bool Gpu::Impl::select(int h) {
     std::swap(I.q.phist, b.phist);
     a.df_from = I.df_from;  // where each conversation's drafter context begins, not the last prompt's
     I.df_from = b.df_from;
+    a.rope_shift = I.rope_shift_;  // an image prompt's decode-rope delta travels with its slot like df_from does
+    I.rope_shift_ = b.rope_shift;
     a.tok_hist.swap(I.q.tok_hist);
     I.q.tok_hist.swap(b.tok_hist);
     for (int v = 0; v < 2; ++v) {

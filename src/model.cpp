@@ -210,6 +210,13 @@ bool Model::build(std::string* err) {
     geo_.head_dim = meta_int(primary, a, "attention.key_length", 0);
     geo_.rope_dim = meta_int(primary, a, "rope.dimension_count", 0);
     geo_.rope_base = meta_float(primary, a, "rope.freq_base", 0);
+    if (const gguf::Value* sec = primary.find(std::string(a) + ".rope.dimension_sections")) {
+        if (sec->type == gguf::VType::ARRAY && sec->elem == gguf::VType::I32 && sec->count >= 3 && sec->raw) {
+            const int32_t* s = reinterpret_cast<const int32_t*>(sec->raw);
+            for (uint64_t i = 0; i < sec->count; ++i) geo_.rope_sections.push_back(int(s[i]));
+        }
+    }
+    geo_.ple_image_token = meta_int(primary, a, "ple.image_token_id", -1);
     geo_.rms_eps = meta_float(primary, a, "attention.layer_norm_rms_epsilon", 0);
     geo_.n_expert = meta_int(primary, a, "expert_count", 0);
     geo_.n_expert_used = meta_int(primary, a, "expert_used_count", 0);

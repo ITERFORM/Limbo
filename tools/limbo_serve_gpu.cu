@@ -6,6 +6,12 @@
 //                   [--max-tokens N] [--temperature T] [--top-k K] [--top-p P] [--min-p P]
 //                   [--log-prompts] [--quiet] [-v | -vv] [--min-free-gb G] [--kv auto|f16|q8|q4] [--prefill-planes 2]
 //                   [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K] [--draft-model DIR|FILE] [--slots|-np|--parallel auto|N] [--checkpoints max(8,2*slots)] [--vram-reserve-mib 256]
+//                   [--mmproj FILE] [--vision-max-tokens N] [--vision-threads N]
+// --mmproj FILE (a qwen3vl_merger projector GGUF, docs/vision.md) turns image input on: data-URL image parts
+// survive ingestion, the tower projects them on the host, and their rows enter the prompt with M-RoPE triples.
+// Remote image URLs, video and audio parts are still stripped with a marker. --vision-max-tokens caps the
+// image token budget per image (32 x 32 px each, default 128); --vision-threads the host threads the tower
+// runs under (0: the machine's). Image parts are kept only when the model file declares ple.image_token_id.
 //
 // One K/V pool (docs/paged-kv.md) holds every slot's cache: --ctx positions in all, like llama.cpp's -kvu. --slots auto|N (default auto: as many as fit, up to 8;
 // --sessions is an alias) makes N conversations that share it and are answered at once (their decode steps run as one

@@ -40,6 +40,8 @@ struct Geometry {
     int head_dim = 0;        // attention.key_length
     int rope_dim = 0;        // rope.dimension_count
     double rope_base = 0;
+    std::vector<int> rope_sections;  // rope.dimension_sections when the file declares them: the M-RoPE lane
+                                     // counts in pairs (docs/vision.md §5); empty: plain rope, one position
     double rms_eps = 0;
     int n_expert = 0;
     int n_expert_used = 0;
@@ -86,6 +88,7 @@ struct Geometry {
     // window, and the per-position multipliers and per-head row ranges of the hash.
     int ple_ngram = 0, ple_heads_per_ngram = 0, ple_conv_kernel = 0;
     int64_t ple_eos = -1;
+    int ple_image_token = -1;  // ple.image_token_id: the <|image_pad|> placeholder the PLE hashes for image rows
     std::vector<uint64_t> ple_multipliers, ple_head_offsets, ple_head_vocab;
     double expert_weights_scale = 0;   // 0 = unset (no scaling)
     // expert_gating_func: how the router turns logits into expert weights -- 1 softmax (the qwen family),

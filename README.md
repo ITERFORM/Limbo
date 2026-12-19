@@ -38,12 +38,17 @@ context into agent execution, **Limbo** executes the models underneath. Independ
 |---|---|---|
 | `qwen35moe` | Qwen3.6-35B-A3B, Qwen3.8-27B-MoE | graph decode, batched int8 prefill, MTP, DFlash2, verify windows |
 | `qwen35` | Qwen3.8-27B, Signal-3.8-27B | int8 decode and verify windows, pipelined int8 prefill, MTP, DFlash2 |
-| `qwen4exp` | Qwen3.8-Flash-Next, Qwen4-35B-A3B | experts across VRAM, pinned RAM and the drive with a CPU lane, layer-major prompt pass, sparse attention |
+| `qwen4exp` | Qwen3.8-Flash-Next, Qwen4-35B-A3B | experts across VRAM, pinned RAM and the drive with a CPU lane, layer-major prompt pass, sparse attention, image input |
 | `inkling2_loop` | Inkling-2-Mini, Verre-26B-A3B | the whole token on the device, DSpark drafts, host experts when the file exceeds the card |
 | `gemma4` | Gemma 4 (tokenizer and test model) | CPU only |
 
 Every architecture also has a CPU reference. These are architecture-specific paths, not a claim that every model works
 on every device.
+
+The qwen4exp files also take image input: `--mmproj` opens a qwen3vl_merger projector at boot, data-URL image parts
+are projected on the host into PLE pseudo-token rows with M-RoPE positions, and `/props` reports whether this boot
+decodes them (`docs/vision.md`). The file must declare `ple.image_token_id`; without the projector every media part
+is stripped with a marker, as before. The Cyber-Frost splice runs vision in production today.
 
 ---
 
@@ -374,6 +379,9 @@ Correctness gates establish agreement within explicitly defined comparisons. The
 | `--checkpoints N` | `max(8, 2 x slots)` | recurrent-state snapshots |
 | `--min-free-gb G` | weights + 1 GiB | minimum free GPU memory |
 | `--vram-reserve-mib M` | `256` | memory left free for the desktop |
+| `--mmproj FILE` | off | vision projector (a qwen3vl_merger GGUF): opens at boot; image parts are kept only when the model declares `ple.image_token_id` and the projection width matches (`docs/vision.md`) |
+| `--vision-max-tokens N` | `128` | image token cap per image (each token covers 32 x 32 px) |
+| `--vision-threads N` | `0` | host threads the projector's CPU tower runs under (0: the machine's) |
 | `--threads N` | `6` | CPU threads |
 | `--temperature`, `--top-k`, `--top-p`, `--min-p` | the model file's, else 1.0, off, 1.0, 0 | sampling for requests that set none |
 | `--api-key KEY` | off | bearer authentication |
