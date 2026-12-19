@@ -243,7 +243,9 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
     const int chunks = n_out / (8 * RPW);
     for (int item = blockIdx.x; item < chunks * n_sel; item += gridDim.x) {
         const int slot = item / chunks, chunk = item - slot * chunks;
-        const uint64_t eoff = static_cast<uint64_t>(ids[slot]) * expert_bytes;
+        const int sid = ids[slot];
+        if (sid < 0) continue;
+        const uint64_t eoff = static_cast<uint64_t>(sid) * expert_bytes;
         const int row0 = (chunk * 8 + warp) * RPW;
         const int want = slots_per_row > 0 ? slot / slots_per_row : 0;
         if (want != xrow) {
@@ -307,7 +309,9 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
     const int chunks = n_out / (8 * RPW);
     for (int item = blockIdx.x; item < chunks * n_sel; item += gridDim.x) {
         const int slot = item / chunks, chunk = item - slot * chunks;
-        const uint8_t* wbase = Wd + static_cast<uint64_t>(ids[slot]) * expert_bytes;
+        const int sid = ids[slot];
+        if (sid < 0) continue;
+        const uint8_t* wbase = Wd + static_cast<uint64_t>(sid) * expert_bytes;
         const float* hx = h + static_cast<int64_t>(slot) * 512;
         float4 xr[NSB][2];
 #pragma unroll

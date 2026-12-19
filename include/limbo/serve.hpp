@@ -248,6 +248,7 @@ struct SamplerParams {
     int top_k = 0;             // 0 = off
     double top_p = 1.0;
     double min_p = 0.0;
+    double presence_penalty = 0.0;  // subtracted from logits of previously generated tokens
     bool has_seed = false;
     uint64_t seed = 0;
 };
@@ -272,6 +273,11 @@ private:
     double uniform();  // [0, 1)
     std::vector<int32_t> idx_;
     std::vector<double> part_;  // vocab::mass of the row being sampled, by block
+    std::vector<uint8_t> seen_;
+    std::vector<int32_t> seen_ids_;
+    std::vector<float> penalized_;
+    const float* apply_penalties(const float* lg, int n);
+    void observe(int32_t tok, int n);
     // The id where the running softmax weight passes u, `skip` (of weight wskip) left out.
     int32_t draw(const float* logits, int n, float lmax, double u, int skip, double wskip, int32_t fallback);
     // top_k / top_p / min_p: idx_[0..kept) the ids that stay, in the order of their logits; *total their weight (each
