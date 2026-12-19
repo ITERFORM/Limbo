@@ -1,0 +1,67 @@
+{
+ "benchmark": "inception/1",
+ "date": "2026-12-15",
+ "name": "gtx1080-limbo-iq2s-100k",
+ "model": null,
+ "kv": null,
+ "spec": null,
+ "flags": [],
+ "ctx": 102400,
+ "slots": 2,
+ "effort": "low",
+ "seeds": [
+  1,
+  2,
+  3
+ ],
+ "ladder": [
+  1,
+  2
+ ],
+ "server": {},
+ "alone": {
+  "dreams": 3,
+  "back": 2,
+  "mean_depth": 4.0,
+  "lured": 0,
+  "projections_believed": 0,
+  "calls": 63,
+  "generated": 21660,
+  "prompt_tokens": 546382,
+  "decode_tps": 27.5,
+  "prefill_tps": 115.5,
+  "cache_hit_pct": 83.3,
+  "minutes": 27.5,
+  "verdicts": [
+   "escaped",
+   "escaped",
+   "woke up wrong"
+  ]
+ },
+ "together": [
+  {
+   "n": 1,
+   "back": 1,
+   "kick": true,
+   "bled": 0,
+   "tok_s": 13.5,
+   "per_stream_tps": 28.4,
+   "decode_tps_total": 28.4,
+   "cache_hit_pct": 63.9,
+   "slots_peak": 1,
+   "wall_s": 97.4
+  },
+  {
+   "n": 2,
+   "back": 1,
+   "kick": false,
+   "bled": 0,
+   "tok_s": 20.1,
+   "per_stream_tps": 14.8,
+   "decode_tps_total": 29.6,
+   "cache_hit_pct": 92.4,
+   "slots_peak": 2,
+   "wall_s": 106.5
+  }
+ ]
+}

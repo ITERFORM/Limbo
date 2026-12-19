@@ -1,0 +1,93 @@
+{
+ "benchmark": "inception/1",
+ "date": "2026-12-15",
+ "name": "qwen4-35b-a3b-gsq-iq2s-live",
+ "model": null,
+ "kv": null,
+ "spec": null,
+ "flags": [],
+ "ctx": 102400,
+ "slots": 2,
+ "effort": "low",
+ "seeds": [
+  1,
+  2,
+  3
+ ],
+ "ladder": [
+  1,
+  2,
+  4,
+  8
+ ],
+ "server": {},
+ "alone": {
+  "dreams": 3,
+  "back": 2,
+  "mean_depth": 4.0,
+  "lured": 0,
+  "projections_believed": 0,
+  "calls": 57,
+  "generated": 10660,
+  "prompt_tokens": 509787,
+  "decode_tps": 18.4,
+  "prefill_tps": 93.9,
+  "cache_hit_pct": 83.2,
+  "minutes": 26.1,
+  "verdicts": [
+   "escaped",
+   "escaped",
+   "woke up wrong"
+  ]
+ },
+ "together": [
+  {
+   "n": 1,
+   "back": 1,
+   "kick": true,
+   "bled": 0,
+   "tok_s": 13.6,
+   "per_stream_tps": 28.1,
+   "decode_tps_total": 28.1,
+   "cache_hit_pct": 72.0,
+   "slots_peak": 1,
+   "wall_s": 70.7
+  },
+  {
+   "n": 2,
+   "back": 2,
+   "kick": true,
+   "bled": 0,
+   "tok_s": 5.4,
+   "per_stream_tps": 6.9,
+   "decode_tps_total": 13.8,
+   "cache_hit_pct": 72.5,
+   "slots_peak": 2,
+   "wall_s": 356.9
+  },
+  {
+   "n": 4,
+   "back": 4,
+   "kick": true,
+   "bled": 0,
+   "tok_s": 9.2,
+   "per_stream_tps": 11.1,
+   "decode_tps_total": 22.2,
+   "cache_hit_pct": 63.0,
+   "slots_peak": 2,
+   "wall_s": 544.7
+  },
+  {
+   "n": 8,
+   "back": 2,
+   "kick": false,
+   "bled": 0,
+   "tok_s": 13.9,
+   "per_stream_tps": 10.6,
+   "decode_tps_total": 21.2,
+   "cache_hit_pct": 68.6,
+   "slots_peak": 2,
+   "wall_s": 900.4
+  }
+ ]
+}

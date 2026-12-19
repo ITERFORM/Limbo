@@ -1345,6 +1345,19 @@ int main() {
         bool all17 = true;
         for (int i = 0; i < 50; ++i) all17 = all17 && sk.sample(lg.data(), n) == 17;
         CHECK(all17, "sampler: top_k 1 is greedy");
+        {
+            std::vector<float> plg = { 10.f, 9.f, 0.f };
+            serve::SamplerParams pp;
+            pp.temperature = 0;
+            pp.presence_penalty = 2.0;
+            serve::Sampler sp(pp, 1);
+            CHECK(sp.sample(plg.data(), 3) == 0, "sampler: presence_penalty first draw takes argmax");
+            CHECK(sp.sample(plg.data(), 3) == 1, "sampler: presence_penalty penalizes previously generated token");
+            bool kept = false;
+            serve::Sampler sp2(pp, 1);
+            CHECK(sp2.sample_draft(plg.data(), 3, 0, &kept) == 0 && kept, "sampler: presence_penalty draft keeps first");
+            CHECK(sp2.sample_draft(plg.data(), 3, 0, &kept) == 1 && !kept, "sampler: presence_penalty draft rejects penalized repeat");
+        }
         serve::SamplerParams tp;
         tp.temperature = 1.0;
         tp.top_p = 0.01;
