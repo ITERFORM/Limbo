@@ -208,7 +208,7 @@ bool decode_prep(int f, const Map& m, DevPlanes& c, DevPlanes& p, const int* dpt
         else
             (f == 1 ? dec::attn_prep_q8 : dec::attn_prep_q4)(dqf.p, dkb.p, dvb.p, dqn.p, dkn.p, qo, static_cast<int8_t*>(d.k), static_cast<uint16_t*>(d.ks),
                                                                static_cast<int8_t*>(d.v), static_cast<uint16_t*>(d.vs), dpos.p, T, 1e-6, 1e7, ROPE, NH, NKV, HD,
-                                                               nullptr, pt);
+                                                               nullptr, pt, nullptr, 0);   // a call through the ternary's pointer takes every argument: defaults do not apply
     }
     cudaDeviceSynchronize();
     c.download(hc);

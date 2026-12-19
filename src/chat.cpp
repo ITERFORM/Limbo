@@ -153,6 +153,96 @@ Value strip_media(const Value& messages, int* dropped_out) {
     return changed ? out : messages;
 }
 
+Value media_policy(const Value& messages, bool images_ok, std::string* note, int* dropped_out) {
+    if (dropped_out) *dropped_out = 0;
+    if (!images_ok) return strip_media(messages, dropped_out);
+    if (!messages.is_list()) return messages;
+    // An image part is kept only with a data: URL: the server decodes what it is handed, it fetches nothing.
+    auto data_url = [](const Value& p) -> std::string {
+        const Value* iu = p.find("image_url");
+        if (iu && iu->is_dict())
+            if (const Value* u = iu->find("url"))
+                if (u->is_string()) return u->s();
+        if (const Value* im = p.find("image"))
+            if (im->is_string()) return im->s();
+        return {};
+    };
+    auto is_image_part = [](const Value& p) {
+        if (!p.is_dict()) return false;
+        if (p.find("image") || p.find("image_url")) return true;
+        const Value* ty = p.find("type");
+        return ty && ty->is_string() && (ty->s() == "image" || ty->s() == "image_url");
+    };
+    auto is_text_part = [](const Value& p) {
+        if (!p.is_dict()) return false;
+        if (p.find("image") || p.find("image_url") || p.find("video") || p.find("video_url") || p.find("audio")) return false;
+        const Value* ty = p.find("type");
+        if (ty && ty->is_string()) return ty->s() == "text";
+        return p.find("text") != nullptr;
+    };
+    Value out = Value::array();
+    bool changed = false;
+    int g_remote = 0, g_video = 0, g_audio = 0;  // across the whole conversation, for the log note
+    for (const Value& m : messages.list()) {
+        const Value* c = m.is_dict() ? m.find("content") : nullptr;
+        if (!c || !c->is_list()) {
+            out.push(m);
+            continue;
+        }
+        int dropped = 0;
+        int n_remote = 0, n_video = 0, n_audio = 0;  // this message, for its marker
+        Value parts = Value::array();
+        for (const Value& p : c->list()) {
+            if (is_text_part(p)) {
+                parts.push(p);
+                continue;
+            }
+            const Value* ty = p.is_dict() ? p.find("type") : nullptr;
+            const std::string type = ty && ty->is_string() ? ty->s() : std::string();
+            if (is_image_part(p)) {
+                const std::string url = data_url(p);
+                if (url.rfind("data:", 0) == 0) {
+                    parts.push(p);
+                    continue;
+                }
+                ++n_remote;
+                ++g_remote;
+            } else if (p.is_dict() && (p.find("video") || p.find("video_url") || type == "video" || type == "video_url")) {
+                ++n_video;
+                ++g_video;
+            } else {
+                ++n_audio;  // audio, audio_url, or an unrecognisable media-ish part: dropped with the audio note
+                ++g_audio;
+            }
+            ++dropped;
+        }
+        if (!dropped) {
+            out.push(m);
+            continue;
+        }
+        changed = true;
+        if (dropped_out) *dropped_out += dropped;
+        std::string why;
+        if (n_remote) why += (why.empty() ? "" : "; ") + std::to_string(n_remote) + " remote image URL(s) (the server fetches nothing)";
+        if (n_video) why += (why.empty() ? "" : "; ") + std::to_string(n_video) + " video part(s) (frame sampling is not wired; send frames as image parts)";
+        if (n_audio) why += (why.empty() ? "" : "; ") + std::to_string(n_audio) + " audio part(s) (this model has no audio encoder)";
+        Value marker = Value::object();
+        marker.set("type", Value::string("text"));
+        marker.set("text", Value::string("[limbo: " + std::to_string(dropped) + " media part(s) omitted: " + why + "]"));
+        parts.push(marker);
+        Value nm = Value::object();
+        for (const auto& kv : m.dict()) nm.set(kv.first, kv.second);
+        nm.set("content", parts);
+        out.push(nm);
+    }
+    if (note && changed) {
+        if (g_remote) *note += std::to_string(g_remote) + " remote image URL(s); ";
+        if (g_video) *note += std::to_string(g_video) + " video part(s); ";
+        if (g_audio) *note += std::to_string(g_audio) + " audio part(s)";
+    }
+    return changed ? out : messages;
+}
+
 bool prompt_opens_think(std::string_view p) {
     while (!p.empty() && (p.back() == ' ' || p.back() == '\n' || p.back() == '\t' || p.back() == '\r')) p.remove_suffix(1);
     constexpr std::string_view tag = "<think>";

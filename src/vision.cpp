@@ -42,6 +42,23 @@ int32_t image_token(uint64_t key, int row) {
     return v == 0xFFFFFFFFu ? int32_t(0xFFFFFFFEu) : int32_t(v);  // -1 is the server's "none"
 }
 
+size_t prefill_piece_len(const std::vector<int32_t>& tokens, size_t i, size_t n, size_t last) {
+    if (n == 0) return 0;
+    size_t e = i + n;
+    if (e > 0 && e <= last && is_image_token(tokens[e - 1])) {
+        // The piece ends on an image row: back it up to the last plain-text row before the image.
+        while (e > i && is_image_token(tokens[e - 1])) --e;
+        if (e == i) {
+            // The piece was image from its start: it must run past the image to the first plain-text row after it.
+            for (size_t k = e; k < last; ++k)
+                if (!is_image_token(tokens[k])) return k + 1 - i;
+            return 0;  // image to the prompt's end: no piece can be formed at [i, last)
+        }
+        return e - i;
+    }
+    return n;
+}
+
 // ---- the projector file ----------------------------------------------------------------------------------------
 
 std::unique_ptr<Projector> Projector::open(const std::string& path, std::string* err) {
@@ -311,6 +328,24 @@ void Store::put_embeddings(uint64_t key, std::shared_ptr<const std::vector<float
         by_ekey_.erase(b.key);
         embd_.pop_back();
     }
+}
+
+std::vector<int32_t> Store::image_tokens(uint64_t key, const Prepared& p) {
+    std::vector<int32_t> out;
+    out.reserve(size_t(p.n_tokens()));
+    for (int r = 0; r < p.n_tokens(); ++r) {
+        const int32_t id = image_token(key, r);
+        by_id_[id] = RowMeta{key, r, p.nx, p.ny};
+        out.push_back(id);
+    }
+    return out;
+}
+
+bool Store::meta(int32_t id, RowMeta* m) const {
+    const auto it = by_id_.find(id);
+    if (it == by_id_.end()) return false;
+    if (m) *m = it->second;
+    return true;
 }
 
 }  // namespace limbo::vision

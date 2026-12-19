@@ -85,6 +85,7 @@ struct Cfg {
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_ff_shexp = 0;
     int n_ff = 0;  // the dense FFN width (qwen35); n_expert == 0 means every layer's FFN is dense
     int n_k_head = 0, n_v_head = 0, gdn_head = 0, conv_k = 0, qkv_w = 0, dt_rank = 0;
+    int ple_image_token = -1;  // ple.image_token_id: what the PLE hashes for an image row (the <|image_pad|> id)
     double eps = 1e-6, rope_base = 1e7;
 };
 
@@ -141,6 +142,7 @@ struct Gpu::Impl {
     } pf;
     bool pf_able = false;
     int pf_planes = 3, pf_chunk = 1024;  // the exact mode by default (PLAN.md 3.3: nothing lossy unless asked)
+    char pf_reject[96] = {};  // why the last prefill_rows() was refused ("" when it ran, or was never called)
     bool pf_overlap = true;              // independent work on stream2 (set_prefill_streams)
 
     // ---- shared: traces, profiles, accounting -------------------------------------------------------------
@@ -475,7 +477,7 @@ struct Gpu::Impl {
               *gated = nullptr, *rlog = nullptr, *wts = nullptr, *h = nullptr, *dn = nullptr, *gs = nullptr, *us = nullptr,
               *hs = nullptr, *shared = nullptr, *sg = nullptr, *xs = nullptr, *xsum = nullptr;
         float *aml = nullptr, *kwin = nullptr, *vwin = nullptr;   // a Q8 pool's dense rows: f16 windows of it and the running (max, sum)
-        int32_t *posv = nullptr, *tok = nullptr, *ids = nullptr;
+        int32_t *posv = nullptr, *tok = nullptr, *ids = nullptr, *rope3 = nullptr;  // rope3: [kQ4ePfMax][3] M-RoPE positions
         int8_t* xq = nullptr;
         const uint8_t** eptr_d[2] = {nullptr, nullptr};  // expert -> blob, device
         const uint8_t** eptr_h[2] = {nullptr, nullptr};  // pinned
@@ -541,7 +543,8 @@ struct Gpu::Impl {
     bool q4e_hc_read_pf(const Layer::Hc& m, const float* st, int T);
     bool q4e_stage_layer(int l, int b);
     bool q4e_moe_pf(int l, int T, int b);
-    bool prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_t* next, int next_n, int df_r0 = -1);
+    bool prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_t* next, int next_n, int df_r0 = -1,
+                     const float* const* embds = nullptr, const int32_t* rope3_h = nullptr);
     void q4e_ple_start(const int32_t* tokens, int n, int pos0, int buf);
     bool ensure_qsa();
     // The indexer for T rows of `mixed` (rows `x_stride` apart) at positions pos0 (host) / pos_dev; when any row has more
@@ -564,7 +567,7 @@ struct Gpu::Impl {
     // A full-attention layer's K/V write and dense attention over the pool's format (f16, or Q8: int8 rows, a half scale a
     // block of 32; Strata's 128K layout).
     void q4e_prep(int l, const float* qfull, const float* kbuf, const float* vsrc, const float* qn, const float* kn, float* qbuf,
-                  const int* pos_dev, int T);
+                  const int* pos_dev, int T, const int* rope3 = nullptr);
     bool q4e_attend(int l, const float* qbuf, const float* qfull, float* attn, float* scr, const int* pos_dev, int T);
     void q4e_done(int idx);
     void q4e_abort();
@@ -764,7 +767,8 @@ struct Gpu::Impl {
     // The DFlash2 drafter (gpu_dflash.cu): fed by every pass that reads positions (the layer inputs it needs are captured inside the
     // pass, ingest() turns the accepted rows into its context K/V), asked for a block by decode_spec.
     std::unique_ptr<Dflash> df;
-    int df_from = 0;  // prefill: positions below it are not ingested (the drafter's window never reaches them)
+    int df_from = 0;   // prefill: positions below it are not ingested (the drafter's window never reaches them)
+    int32_t rope_shift_ = 0;  // the live slot's decode rope shift (an image prompt's delta); Impl::Slot::rope_shift is its home
     int df_stage_rows = 0;
     bool df_ingest(int stage, int r0, int n, int pos0);
 
@@ -794,6 +798,7 @@ struct Gpu::Impl {
         int rwarm[40] = {};
         int32_t* d_pt = nullptr;  // the device page table: n_chunks + 1 entries, -1 = none
         int df_from = 0;          // the live value is Impl::df_from
+        int32_t rope_shift = 0;   // the live value is Impl::rope_shift_: a slot's decode rope sits this far below its rows
         void* blob = nullptr;     // the cudaMalloc behind an extra slot's state (null for slot 0: `owned` holds it)
         uint64_t bytes = 0;
     };

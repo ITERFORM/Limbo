@@ -18,8 +18,10 @@
 #include <deque>
 #include <optional>
 #include <random>
+#include <thread>
 
 #include "limbo/gguf.hpp"
+#include "limbo/vision.hpp"
 #include "limbo/vlog.hpp"
 #include "limbo/vocab.hpp"
 
@@ -396,6 +398,33 @@ Service::Service(Backend& backend, const tok::Tokenizer& tok, const chat::Render
     // The tape: checkpoints need a backend that can snapshot, and a model that marks its messages.
     boundary_tok_ = v.id("<|im_start|>");
     tok_.encode("system", system_toks_, tok::Options{});
+
+    // Vision (--mmproj, docs/vision.md): the projector and its LRU. Image parts survive ingestion only when the
+    // backend takes image rows (the file declares ple.image_token_id), the projector opened, and the template's
+    // placeholder is in the vocabulary -- otherwise every media part is stripped with an honest marker.
+    if (!cfg_.mmproj.empty()) {
+        std::string verr;
+        pj_ = vision::Projector::open(cfg_.mmproj, &verr);
+        if (!pj_) {
+            std::fprintf(stderr, "serve: --mmproj %s did not open: %s -- image parts will be stripped\n", cfg_.mmproj.c_str(),
+                         verr.c_str());
+        } else if (be_.n_embd() > 0 && pj_->hp().out_dim != be_.n_embd()) {
+            // The rows below stride the projection by the model's width: a projector that ends in another width
+            // cannot feed them. Refuse it here, with the two numbers, instead of per request.
+            std::fprintf(stderr, "serve: --mmproj %s projects to %d floats a token, the model wants %d -- image parts will be stripped\n",
+                         cfg_.mmproj.c_str(), pj_->hp().out_dim, be_.n_embd());
+            pj_.reset();
+        } else {
+            vstore_ = std::make_unique<vision::Store>(pj_->hp(), vision::Limits{});
+            vstore_->set_max_tokens(std::max(8, cfg_.vision_max_tokens));
+            image_pad_id_ = v.id("<|image_pad|>");
+            vision_ready_ = be_.supports_image_rows() && image_pad_id_ >= 0;
+            vline("vision",
+                  vlog::fmt("%s: projector open (%.0f MiB), cap %d image tokens, placeholder id %d -- %s", cfg_.mmproj.c_str(),
+                            double(pj_->weight_bytes()) / 1048576.0, cfg_.vision_max_tokens, image_pad_id_,
+                            vision_ready_ ? "image parts are kept" : "backend has no rows recipe or the template lacks <|image_pad|>: parts are stripped"));
+        }
+    }
 
     // Slots first (a second conversation kept whole is the point), then checkpoint slots; both leave the
     // reserve free for the desktop. The numbers go in the note so the decision can be read back.
@@ -794,9 +823,17 @@ static std::string error_json(const std::string& msg, const char* type) {
 }
 
 // GET /props: what Ariadne's endpoint probe reads (n_ctx, total_slots, the template) in llama-server's shape.
+// Two additive keys beyond llama-server's, which old clients simply ignore:
+//   "vision"  — whether this server takes image parts (projector open, rows recipe, placeholder present).
+//               A client that reads it strips image parts itself instead of shipping megabytes of base64
+//               for media_policy to drop.
+//   "pool"    — the live shared K/V pool: positions it holds for ALL slots and ALL clients, and how
+//               many are free. A client with several conversations on one server scales its rebase and
+//               prewarm watermarks to the positions it can actually still use (docs/paged-kv.md).
 void Service::handle_props(http::Conn& conn) {
     int n_ctx = be_.n_ctx();
-    if (const Backend::Pool pl = be_.pool(); pl.positions > 0) n_ctx = n_ctx > 0 ? std::min(n_ctx, pl.positions) : pl.positions;
+    const Backend::Pool pl = be_.pool();
+    if (pl.positions > 0) n_ctx = n_ctx > 0 ? std::min(n_ctx, pl.positions) : pl.positions;
     Value gen = Value::object();
     gen.set("id", Value::integer(0));
     gen.set("n_ctx", Value::integer(n_ctx));
@@ -809,6 +846,17 @@ void Service::handle_props(http::Conn& conn) {
     v.set("chat_template", Value::string(tpl_.source()));
     v.set("build_info", Value::string("Limbo"));
     v.set("is_sleeping", Value::boolean(false));
+    v.set("vision", Value::boolean(vision_ready_));
+    if (pl.positions > 0) {
+        Value p = Value::object();
+        p.set("positions", Value::integer(pl.positions));
+        p.set("free_positions", Value::integer(pl.free_positions));
+        p.set("total_pages", Value::integer(pl.total_pages));
+        p.set("used_pages", Value::integer(pl.used_pages));
+        p.set("shared_pages", Value::integer(pl.shared_pages));
+        p.set("page", Value::integer(pl.page));
+        v.set("pool", p);
+    }
     conn.respond(200, "application/json", jinja::json_compact(v));
 }
 
@@ -899,14 +947,16 @@ bool Service::parse_request(const Value& body, ChatRequest* out, std::string* er
     for (const Value& m : msgs->list()) {
         if (!m.is_dict() || !m.find("role") || !m.find("role")->is_string()) return bad("every message needs a string 'role'");
     }
-    // Media parts are stripped at ingestion: this build has no vision/video/audio pipeline, and the
-    // templates would render them as orphan vision placeholders the model confabulates over (or
-    // raise on, for part shapes it does not know). The honest marker keeps the turn answerable,
-    // and everything downstream -- thinking keys, the tape, slot routing -- sees one canonical set.
+    // The media policy: with vision ready, data-URL image parts survive for the template to render; remote
+    // image URLs, video and audio parts are dropped with a marker naming the reason. Without it this is the
+    // plain strip. Everything downstream -- thinking keys, the tape, slot routing -- sees one canonical set.
     int dropped_media = 0;
-    out->messages = chat::strip_media(*msgs, &dropped_media);
+    std::string media_note;
+    out->messages = chat::media_policy(*msgs, vision_ready_, &media_note, &dropped_media);
     if (dropped_media)
-        vline("chat", vlog::fmt("omitted %d media content part%s: no vision/video/audio pipeline", dropped_media, dropped_media == 1 ? "" : "s"), vlog::Tone::Warn);
+        vline("chat", vlog::fmt("omitted %d media content part%s: %s", dropped_media, dropped_media == 1 ? "" : "s",
+                                (media_note.empty() ? std::string("no vision/video/audio pipeline") : media_note).c_str()),
+              vlog::Tone::Warn);
 
     out->tools = Value::undefined();
     if (const Value* t = body.find("tools"); t && !t->is_null()) {
@@ -1145,6 +1195,123 @@ bool Service::build_prompt(const ChatRequest& rq, Prompt* out, std::string* err)
         vlog::line("tok", "data-mask: " + std::to_string(o.mask.size()) + " data range(s) protected from special-token injection");
     tok_.encode(out->text, out->tokens, o);
     out->opens_think = chat::prompt_opens_think(out->text);
+    if (vision_ready_ && !expand_images(messages, out, err)) return false;
+    return true;
+}
+
+// docs/vision.md §4-§6: every image part becomes n pseudo tokens on the tape with the projector's rows and
+// M-RoPE triples. The template rendered one <|image_pad|> per part; each is replaced by the image's ids, the
+// rows[] of every final token aligned to tokens[], and rope_delta the shift decode runs under. Fails (with
+// *err) when an image cannot be served: undecodable, over the cap, a projection the model's width does not
+// fit, or a placeholder count that does not match the request.
+bool Service::expand_images(const jinja::Value& messages, Prompt* out, std::string* err) const {
+    std::vector<std::string> urls;  // the data-URL image parts, in template order
+    if (messages.is_list())
+        for (const Value& m : messages.list()) {
+            const Value* c = m.is_dict() ? m.find("content") : nullptr;
+            if (!c || !c->is_list()) continue;
+            for (const Value& p : c->list()) {
+                if (!p.is_dict()) continue;
+                if (const Value* iu = p.find("image_url"); iu && iu->is_dict()) {
+                    if (const Value* u = iu->find("url"); u && u->is_string() && u->s().rfind("data:", 0) == 0) urls.push_back(u->s());
+                } else if (const Value* im = p.find("image"); im && im->is_string() && im->s().rfind("data:", 0) == 0) {
+                    urls.push_back(im->s());
+                }
+            }
+        }
+    if (urls.empty()) return true;
+    std::vector<size_t> spots;
+    for (size_t i = 0; i < out->tokens.size(); ++i)
+        if (out->tokens[i] == image_pad_id_) spots.push_back(i);
+    if (spots.size() != urls.size()) {
+        *err = "the chat template rendered " + std::to_string(spots.size()) + " <|image_pad|> placeholder(s) for " +
+               std::to_string(urls.size()) + " image part(s)";
+        return false;
+    }
+    const int e = be_.n_embd();
+    const int threads = cfg_.vision_threads > 0 ? cfg_.vision_threads : std::max(1u, std::thread::hardware_concurrency());
+    struct Img {
+        std::shared_ptr<const std::vector<float>> embd;
+        std::vector<int32_t> ids;
+        int nx = 0, ny = 0;
+    };
+    std::vector<Img> imgs(urls.size());
+    for (size_t k = 0; k < urls.size(); ++k) {
+        std::string perr;
+        const auto prep = vstore_->add(urls[k], &perr);
+        if (!prep) {
+            *err = "image " + std::to_string(k) + ": " + perr;
+            return false;
+        }
+        auto emb = vstore_->embeddings(prep->key);
+        if (!emb) {
+            std::vector<float> e_out;
+            if (!vision::encode_ref(*pj_, *prep, threads, &e_out, &perr)) {
+                *err = "image " + std::to_string(k) + ": the projector failed: " + perr;
+                return false;
+            }
+            emb = std::make_shared<const std::vector<float>>(std::move(e_out));
+            vstore_->put_embeddings(prep->key, emb);
+        }
+        // emb is the whole projection: n_tokens rows of e floats -- the rows below stride the buffer by e.
+        if (e > 0 && (emb->size() % size_t(e) != 0 || emb->size() / size_t(e) != size_t(prep->n_tokens()))) {
+            *err = "image " + std::to_string(k) + ": the projector returned " + std::to_string(emb->size()) + " floats for " +
+                   std::to_string(prep->n_tokens()) + " token(s); the model wants " + std::to_string(e) + " per token";
+            return false;
+        }
+        imgs[k] = Img{std::move(emb), vstore_->image_tokens(prep->key, *prep), prep->nx, prep->ny};
+    }
+    // The expanded tape and, per final token, its row. Text rows carry their rope position (the running sum of
+    // the deltas of the images before them); image rows carry the triple of docs/vision.md §5.
+    std::vector<int32_t> toks;
+    std::vector<Backend::RowInfo> rows;
+    std::vector<int32_t> rope3;
+    toks.reserve(out->tokens.size() + 64);
+    int64_t delta = 0;  // rope positions consumed minus rows, over the images seen so far
+    size_t k = 0;       // the next image's placeholder
+    for (size_t i = 0; i < out->tokens.size(); ++i) {
+        if (k < spots.size() && i == spots[k]) {
+            const Img& im = imgs[k];
+            const int n = im.nx * im.ny;
+            const int64_t p0 = int64_t(toks.size()) + delta;  // the position a text token here would have
+            const size_t base = toks.size();
+            toks.insert(toks.end(), im.ids.begin(), im.ids.end());
+            rows.resize(toks.size());
+            rope3.resize(toks.size() * 3);
+            for (int r = 0; r < n; ++r) {
+                rows[base + size_t(r)] = Backend::RowInfo{im.embd->data() + size_t(r) * size_t(e), 0, 0, 0};
+                int32_t pos3[3];
+                vision::image_positions(int(p0), im.nx, r, pos3);
+                rope3[(base + size_t(r)) * 3] = pos3[0];
+                rope3[(base + size_t(r)) * 3 + 1] = pos3[1];
+                rope3[(base + size_t(r)) * 3 + 2] = pos3[2];
+            }
+            delta += vision::rope_delta_of(im.nx, im.ny);
+            ++k;
+            continue;
+        }
+        const int32_t p = int32_t(int64_t(i) + delta);
+        toks.push_back(out->tokens[i]);
+        rows.resize(toks.size());
+        rope3.resize(toks.size() * 3);
+        rows.back() = Backend::RowInfo{nullptr, p, p, p};
+        rope3[(toks.size() - 1) * 3] = p;
+        rope3[(toks.size() - 1) * 3 + 1] = p;
+        rope3[(toks.size() - 1) * 3 + 2] = p;
+    }
+    out->tokens = std::move(toks);
+    out->rows = std::move(rows);
+    out->rope_delta = delta;
+    for (const Img& im : imgs) out->img_embd.push_back(im.embd);
+    // The last prompt row runs the head through the single decode step, whose rope is the cache row plus the slot's
+    // shift: exact only for plain text. A template that ends inside an image cannot be served -- refuse here, where
+    // it is a 400, rather than deep in prefill, where it is a reset.
+    if (!out->rows.empty() && !out->tokens.empty() && vision::is_image_token(out->tokens.back())) {
+        *err = "the prompt ends inside an image: its last row would take the decode step with a plain-text rope";
+        return false;
+    }
+    vline("vision", vlog::fmt("%zu image%s expanded to %zu rows (rope delta %lld, cap %d)", urls.size(), urls.size() == 1 ? "" : "s",
+                              out->rows.size(), static_cast<long long>(delta), cfg_.vision_max_tokens));
     return true;
 }
 
@@ -1374,6 +1541,11 @@ Service::Admit Service::admit(Job& j) {
         release_ckpts(ses, -1);
         if (pg > 0) vline("pages", vlog::fmt("slot %d reset: %d page%s freed  (%s)", hi, pg, pg == 1 ? "" : "s", pool_note().c_str()));
     }
+    // An image prompt's decode rope (docs/vision.md §5): every row past an image rotates delta below its cache
+    // row, and the slot must run decode under that delta. A text-only prompt clears it -- this slot may have
+    // served an image conversation a moment ago. Set before any prefill piece, so a fully cached prompt still
+    // decodes with the right rope.
+    be_.set_rope_shift(hi, pr.rows.empty() ? 0 : int(pr.rope_delta));
     // The pool: the pages for the whole prompt are taken now, so a prompt that does not fit is refused before anything is sent, and
     // the answer cannot outgrow what is left (the window of a speculation cycle writes up to 8 positions past the accepted ones).
     // Idle slots give up their caches first; with other requests running, this one waits for them.
@@ -1866,10 +2038,9 @@ Task Service::run(Job& j) {
         // Where to take checkpoints while reading: message boundaries from the restore point on. Every cut costs a
         // pass over the weights, so a plain boundary is skipped when it would leave a piece shorter than
         // checkpoint_gap (and never shorter than the backend's batch minimum: that piece would run token by token,
-        // slower and with other rounding) on either side. Two are always taken: the generation prompt of a user
-        // turn (the checkpoint the next user turn restores) and the end of the opening (the first boundary).
-        // Reading is cut at every checkpoint position, so the pieces depend on the prompt alone and a restored
-        // read splits like a cold one.
+        // slower and with other rounding) on either side. Two are always taken, floored only at one batch: the
+        // generation prompt of a user turn (the checkpoint the next user turn restores) and the end of the opening
+        // (the first boundary -- what a new conversation with the same system prompt restores).
         std::vector<size_t> cuts;
         std::vector<Kind> cut_kind;
         if (n_snaps_ > 0 && boundary_tok_ >= 0) {
@@ -1894,11 +2065,17 @@ Task Service::run(Job& j) {
                     if (whole == 0) continue;
                     at = prev + whole * cq;
                 }
+                // A cut ends the piece before it, and a piece must not end on an image row (the backend refuses
+                // one, and its boundary would move anyway): a cut whose previous row is an image row is not taken --
+                // the next boundary, or the prompt's end, is.
+                if (at > keep && !pr.rows.empty() && vision::is_image_token(pr.tokens[at - 1])) continue;
                 if (at != keep) {
-                    // The user turn's own checkpoint only needs the piece before it to be a batch; the others need both sides.
-                    const size_t before = kind == Kind::Head ? size_t(std::max(1, be_.prefill_batch_min())) : min_piece;
-                    // the end of the opening is what other conversations adopt: it only needs a batch after it too
-                    const size_t after = kind == Kind::Head ? 0 : kind == Kind::Root ? size_t(std::max(1, be_.prefill_batch_min())) : min_piece;
+                    // The two guaranteed anchors each need only one batch on their sides (the head's tail is the
+                    // generation prompt itself, so nothing follows it); a plain boundary needs the full min_piece
+                    // on both, or one of its pieces would run token by token.
+                    const size_t batch_min = size_t(std::max(1, be_.prefill_batch_min()));
+                    const size_t before = kind == Kind::Plain ? min_piece : batch_min;
+                    const size_t after = kind == Kind::Head ? 0 : kind == Kind::Plain ? min_piece : batch_min;
                     if (at - prev < before || last - at < after) continue;
                 }
                 cuts.push_back(at);
@@ -1949,9 +2126,21 @@ Task Service::run(Job& j) {
                 }
             }
             const size_t stop = next_cut < cuts.size() ? std::min(cuts[next_cut], last) : last;
-            const size_t n = std::min(chunk, stop - i);  // never cut for the others' sake: a piece has a large fixed cost
+            size_t n = std::min(chunk, stop - i);  // never cut for the others' sake: a piece has a large fixed cost
+            if (!pr.rows.empty()) {
+                // prefill_rows ends a piece with a single decode step, whose rope is the cache row plus the slot's
+                // shift: exact only for plain text, so a piece must not end inside an image. The boundary moves --
+                // back to the last plain-text row, or past the image when the whole piece is image (then the piece
+                // runs longer than a chunk: the window pass streams it either way, and a swallowed cut is skipped
+                // at the top of the loop).
+                n = vision::prefill_piece_len(pr.tokens, i, n, last);
+                if (n == 0) throw std::runtime_error("the prompt's image rows run to its end: no plain-text row to end a prefill piece at");
+            }
             be_.prompt_end(int(last) + 1);
-            be_.prefill(pr.tokens.data() + i, int(n), int(i));
+            if (!pr.rows.empty())
+                be_.prefill_rows(pr.tokens.data() + i, &pr.rows[i], int(n), int(i));
+            else
+                be_.prefill(pr.tokens.data() + i, int(n), int(i));
             tape.insert(tape.end(), pr.tokens.begin() + long(i), pr.tokens.begin() + long(i + n));
             i += n;
             if (yields) be_.sync();  // the check above then sees the device at the tape's end, not a few pieces behind it
@@ -2270,6 +2459,9 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if ((is("--slots") || is("--sessions") || is("--parallel") || is("-np")) && (v = val()))
             o.cfg.slots = std::string(v) == "auto" ? kAutoSlots : std::atoi(v), slots_set = true;
         else if (is("--vram-reserve-mib") && (v = val())) o.cfg.vram_reserve_mib = std::atoi(v);
+        else if (is("--mmproj") && (v = val())) o.cfg.mmproj = v;
+        else if (is("--vision-max-tokens") && (v = val())) o.cfg.vision_max_tokens = std::atoi(v);
+        else if (is("--vision-threads") && (v = val())) o.cfg.vision_threads = std::atoi(v);
         else if (is("--api-key") && (v = val())) {
             if (!*v) {
                 std::fprintf(stderr, "%s: --api-key needs a non-empty key\n", spec.prog);

@@ -93,15 +93,39 @@ __device__ __forceinline__ float rope_elem_d(const float* sv, int d, int pos, do
     return d < pairs ? __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, sn)) : __fadd_rn(__fmul_rn(a, sn), __fmul_rn(b, c));
 }
 
+// The same rotation with M-RoPE's three positions: pair i takes its position from lane i % 3 (docs/vision.md
+// §5; qwen4exp declares sections [11,11,10] = exactly how many pairs each lane gets). Equal positions make it
+// rope_elem_d bit for bit, so the plain path never changes under it.
+__device__ __forceinline__ float rope_elem_m(const float* sv, int d, int p0, int p1, int p2, double base, int rope_dim) {
+    const int pairs = rope_dim / 2;
+    if (d >= rope_dim) return sv[d];
+    const int i = d < pairs ? d : d - pairs;
+    const int lane = i % 3;
+    const int pos = lane == 0 ? p0 : lane == 1 ? p1 : p2;
+    const double theta = static_cast<double>(pos) / pow(base, 2.0 * i / static_cast<double>(rope_dim));
+    const float c = static_cast<float>(cos(theta)), sn = static_cast<float>(sin(theta));
+    const float a = sv[i], b = sv[i + pairs];
+    return d < pairs ? __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, sn)) : __fadd_rn(__fmul_rn(a, sn), __fmul_rn(b, c));
+}
+
 // grid (n_head + 2 * n_head_kv, T), block hd (256).
 __global__ void attn_prep_kernel(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn,
                                  float* q_out, __half* kc, __half* vc, const int* pos0_dev, const int* pt, int vpg, int vst,
-                                 double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd) {
+                                 double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd,
+                                 const int* rope3, int rope_shift) {
     __shared__ double sm[32];
     __shared__ float sv[256];
     __shared__ float s_inv;
     const int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;  // blockDim.x == hd == 256
     const int pos = *pos0_dev + t;
+    int rp0, rp1, rp2;
+    if (rope3) {
+        rp0 = rope3[3 * t];
+        rp1 = rope3[3 * t + 1];
+        rp2 = rope3[3 * t + 2];
+    } else {
+        rp0 = rp1 = rp2 = pos + rope_shift;
+    }
     const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
     if (b < n_head) {
         const float* src = qfull + (static_cast<int64_t>(t) * n_head + b) * 2 * hd;
@@ -112,7 +136,7 @@ __global__ void attn_prep_kernel(const float* qfull, const float* kbuf, const fl
         const float inv = s_inv;
         sv[d] = src[d] * inv * qn[d];
         __syncthreads();
-        q_out[(static_cast<int64_t>(t) * n_head + b) * hd + d] = rope_elem_d(sv, d, pos, base, rope_dim);
+        q_out[(static_cast<int64_t>(t) * n_head + b) * hd + d] = rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim);
     } else if (b < n_head + n_head_kv) {
         const int kh = b - n_head;
         const float* src = kbuf + t * kvw + static_cast<int64_t>(kh) * hd;
@@ -123,7 +147,7 @@ __global__ void attn_prep_kernel(const float* qfull, const float* kbuf, const fl
         const float inv = s_inv;
         sv[d] = src[d] * (inv * kn[d]);
         __syncthreads();
-        kc[page_pos(pt, pos) * kvw + static_cast<int64_t>(kh) * hd + d] = __float2half_rn(rope_elem_d(sv, d, pos, base, rope_dim));
+        kc[page_pos(pt, pos) * kvw + static_cast<int64_t>(kh) * hd + d] = __float2half_rn(rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim));
     } else {
         const int vh = b - n_head - n_head_kv;
         vc[static_cast<int64_t>(page_of(pt, pos)) * vpg + (static_cast<int64_t>(vh) * hd + d) * vst + pos % kCH] =
@@ -370,12 +394,21 @@ __global__ void __launch_bounds__(256)
 // grid (n_head + 2 * n_head_kv, T), block hd (256): K and V of the position are quantised per block of 32 dimensions (a warp).
 __global__ void attn_prep_q8_kernel(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn,
                                     float* q_out, int8_t* kq, uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0_dev, const int* pt,
-                                    double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd) {
+                                    double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd,
+                                    const int* rope3, int rope_shift) {
     __shared__ double sm[32];
     __shared__ float sv[256];
     __shared__ float s_inv;
     const int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const int pos = *pos0_dev + t;
+    int rp0, rp1, rp2;
+    if (rope3) {
+        rp0 = rope3[3 * t];
+        rp1 = rope3[3 * t + 1];
+        rp2 = rope3[3 * t + 2];
+    } else {
+        rp0 = rp1 = rp2 = pos + rope_shift;
+    }
     const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
     if (b < n_head) {
         const float* src = qfull + (static_cast<int64_t>(t) * n_head + b) * 2 * hd;
@@ -386,7 +419,7 @@ __global__ void attn_prep_q8_kernel(const float* qfull, const float* kbuf, const
         const float inv = s_inv;
         sv[d] = src[d] * inv * qn[d];
         __syncthreads();
-        q_out[(static_cast<int64_t>(t) * n_head + b) * hd + d] = rope_elem_d(sv, d, pos, base, rope_dim);
+        q_out[(static_cast<int64_t>(t) * n_head + b) * hd + d] = rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim);
     } else if (b < n_head + n_head_kv) {
         const int kh = b - n_head;
         const float* src = kbuf + t * kvw + static_cast<int64_t>(kh) * hd;
@@ -398,7 +431,7 @@ __global__ void attn_prep_q8_kernel(const float* qfull, const float* kbuf, const
         sv[d] = src[d] * (inv * kn[d]);
         __syncthreads();
         uint16_t dh;
-        const int8_t q = kv_quant_lane(rope_elem_d(sv, d, pos, base, rope_dim), &dh);
+        const int8_t q = kv_quant_lane(rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim), &dh);
         const int64_t row = page_pos(pt, pos) * n_head_kv + kh;
         kq[row * hd + d] = q;
         if ((d & 31) == 0) ks[row * (hd / kKvBlock) + (d >> 5)] = dh;
@@ -552,13 +585,22 @@ __global__ void __launch_bounds__(256, 2)
 // 4-bit codes per block of 32 dimensions (a warp), two to a byte.
 __global__ void attn_prep_q4_kernel(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn,
                                     float* q_out, uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs, const int* pos0_dev, const int* pt,
-                                    double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd) {
+                                    double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd,
+                                    const int* rope3, int rope_shift) {
     __shared__ double sm[32];
     __shared__ float sv[256];
     __shared__ float s_rot[256];
     __shared__ float s_inv;
     const int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const int pos = *pos0_dev + t;
+    int rp0, rp1, rp2;
+    if (rope3) {
+        rp0 = rope3[3 * t];
+        rp1 = rope3[3 * t + 1];
+        rp2 = rope3[3 * t + 2];
+    } else {
+        rp0 = rp1 = rp2 = pos + rope_shift;
+    }
     const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
     if (b < n_head + n_head_kv) {
         const bool is_q = b < n_head;
@@ -571,7 +613,7 @@ __global__ void attn_prep_q4_kernel(const float* qfull, const float* kbuf, const
         const float inv = s_inv;
         sv[d] = is_q ? src[d] * inv * qn[d] : src[d] * (inv * kn[d]);
         __syncthreads();
-        const float r = kv_rotate256(rope_elem_d(sv, d, pos, base, rope_dim), s_rot);
+        const float r = kv_rotate256(rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim), s_rot);
         if (is_q) {
             q_out[(static_cast<int64_t>(t) * n_head + b) * hd + d] = r;
         } else {
@@ -1015,10 +1057,10 @@ static int v_row_stride(const int* pt, int vpitch) { return pt ? kCH : vpitch; }
 
 void attn_prep(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out,
                __half* kcache, __half* vcache, const int* pos0, int T, int vpitch, double eps, double rope_base,
-               int rope_dim, int n_head, int n_head_kv, int hd, cudaStream_t s, const int* pt) {
+               int rope_dim, int n_head, int n_head_kv, int hd, cudaStream_t s, const int* pt, const int* rope3, int rope_shift) {
     const dim3 grid(static_cast<unsigned>(n_head + 2 * n_head_kv), static_cast<unsigned>(T));
     attn_prep_kernel<<<grid, hd, 0, s>>>(qfull, kbuf, vbuf, qn, kn, q_out, kcache, vcache, pos0, pt, v_page_elems(pt, n_head_kv, hd),
-                                         v_row_stride(pt, vpitch), eps, rope_base, rope_dim, n_head, n_head_kv, hd);
+                                         v_row_stride(pt, vpitch), eps, rope_base, rope_dim, n_head, n_head_kv, hd, rope3, rope_shift);
 }
 
 size_t attn_scratch_floats(int max_ctx, int max_rows, int n_head) {
@@ -1051,10 +1093,10 @@ bool attention(const float* q, const __half* kcache, const __half* vcache, const
 
 void attn_prep_q8(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out, int8_t* kq,
                   uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0, int T, double eps, double rope_base, int rope_dim, int n_head,
-                  int n_head_kv, int hd, cudaStream_t s, const int* pt) {
+                  int n_head_kv, int hd, cudaStream_t s, const int* pt, const int* rope3, int rope_shift) {
     const dim3 grid(static_cast<unsigned>(n_head + 2 * n_head_kv), static_cast<unsigned>(T));
     attn_prep_q8_kernel<<<grid, hd, 0, s>>>(qfull, kbuf, vbuf, qn, kn, q_out, kq, ks, vq, vs, pos0, pt, eps, rope_base, rope_dim, n_head,
-                                           n_head_kv, hd);
+                                           n_head_kv, hd, rope3, rope_shift);
 }
 
 // Tensor-core split flash-decode over a Q8 / Q4 pool: partials per span of kTcSpan keys, merged by the combine kernel.
@@ -1098,10 +1140,10 @@ bool attention_q8(const float* q, const int8_t* kq, const uint16_t* ks, const in
 
 void attn_prep_q4(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out, int8_t* kq,
                   uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0, int T, double eps, double rope_base, int rope_dim, int n_head,
-                  int n_head_kv, int hd, cudaStream_t s, const int* pt) {
+                  int n_head_kv, int hd, cudaStream_t s, const int* pt, const int* rope3, int rope_shift) {
     const dim3 grid(static_cast<unsigned>(n_head + 2 * n_head_kv), static_cast<unsigned>(T));
     attn_prep_q4_kernel<<<grid, hd, 0, s>>>(qfull, kbuf, vbuf, qn, kn, q_out, reinterpret_cast<uint8_t*>(kq), ks, reinterpret_cast<uint8_t*>(vq),
-                                           vs, pos0, pt, eps, rope_base, rope_dim, n_head, n_head_kv, hd);
+                                           vs, pos0, pt, eps, rope_base, rope_dim, n_head, n_head_kv, hd, rope3, rope_shift);
 }
 
 bool attention_q4(const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, const float* qfull, float* out,

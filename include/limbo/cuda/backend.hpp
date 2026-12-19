@@ -74,6 +74,14 @@ public:
     void sync() override { gpu_->sync(); }
     std::string describe() const override;
 
+    // Image input (docs/vision.md): the layer-major prompt pass takes the projector's rows and M-RoPE triples
+    // when the file declares ple.image_token_id. prefill_rows() throws like prefill() when the pass fails.
+    bool supports_image_rows() const override { return gpu_->is_q4e() && gpu_->ple_image_token() >= 0; }
+    int image_token_id() const override { return gpu_->ple_image_token(); }
+    int n_embd() const override { return gpu_->n_embd(); }
+    void prefill_rows(const int32_t* tokens, const RowInfo* rows, int n, int pos0) override;
+    void set_rope_shift(int slot, int delta) override { gpu_->set_rope_shift(slot, delta); }
+
     // The tape (serve.hpp): recurrent-state snapshots in VRAM and slots (one conversation each), both taken only
     // while the reserve (set_vram_reserve, 384 MiB until the server says otherwise) stays free on the card: the desktop and the other jobs share it.
     int set_snapshot_slots(int want) override { return gpu_->set_snapshot_slots(want, reserve_); }

@@ -2834,15 +2834,15 @@ bool Gpu::Impl::ensure_qsa() {
 }
 
 void Gpu::Impl::q4e_prep(int l, const float* qfull, const float* kbuf, const float* vsrc, const float* qn, const float* kn, float* qbuf,
-                         const int* pos_dev, int T) {
+                         const int* pos_dev, int T, const int* rope3) {
     const Cfg& cc = c;
     const size_t L = size_t(l);
     if (kv.fmt == KvFormat::Q8)
         dec::attn_prep_q8(qfull, kbuf, vsrc, qn, kn, qbuf, kv.kq[L], kv.ks[L], kv.vq[L], kv.vs[L], pos_dev, T, cc.eps, cc.rope_base,
-                          cc.rope_dim, cc.n_head, cc.n_head_kv, cc.hd, stream, pt());
+                          cc.rope_dim, cc.n_head, cc.n_head_kv, cc.hd, stream, pt(), rope3, rope_shift_);
     else
         dec::attn_prep(qfull, kbuf, vsrc, qn, kn, qbuf, kc[L], vc[L], pos_dev, T, 0, cc.eps, cc.rope_base, cc.rope_dim, cc.n_head,
-                       cc.n_head_kv, cc.hd, stream, pt());
+                       cc.n_head_kv, cc.hd, stream, pt(), rope3, rope_shift_);
 }
 
 bool Gpu::Impl::q4e_attend(int l, const float* qbuf, const float* qfull, float* attn, float* scr, const int* pos_dev, int T) {

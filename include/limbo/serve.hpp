@@ -54,6 +54,7 @@
 #include "limbo/jinja.hpp"
 #include "limbo/step.hpp"
 #include "limbo/tok.hpp"
+#include "limbo/vision.hpp"
 #include "limbo/vlog.hpp"
 
 namespace limbo::gguf {
@@ -97,6 +98,24 @@ struct Backend {
     // Said with it: the prompt's tokens, all of them, of which those from `from` on are about to be read. A backend may fetch ahead of
     // the passes what depends on the tokens alone; the default ignores it.
     virtual void prompt_ahead(const int32_t*, int /*n*/, int /*from*/) {}
+
+    // ---- image input ---------------------------------------------------------------------------------------
+    // A prompt's media rows. RowInfo aligns to the tokens of one prefill_rows() call: embd is the projector's
+    // output row for that token (null: an ordinary vocabulary lookup), pt/ph/pw its M-RoPE positions (docs/
+    // vision.md §5). supports_image_rows() true: the server keeps data-URL image parts and calls prefill_rows();
+    // false: media is stripped at ingestion as always.
+    struct RowInfo {
+        const float* embd = nullptr;
+        int32_t pt = 0, ph = 0, pw = 0;
+    };
+    virtual bool supports_image_rows() const { return false; }
+    virtual int image_token_id() const { return -1; }  // the <|image_pad|> token the template renders per image
+    virtual int n_embd() const { return 0; }           // the model's embedding width (0: unknown)
+    virtual void prefill_rows(const int32_t* tokens, const RowInfo* /*rows*/, int n, int pos0) { prefill(tokens, n, pos0); }
+    // A slot's decode rows take their rope position from their cache row plus this (0: they are the same). The
+    // server sets it when a job with image rows starts: an image consumes max(nx,ny) positions but nx*ny cache
+    // rows, so every later text token's rope sits delta below its row (docs/vision.md §5).
+    virtual void set_rope_shift(int /*slot*/, int /*delta*/) {}
     // Returns when every pass queued so far has run. A backend that queues work returns from prefill() before it is done; the server
     // waits for a prime's piece (default: nothing queued) so that stopping after a piece means the device is idle at the tape's end.
     virtual void sync() {}
@@ -275,6 +294,9 @@ struct Config {
                                     // figure (cut_min_tokens: 64 where every expert is on the card, a prefill chunk where they stream)
     int slots = 1;                  // slots to ask the backend for: as many as fit, up to this (1: one conversation at a time)
     int vram_reserve_mib = 256;     // device memory left free for the desktop when slots and snapshot slots are taken
+    std::string mmproj;             // --mmproj: the vision projector file; image parts are kept only when it loads and matches
+    int vision_max_tokens = 128;    // --vision-max-tokens: the image token cap the projector runs under (32 x 32 px each)
+    int vision_threads = 0;         // --vision-threads: host threads for the projector's CPU tower (0: the machine's)
     bool speculate = true;          // decode through Backend::decode_spec when the backend has it
     std::vector<std::string> api_keys;  // --api-key (repeatable): when any is set, every endpoint but /health wants `Authorization: Bearer <key>` (401 otherwise)
     std::string session_header = "x-limbo-session";  // lower case: the http layer lower-cases header names
@@ -323,6 +345,12 @@ struct Prompt {
     std::string text;
     std::vector<int32_t> tokens;
     bool opens_think = false;  // the model starts inside a think block
+    // Image expansion (vision, docs/vision.md): rows[i] aligns to tokens[i] -- embd for the image rows (kept
+    // alive by img_embd), the M-RoPE triple of every row; rope_delta is (positions consumed) - (rows), so a
+    // decode row's rope position is its row plus this. Empty: a text-only prompt.
+    std::vector<Backend::RowInfo> rows;
+    std::vector<std::shared_ptr<const std::vector<float>>> img_embd;
+    int64_t rope_delta = 0;
 };
 
 struct Job;   // one chat request from its arrival to its answer (serve.cpp)
@@ -441,6 +469,16 @@ private:
     Backend& be_;
     const tok::Tokenizer& tok_;
     const chat::Renderer& tpl_;
+    // Vision (--mmproj): the projector, its image LRU, and the <|image_pad|> token the template renders.
+    // vision_ready_: the backend takes image rows AND the projector opened AND the placeholder exists.
+    std::unique_ptr<vision::Projector> pj_;
+    std::unique_ptr<vision::Store> vstore_;
+    bool vision_ready_ = false;
+    int32_t image_pad_id_ = -1;
+    // One prompt's image parts: data URLs in template order, prepared, embedded, expanded into the tape's pseudo
+    // tokens, with rows[] and rope_delta filled (docs/vision.md §4-§6). False with *err when an image cannot be
+    // served (undecodable, over the token cap, a placeholder count that does not match the request).
+    bool expand_images(const jinja::Value& messages, Prompt* out, std::string* err) const;
     Config cfg_;
     std::vector<Slot> slots_;        // as many as the backend made
     std::vector<std::pair<std::string, int>> pins_;  // X-Limbo-Session labels -> slot
