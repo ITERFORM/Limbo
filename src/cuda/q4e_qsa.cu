@@ -242,7 +242,8 @@ __device__ __forceinline__ int page_of(const int* pt, int pos) { return pt ? pt[
 __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, const int32_t* sel, const int* pos0,
                             const int* pt, int vpg, int vst, int kp, int n_top, int n_head, int n_kv, float scale,
                             float* po, float* pml, int n_chunks, const int8_t* kq, const uint16_t* ks, const int8_t* vq,
-                            const uint16_t* vs) {
+                            const uint16_t* vs, int res_pages, const int8_t* hkq, const uint16_t* hks,
+                            const int8_t* hvq, const uint16_t* hvs) {
     extern __shared__ __align__(16) unsigned char sm[];
     const int c = blockIdx.x, kh = blockIdx.y, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int G = n_head / n_kv, nthr = blockDim.x;
@@ -280,7 +281,9 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
             const int p = plain ? e : e < n_top * kp ? sl[e / kp] * kp + e % kp : nv * kp + (e - n_top * kp);
             const int pg = page_of(pt, p), pp = p % kPage;
             if (kq) {
-                spos[i] = (pg * kPage + pp) * n_kv + kh;   // the K and V row
+                const bool oh = (res_pages > 0 && pg >= res_pages && hkq != nullptr);
+                const int r = ((oh ? (pg - res_pages) : pg) * kPage + pp) * n_kv + kh;
+                spos[i] = oh ? (-1 - r) : r;   // negative encodes host-tier row
             } else {
                 spos[i] = (pg * kPage + pp) * n_kv * kHD + kh * kHD;
                 svb[i] = pg * vpg + pp + kh * kHD * vst;
@@ -290,9 +293,11 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         for (int i = w; i < nc; i += G) {
             __half2* dst = reinterpret_cast<__half2*>(skv + i * kKS + lane * 8);
             if (kq) {
-                const int64_t row = spos[i];
-                const uint2 raw = *reinterpret_cast<const uint2*>(kq + row * kHD + lane * 8);
-                const float d = __half2float(__ushort_as_half(ks[row * (kHD / 32) + (lane >> 2)]));
+                const int enc = spos[i];
+                const bool oh = enc < 0;
+                const int64_t row = oh ? int64_t(-1 - enc) : int64_t(enc);
+                const uint2 raw = *reinterpret_cast<const uint2*>((oh ? hkq : kq) + row * kHD + lane * 8);
+                const float d = __half2float(__ushort_as_half((oh ? hks : ks)[row * (kHD / 32) + (lane >> 2)]));
                 const int8_t* c8 = reinterpret_cast<const int8_t*>(&raw);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) dst[j] = __floats2half2_rn(float(c8[2 * j]) * d, float(c8[2 * j + 1]) * d);
@@ -355,12 +360,17 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         __syncthreads();   // K is read: the buffer takes V
         // cells come in runs of 4 consecutive positions from a multiple of 4 (a block, the plain prefix, the tail),
         // inside one page: a run's V for one dim is 8 bytes
-        if (kq) {   // a Q8 V row is the cell's 256 dims: consecutive threads take consecutive dims of one row
-            for (int idx = threadIdx.x; idx < kSelChunk * kHD; idx += nthr) {
-                const int i = idx / kHD, d = idx % kHD;
-                if (i >= nc) continue;
-                const int64_t row = spos[i];
-                skv[i * kVS + d] = __float2half_rn(float(vq[row * kHD + d]) * __half2float(__ushort_as_half(vs[row * (kHD / 32) + d / 32])));
+        if (kq) {   // vectorized Q8 V load: 8 int8 codes (uint2) + 1 scale per thread -> 8x fewer PCIe/VRAM transactions
+            for (int i = w; i < nc; i += G) {
+                const int enc = spos[i];
+                const bool oh = enc < 0;
+                const int64_t row = oh ? int64_t(-1 - enc) : int64_t(enc);
+                const uint2 raw = *reinterpret_cast<const uint2*>((oh ? hvq : vq) + row * kHD + lane * 8);
+                const float d = __half2float(__ushort_as_half((oh ? hvs : vs)[row * (kHD / 32) + (lane >> 2)]));
+                const int8_t* c8 = reinterpret_cast<const int8_t*>(&raw);
+                __half2* dst = reinterpret_cast<__half2*>(skv + i * kVS + lane * 8);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) dst[j] = __floats2half2_rn(float(c8[2 * j]) * d, float(c8[2 * j + 1]) * d);
             }
         }
         for (int idx = threadIdx.x; !kq && idx < (kSelChunk / 4) * kHD; idx += nthr) {
@@ -491,7 +501,8 @@ size_t attn_scratch_floats(int T, int n_head, int n_top, int kp) {
 
 bool attention_rows(const float* q, const __half* kc, const __half* vc, const float* qfull, float* out, float* scratch,
                     const int32_t* sel, const int* pos0, const int* pt, int vpitch, int T, int kp, int n_top, int n_head,
-                    int n_kv, float scale, cudaStream_t s, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs) {
+                    int n_kv, float scale, cudaStream_t s, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs,
+                    int res_pages, const int8_t* hkq, const uint16_t* hks, const int8_t* hvq, const uint16_t* hvs) {
     const int G = n_head / n_kv;
     if (T < 1 || G > 32 || n_head % n_kv || kp % 4) return false;
     const int nc = (n_top * kp + kp + kPart - 1) / kPart;
@@ -506,7 +517,8 @@ bool attention_rows(const float* q, const __half* kc, const __half* vc, const fl
         set = smem;
     }
     attn_part_k<<<dim3(unsigned(nc), unsigned(n_kv), unsigned(T)), 32 * G, smem, s>>>(
-        q, kc, vc, sel, pos0, pt, vpg, vst, kp, n_top, n_head, n_kv, scale, po, pml, nc, kq, ks, vq, vs);
+        q, kc, vc, sel, pos0, pt, vpg, vst, kp, n_top, n_head, n_kv, scale, po, pml, nc, kq, ks, vq, vs,
+        res_pages, hkq, hks, hvq, hvs);
     attn_combine_k<<<dim3(unsigned(n_head), unsigned(T)), kHD, 0, s>>>(po, pml, qfull, out, pos0, kp, n_top, n_head, nc);
     return cudaGetLastError() == cudaSuccess;
 }
