@@ -2443,9 +2443,18 @@ SamplerParams model_sampling(const gguf::File& g, SamplerParams s) {
     return s;
 }
 
+std::pair<std::string, std::string> zoo_drafter_plan(std::string_view arch, std::string_view kind, bool drafter_is_gguf,
+                                                      bool spec_set, bool draft_quant_set) {
+    std::string spec, quant;
+    if (arch != "qwen4exp" || kind != "dflash") return {spec, quant};
+    if (!spec_set) spec = "dflash";                            // auto refuses a drafter beside the MTP layer
+    if (!draft_quant_set && !drafter_is_gguf) quant = "bf16";  // the checkpoint as it came
+    return {spec, quant};
+}
+
 int run_main(int argc, char** argv, const MainSpec& spec) {
     MainOptions o;
-    bool have_model = false, checkpoints_set = false, slots_set = false;
+    bool have_model = false, checkpoints_set = false, slots_set = false, spec_set = false, draft_quant_set = false;
     std::optional<double> temperature, top_k, top_p, min_p, presence_penalty;  // flags: they beat the model file
     for (int i = 1; i < argc; ++i) {
         auto is = [&](const char* a) { return std::strcmp(argv[i], a) == 0; };
@@ -2474,7 +2483,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (spec.gpu && is("--kv") && (v = val())) o.kv = v;
         else if (spec.gpu && is("--max-ctx") && (v = val())) o.max_ctx = std::atoi(v);  // 0: use LIMBO_MAX_CTX / the 262144 default
         else if (spec.gpu && is("--prefill-planes") && (v = val())) o.prefill_planes = std::atoi(v);
-        else if (spec.gpu && is("--spec") && (v = val())) o.spec = v;
+        else if (spec.gpu && is("--spec") && (v = val())) { o.spec = v; spec_set = true; }
         else if (spec.gpu && is("--ngram-n") && (v = val())) o.ngram_n = std::atoi(v);
         else if (spec.gpu && is("--ngram-max") && (v = val())) o.ngram_max = std::atoi(v);
         else if (is("--preserve-thinking") && (v = val())) o.cfg.preserve_thinking = std::string(v) != "off";
@@ -2483,7 +2492,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
             o.no_draft = std::string(v) == "none";
             o.draft_model = o.no_draft ? std::string() : std::string(v);
         }
-        else if (spec.gpu && is("--draft-quant") && (v = val())) o.draft_quant = v;
+        else if (spec.gpu && is("--draft-quant") && (v = val())) { o.draft_quant = v; draft_quant_set = true; }
         else if (spec.gpu && is("--draft-vocab") && (v = val())) o.draft_vocab = std::atoi(v);
         else if (spec.gpu && is("--draft-k") && (v = val())) o.draft_k = std::atoi(v);
         else if (spec.gpu && is("--loopcd-omega") && (v = val())) o.loopcd_omega = std::atof(v);
@@ -2565,8 +2574,18 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         } else if (!d.path.empty()) {
             o.draft_model = d.path;
             o.draft_alts = d.alts;
+            // The drafter the model came with is the drafter as it came, and under the spec it needs: qwen4exp's
+            // auto refuses a drafter beside the MTP layer, and a safetensors checkpoint loads BF16, not Q8_0.
+            const bool df_gguf = d.path.size() > 5 && d.path.compare(d.path.size() - 5, 5, ".gguf") == 0;
+            const auto plan = zoo_drafter_plan(gguf->arch(), d.kind, df_gguf, spec_set, draft_quant_set);
+            if (!plan.first.empty()) o.spec = plan.first;
+            if (!plan.second.empty()) o.draft_quant = plan.second;
             std::fprintf(stderr, "%s: drafter %s -> %s%s\n", spec.prog, d.from.c_str(), d.path.c_str(),
                          d.alts.empty() ? "" : " (and smaller quants for a tight card)");
+            if (!plan.first.empty())
+                std::fprintf(stderr,
+                             "%s: the drafter is the spec: --spec %s --draft-quant %s (auto would keep the MTP layer and the ngram tape)\n",
+                             spec.prog, o.spec.c_str(), o.draft_quant.c_str());
         }
     }
     tok::Vocab vocab;

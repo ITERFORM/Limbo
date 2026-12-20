@@ -46,6 +46,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -560,5 +561,15 @@ int run_main(int argc, char** argv, const MainSpec& spec);
 // `s` with the sampling defaults the model file declares (general.sampling.temp, top_k, top_p, min_p: llama-server applies
 // them) laid over it. A value out of range is ignored.
 SamplerParams model_sampling(const gguf::File& g, SamplerParams s);
+
+// What the zoo's drafter means for --spec and --draft-quant when the operator named neither. qwen4exp's
+// --spec auto drafts with the model's own MTP layer and the ngram tape and refuses a drafter beside it
+// (src/cuda/gpu_backend.cu), so a DFlash2 drafter from the zoo is the spec: --spec dflash. A safetensors
+// checkpoint loads as it came -- BF16, the loader's own default -- not re-quantized to Q8_0 by auto. Each
+// string is empty when the operator's own choice stands (or the backend's policy applies): other
+// architectures load the drafter under auto as they always have, a GGUF drafter keeps its own formats,
+// and a named --spec / --draft-quant is never overwritten.
+std::pair<std::string, std::string> zoo_drafter_plan(std::string_view arch, std::string_view kind,
+                                                      bool drafter_is_gguf, bool spec_set, bool draft_quant_set);
 
 }  // namespace limbo::serve
