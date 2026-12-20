@@ -683,6 +683,22 @@ int main() {
         }
     }
 
+    // ---- the zoo drafter's spec and quant (zoo_drafter_plan) ----
+    {
+        const auto q4e_df = serve::zoo_drafter_plan("qwen4exp", "dflash", false, false, false);
+        CHECK(q4e_df.first == "dflash" && q4e_df.second == "bf16", "zoo: a qwen4exp DFlash2 drafter is --spec dflash, BF16 as it came");
+        const auto named_spec = serve::zoo_drafter_plan("qwen4exp", "dflash", false, true, false);
+        CHECK(named_spec.first.empty() && named_spec.second == "bf16", "zoo: a named --spec is never overwritten; the quant still is");
+        const auto named_quant = serve::zoo_drafter_plan("qwen4exp", "dflash", false, false, true);
+        CHECK(named_quant.first == "dflash" && named_quant.second.empty(), "zoo: a named --draft-quant is never overwritten");
+        const auto gguf_drafter = serve::zoo_drafter_plan("qwen4exp", "dflash", true, false, false);
+        CHECK(gguf_drafter.first == "dflash" && gguf_drafter.second.empty(), "zoo: a GGUF drafter keeps its own formats under auto");
+        const auto other_arch = serve::zoo_drafter_plan("qwen35moe", "dflash", false, false, false);
+        CHECK(other_arch.first.empty() && other_arch.second.empty(), "zoo: other architectures load the drafter under auto as they always have");
+        const auto dspark = serve::zoo_drafter_plan("qwen4exp", "dspark", false, false, false);
+        CHECK(dspark.first.empty() && dspark.second.empty(), "zoo: qwen4exp has no DSpark drafter; the plan stays out of the way");
+    }
+
     MiniVocab mv;
     const limbo::tok::Tokenizer tokenizer(mv.v);
 

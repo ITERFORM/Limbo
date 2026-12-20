@@ -60,6 +60,8 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
     // explicit opt-in (--spec dflash --draft-model <ckpt>): Dflash::bind probes the geometry (target n_embd == the drafter's
     // hidden, target vocab == the selector's codebook rows) and df_load checks every tap against the real layer count, so a
     // mis-shaped checkpoint fails at load with the loader's own words. DSpark has no qwen4exp drafter yet.
+    // serve::zoo_drafter_plan names this spec for the zoo's drafter when the operator did not name one, so -hf never reaches
+    // the refusal below.
     if (q4e && (plan.spec == "dspark" || (use_df && plan.spec != "dflash"))) {
         if (err) *err = plan.spec == "dspark"
                             ? "qwen4exp has no DSpark drafter; --spec dflash with a DFlash2 checkpoint, or --spec auto for MTP + the ngram tape"

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
-"""The testbench: every model this machine can serve, measured, and compared inside its own family only.
+"""The sweep: every model this machine can serve, measured, and compared inside its own family only.
 
-    bench/goat/goat.py list                                  # the field and whether each file is here
-    bench/goat/goat.py run --out DIR                         # everything; a second run continues where it stopped
-    bench/goat/goat.py run --out DIR --family inkling --stages speed,cache
-    bench/goat/goat.py report DIR
-    bench/goat/goat.py self-test                             # no GPU
+    bench/sweep/sweep.py list                                  # the field and whether each file is here
+    bench/sweep/sweep.py run --out DIR                         # everything; a second run continues where it stopped
+    bench/sweep/sweep.py run --out DIR --family inkling --stages speed,cache
+    bench/sweep/sweep.py report DIR
+    bench/sweep/sweep.py self-test                             # no GPU
 
 Stages, one server per (model, arm):
     boot       time to ready, card and host memory, where the experts went

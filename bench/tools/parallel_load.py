@@ -9,7 +9,7 @@ that tells us whether 8 slots multiply throughput or just divide it.
 Stdlib only. Tokens are counted as streamed delta chunks; treat absolutes as approximate,
 the ratios between levels are the signal.
 
-    python3 bench/parallel_load.py --levels 1,2,4,8 --max-tokens 160 [--url http://127.0.0.1:8080]
+    python3 bench/tools/parallel_load.py --levels 1,2,4,8 --max-tokens 160 [--url http://127.0.0.1:8080]
 """
 import argparse
 import json
