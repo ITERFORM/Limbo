@@ -1061,3 +1061,29 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
 }
 
 }  // namespace limbo::cuda
+
+// ---- test launch interfaces (internal, not part of public API) -------------------------------------------------
+namespace limbo::cuda::test {
+
+void launch_hc_inject_q8_k(const uint8_t* W, const float* x, int xs, float* y, int n_in, int T, cudaStream_t s) {
+    hc_inject_q8_k<<<unsigned(T), 256, 0, s>>>(W, x, xs, y, n_in, T);
+}
+
+void launch_bf16_gemm_k(const uint16_t* W, const float* x, int xs, float* y, int ys,
+                        int n_out, int n_in, int T, int k_per, int splits, cudaStream_t s) {
+    if (splits <= 1) {
+        // Unsplit: single launch directly to y
+        dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), 1);
+        bf16_gemm_k<<<g, 256, 0, s>>>(W, x, xs, y, ys, n_out, n_in, T, k_per);
+    } else {
+        // Split-K: each split writes to y[z*T*ys ... (z+1)*T*ys]
+        dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
+        bf16_gemm_k<<<g, 256, 0, s>>>(W, x, xs, y, ys, n_out, n_in, T, k_per);
+    }
+}
+
+void launch_splitk_sum_k(const float* part, float* y, int ys, int n_out, int T, int splits, cudaStream_t s) {
+    splitk_sum_k<<<dim3(unsigned((n_out + 255) / 256), unsigned(T)), 256, 0, s>>>(part, y, ys, n_out, T, splits);
+}
+
+}  // namespace limbo::cuda::test
