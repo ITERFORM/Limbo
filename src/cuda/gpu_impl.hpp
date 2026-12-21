@@ -729,7 +729,7 @@ struct Gpu::Impl {
     // pages the positions [lo, hi) need (copying a shared one first), then uploads the table if it changed; all on the stream.
     bool pages_for(int lo, int hi);
     bool sync_pt();
-    void page_copy(int dst, int src);
+    bool page_copy(int dst, int src);
     uint64_t n_page_copies = 0;  // pages copied since the start (a prefix cut inside a page, a write into a shared page)
     const int* pt() const;  // the live slot's device table
     static constexpr int kPtRing = 16;
