@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "limbo/check.hpp"
+#include "../src/cuda/gpu_q4e_pf_test_launch.hpp"
+#include "limbo/quants.hpp"
 #include "limbo/quants.hpp"
 #include "limbo/types.hpp"
 
@@ -129,30 +131,28 @@ std::vector<double> hc_inject_q8_oracle(const std::vector<uint8_t>& W, const std
 // Run hc_inject_q8_k on device.
 std::vector<float> run_hc_inject_q8(const std::vector<uint8_t>& W, const std::vector<float>& x,
                                      int xs, int n_in, int T) {
-    // We need to call the kernel directly. Since it's in an anonymous namespace in gpu_q4e_pf.cu,
-    // we can't call it directly. Instead, we'll replicate the kernel logic in the test.
-    // Actually, let's check if we can include the source or if we need a different approach.
-    // The kernel is in namespace limbo::cuda but in an anonymous namespace, so it's not directly callable.
-    // We'll reimplement the kernel logic in the test for correctness verification.
+    // Call the production kernel directly via the test launch interface.
     std::vector<float> y(size_t(T) * kHC, 0.0f);
-    const int nb = n_in / 32;
-    for (int t = 0; t < T; ++t) {
-        for (int h = 0; h < kHC; ++h) {
-            float acc = 0.0f;
-            for (int b = 0; b < nb; ++b) {
-                const uint8_t* blk = W.data() + (h * nb + b) * 34;
-                uint16_t dh = uint16_t(blk[0] | (blk[1] << 8));
-                float d = h2f(dh);
-                const int8_t* q = reinterpret_cast<const int8_t*>(blk + 2);
-                const float* xp = x.data() + size_t(t) * xs + b * 32;
-                float sum = 0.0f;
-                for (int j = 0; j < 32; ++j)
-                    sum += float(q[j]) * xp[j];
-                acc += d * sum;
-            }
-            y[size_t(t) * kHC + h] = acc;
-        }
+    float *d_W = nullptr, *d_x = nullptr, *d_y = nullptr;
+    if (cudaMalloc(&d_W, W.size()) != cudaSuccess ||
+        cudaMalloc(&d_x, size_t(T) * xs * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_y, size_t(T) * kHC * sizeof(float)) != cudaSuccess ||
+        cudaMemcpy(d_W, W.data(), W.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_x, x.data(), size_t(T) * xs * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (d_W) cudaFree(d_W);
+        if (d_x) cudaFree(d_x);
+        if (d_y) cudaFree(d_y);
+        return y;
     }
+    limbo::cuda::test::launch_hc_inject_q8_k(reinterpret_cast<const uint8_t*>(d_W), d_x, xs, d_y, n_in, T);
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(y.data(), d_y, size_t(T) * kHC * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaFree(d_W); cudaFree(d_x); cudaFree(d_y);
+        return std::vector<float>(size_t(T) * kHC, 0.0f);
+    }
+    cudaFree(d_W);
+    cudaFree(d_x);
+    cudaFree(d_y);
     return y;
 }
 
@@ -328,49 +328,65 @@ std::vector<double> bf16_gemm_oracle(const std::vector<uint16_t>& W, const std::
 // Simulate split-K: compute partial sums for each split, then reduce.
 std::vector<float> run_bf16_splitk(const std::vector<uint16_t>& W, const std::vector<float>& x,
                                     int xs, int n_out, int n_in, int T, int splits) {
+    // Call the production kernels directly via the test launch interface.
     const int k_per = (n_in / 32 + splits - 1) / splits * 32;
-    std::vector<float> part(size_t(splits) * T * n_out, 0.0f);
-    for (int z = 0; z < splits; ++z) {
-        int k_beg = z * k_per;
-        int k_end = std::min(n_in, k_beg + k_per);
-        for (int t = 0; t < T; ++t) {
-            for (int n = 0; n < n_out; ++n) {
-                float acc = 0.0f;
-                for (int k = k_beg; k < k_end; ++k) {
-                    float wv = bf16_to_f32(W[size_t(n) * n_in + k]);
-                    acc += wv * x[size_t(t) * xs + k];
-                }
-                part[size_t(z) * T * n_out + size_t(t) * n_out + n] = acc;
-            }
-        }
-    }
-    // Reduce: splitk_sum_k
     std::vector<float> y(size_t(T) * n_out, 0.0f);
-    for (int t = 0; t < T; ++t) {
-        for (int n = 0; n < n_out; ++n) {
-            float a = 0.0f;
-            for (int z = 0; z < splits; ++z)
-                a += part[size_t(z) * T * n_out + size_t(t) * n_out + n];
-            y[size_t(t) * n_out + n] = a;
-        }
+    uint16_t *d_W = nullptr;
+    float *d_x = nullptr, *d_part = nullptr, *d_y = nullptr;
+    if (cudaMalloc(&d_W, W.size() * sizeof(uint16_t)) != cudaSuccess ||
+        cudaMalloc(&d_x, size_t(T) * xs * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_part, size_t(splits) * T * n_out * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_y, size_t(T) * n_out * sizeof(float)) != cudaSuccess ||
+        cudaMemcpy(d_W, W.data(), W.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_x, x.data(), size_t(T) * xs * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (d_W) cudaFree(d_W);
+        if (d_x) cudaFree(d_x);
+        if (d_part) cudaFree(d_part);
+        if (d_y) cudaFree(d_y);
+        return y;
     }
+    // Split-K: each split writes partial sums to d_part
+    limbo::cuda::test::launch_bf16_gemm_k(d_W, d_x, xs, d_part, n_out, n_out, n_in, T, k_per, splits);
+    // Reduce partial sums
+    limbo::cuda::test::launch_splitk_sum_k(d_part, d_y, n_out, n_out, T, splits);
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(y.data(), d_y, size_t(T) * n_out * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaFree(d_W); cudaFree(d_x); cudaFree(d_part); cudaFree(d_y);
+        return std::vector<float>(size_t(T) * n_out, 0.0f);
+    }
+    cudaFree(d_W);
+    cudaFree(d_x);
+    cudaFree(d_part);
+    cudaFree(d_y);
     return y;
 }
 
 // Simulate unsplit (splits=1) for comparison.
 std::vector<float> run_bf16_unsplit(const std::vector<uint16_t>& W, const std::vector<float>& x,
                                      int xs, int n_out, int n_in, int T) {
+    // Call the production kernel directly via the test launch interface.
     std::vector<float> y(size_t(T) * n_out, 0.0f);
-    for (int t = 0; t < T; ++t) {
-        for (int n = 0; n < n_out; ++n) {
-            float acc = 0.0f;
-            for (int k = 0; k < n_in; ++k) {
-                float wv = bf16_to_f32(W[size_t(n) * n_in + k]);
-                acc += wv * x[size_t(t) * xs + k];
-            }
-            y[size_t(t) * n_out + n] = acc;
-        }
+    uint16_t *d_W = nullptr;
+    float *d_x = nullptr, *d_y = nullptr;
+    if (cudaMalloc(&d_W, W.size() * sizeof(uint16_t)) != cudaSuccess ||
+        cudaMalloc(&d_x, size_t(T) * xs * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_y, size_t(T) * n_out * sizeof(float)) != cudaSuccess ||
+        cudaMemcpy(d_W, W.data(), W.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_x, x.data(), size_t(T) * xs * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (d_W) cudaFree(d_W);
+        if (d_x) cudaFree(d_x);
+        if (d_y) cudaFree(d_y);
+        return y;
     }
+    limbo::cuda::test::launch_bf16_gemm_k(d_W, d_x, xs, d_y, n_out, n_out, n_in, T, n_in, 1);
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(y.data(), d_y, size_t(T) * n_out * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaFree(d_W); cudaFree(d_x); cudaFree(d_y);
+        return std::vector<float>(size_t(T) * n_out, 0.0f);
+    }
+    cudaFree(d_W);
+    cudaFree(d_x);
+    cudaFree(d_y);
     return y;
 }
 
