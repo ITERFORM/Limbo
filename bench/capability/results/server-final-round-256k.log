@@ -1,2 +1,0 @@
-01:23:37.819        boot     limbo_serve_gpu  verbose 1  model /home/alca/.cache/huggingface/hub/models--ITERFORM--Cyber-Frost-35B-NVFP4-Q8-PLE/snapshots/7a2df4e88c35c187412798544e7f4bf5a0705771/Cyber-Frost-35B-NVFP4-Q8-ple.gguf  ctx 262,144  slots 2  checkpoints 8
-limbo_serve_gpu: the GPU engine refused to load: cudaSetDevice: out of memory
