@@ -14,7 +14,7 @@ namespace {
 
 constexpr int kDim = 128;   // indexer head width
 constexpr int kHD = 256;    // attention head width
-constexpr int kSelChunk = 64;   // cells gathered at a time
+constexpr int kSelChunk = 32;   // cells gathered at a time
 constexpr int kPart = 512;      // cells a partial covers (a block's run of chunks)
 constexpr int kKS = 258, kVS = 264;   // shared row strides (halves): K odd in words (column reads), V 16-byte rows
 
@@ -80,7 +80,8 @@ __global__ void index_k(const float* kraw, const float* qraw, const float* ikn, 
     }
 }
 
-// s_j = sum_h relu(q_h . pooled_j) / sqrt(128), a thread a block j, the reference's order of operations.
+// s_j = sum_h relu(q_h . pooled_j) / sqrt(128): one warp per key j, each lane reads 4 halfs (uint2, coalesced)
+// so there is zero register spill (no kf[128]) and 16x fewer cache-line transactions on pool.
 __global__ void score_k(const float* qn, const __half* pool, float* scores, size_t stride, const int* pos0, int kp,
                         int heads, float w) {
     __shared__ float q[4 * kDim];
@@ -88,20 +89,24 @@ __global__ void score_k(const float* qn, const __half* pool, float* scores, size
     for (int i = threadIdx.x; i < heads * kDim; i += blockDim.x) q[i] = qn[size_t(t) * heads * kDim + i];
     __syncthreads();
     const int nv = (pos0[0] + t + 1) / kp;
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int j = blockIdx.x * 8 + warp;
     if (j >= nv) return;
-    const __half* pj = pool + size_t(j) * kDim;
-    float kf[kDim];
-#pragma unroll 16
-    for (int d = 0; d < kDim; ++d) kf[d] = h2f(pj[d]);
+    const uint2 raw = *reinterpret_cast<const uint2*>(pool + size_t(j) * kDim + lane * 4);
+    const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+    const float2 a = __half22float2(h2[0]), b = __half22float2(h2[1]);
+    const float kf0 = a.x, kf1 = a.y, kf2 = b.x, kf3 = b.y;
+    const int d0 = lane * 4;
     float sc = 0.0f;
     for (int h = 0; h < heads; ++h) {
-        float qk = 0.0f;
-#pragma unroll 16
-        for (int d = 0; d < kDim; ++d) qk = __fadd_rn(qk, __fmul_rn(q[h * kDim + d], kf[d]));
-        sc = __fadd_rn(sc, __fmul_rn(fmaxf(qk, 0.0f), w));
+        const float4 qv = *reinterpret_cast<const float4*>(q + h * kDim + d0);
+        float qk = __fadd_rn(__fadd_rn(__fmul_rn(qv.x, kf0), __fmul_rn(qv.y, kf1)),
+                             __fadd_rn(__fmul_rn(qv.z, kf2), __fmul_rn(qv.w, kf3)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) qk = __fadd_rn(qk, __shfl_xor_sync(0xffffffffu, qk, o));
+        if (lane == 0) sc = __fadd_rn(sc, __fmul_rn(fmaxf(qk, 0.0f), w));
     }
-    scores[size_t(t) * stride + j] = sc;
+    if (lane == 0) scores[size_t(t) * stride + j] = sc;
 }
 
 // The same three results for a long run of rows, in parallel (index_rows_par). Pooling: a block per block j this run
@@ -242,8 +247,13 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
     const int c = blockIdx.x, kh = blockIdx.y, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int G = n_head / n_kv, nthr = blockDim.x;
     __half* skv = reinterpret_cast<__half*>(sm);                                       // [kSelChunk][kVS]
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __half2* sqh = reinterpret_cast<__half2*>(sm + size_t(kSelChunk) * kVS * sizeof(__half));  // [G][kHD/2]
+    float* sp = reinterpret_cast<float*>(sqh + size_t(G) * (kHD / 2));                          // [G][kSelChunk]
+#else
     float* sq = reinterpret_cast<float*>(sm + size_t(kSelChunk) * kVS * sizeof(__half));  // [G][kHD]
     float* sp = sq + size_t(G) * kHD;                                                   // [G][kSelChunk]
+#endif
     int* spos = reinterpret_cast<int*>(sp + size_t(G) * kSelChunk);                     // [kSelChunk] K row offsets
     int* svb = spos + kSelChunk;                                                        // [kSelChunk] V page + position
     const int pos = pos0[0] + t, nv = (pos + 1) / kp;
@@ -251,7 +261,14 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
     const int n_cells = plain ? pos + 1 : n_top * kp + (pos + 1 - nv * kp);
     if (c * kPart >= n_cells) return;   // the combine reads only the row's own partials
     const int32_t* sl = sel + size_t(t) * n_top;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    for (int i = threadIdx.x; i < G * (kHD / 2); i += nthr) {
+        const float2 qf = *reinterpret_cast<const float2*>(q + (size_t(t) * n_head + size_t(kh) * G) * kHD + 2 * i);
+        sqh[i] = __float22half2_rn(qf);
+    }
+#else
     for (int i = threadIdx.x; i < G * kHD; i += nthr) sq[i] = q[(size_t(t) * n_head + size_t(kh) * G) * kHD + i];
+#endif
     const int h = kh * G + w;
     constexpr int kCpl = kSelChunk / 32;   // cells a lane scores
     float m_run = -INFINITY, s_run = 0.0f, num[8] = {};
@@ -290,9 +307,32 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         float sc[kCpl];
         float m = -INFINITY;
         if (w < G) {
-            const float2* qh = reinterpret_cast<const float2*>(sq + w * kHD);
             float a0[kCpl] = {}, a1[kCpl] = {};
             const __half2* kr = reinterpret_cast<const __half2*>(skv + lane * kKS);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            const __half2* qh = sqh + w * (kHD / 2);
+            for (int d0 = 0; d0 < kHD / 2; d0 += 32) {
+                __half2 hacc[kCpl];
+#pragma unroll
+                for (int k = 0; k < kCpl; ++k) hacc[k] = __float2half2_rn(0.0f);
+#pragma unroll
+                for (int di = 0; di < 32; ++di) {
+                    const int d2 = d0 + di;
+                    const __half2 qv = qh[d2];
+#pragma unroll
+                    for (int k = 0; k < kCpl; ++k) {
+                        hacc[k] = __hfma2(qv, kr[k * 32 * (kKS / 2) + d2], hacc[k]);
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < kCpl; ++k) {
+                    const float2 f = __half22float2(hacc[k]);
+                    a0[k] += f.x;
+                    a1[k] += f.y;
+                }
+            }
+#else
+            const float2* qh = reinterpret_cast<const float2*>(sq + w * kHD);
 #pragma unroll 4
             for (int d2 = 0; d2 < kHD / 2; ++d2) {
                 const float2 qv = qh[d2];
@@ -303,6 +343,7 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
                     a1[k] = fmaf(qv.y, kf.y, a1[k]);
                 }
             }
+#endif
 #pragma unroll
             for (int k = 0; k < kCpl; ++k) {
                 sc[k] = lane + 32 * k < nc ? (a0[k] + a1[k]) * scale : -INFINITY;
@@ -350,6 +391,24 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         __syncthreads();
         if (w < G) {
             const float* ph = sp + w * kSelChunk;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __half2 hnum[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) hnum[j] = __float2half2_rn(0.0f);
+            for (int i = 0; i < nc; ++i) {
+                const __half2 pv = __float2half2_rn(ph[i]);
+                const uint4 raw = *reinterpret_cast<const uint4*>(skv + i * kVS + lane * 8);
+                const __half2* v2 = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) hnum[j] = __hfma2(pv, v2[j], hnum[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(hnum[j]);
+                num[2 * j] += f.x;
+                num[2 * j + 1] += f.y;
+            }
+#else
             for (int i = 0; i < nc; ++i) {
                 const float pv = ph[i];
                 const uint4 raw = *reinterpret_cast<const uint4*>(skv + i * kVS + lane * 8);
@@ -361,6 +420,7 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
                     num[2 * j + 1] = fmaf(pv, f.y, num[2 * j + 1]);
                 }
             }
+#endif
         }
     }
     if (w >= G) return;
@@ -418,7 +478,7 @@ bool index_rows(const float* kraw, const float* qraw, const float* ikn, const fl
 bool select_rows(const float* qn, const __half* pool, float* scores, size_t stride, int32_t* sel, const int* pos0, int T,
                  int nv_max, int kp, int heads, int n_top, cudaStream_t s) {
     if (T < 1 || nv_max < 1) return false;
-    score_k<<<dim3(unsigned((nv_max + 255) / 256), unsigned(T)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads,
+    score_k<<<dim3(unsigned((nv_max + 7) / 8), unsigned(T)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads,
                                                                             1.0f / std::sqrt(float(kDim)));
     select_k<<<T, 1024, 0, s>>>(scores, stride, sel, pos0, kp, n_top);
     return cudaGetLastError() == cudaSuccess;
