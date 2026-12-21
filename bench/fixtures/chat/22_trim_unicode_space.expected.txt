@@ -1,8 +1,12 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
 <|im_start|>user
-padded<|im_end|>
+ 　 padded 
+
+<|im_end|>
 <|im_start|>assistant
-answer<|im_end|>
+<think></think>answer<|im_end|>
 <|im_start|>user
-next<|im_end|>
+  next  <|im_end|>
 <|im_start|>assistant
 <think>

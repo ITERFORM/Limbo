@@ -1,5 +1,8 @@
 <|im_start|>system
-First.
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>system
+First.<|im_end|>
+<|im_start|>system
 Second.<|im_end|>
 <|im_start|>user
 Hi<|im_end|>

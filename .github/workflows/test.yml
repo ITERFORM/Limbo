@@ -122,4 +122,4 @@ jobs:
       # LIMBO_TEST_GGUF must point at a qwen4exp GGUF on the runner for the model-dependent
       # suites; the rest of the CUDA suites are synthetic and need only the GPU.
       - name: Build and run the full suite
-        run: make test
+        run: make -j"$(nproc)" test

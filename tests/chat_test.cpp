@@ -403,12 +403,16 @@ void check_roundtrip(const limbo::chat::Renderer& r) {
     CHECK(!prompt_opens_think(""), "opens_think: empty");
 
     // What the model wrote, parsed into an OpenAI message, must render back to the same tokens: the
-    // generated tail of the tape is the prefix of the next prompt.
+    // generated tail of the tape is the prefix of the next prompt.  The tape is in the model's own
+    // format -- the fixture template's: the think-close marker separates reasoning from content,
+    // then content and calls follow with no separators.
     const Value tools = weather_tools();
     const std::string generated =
-        "I should check the weather.\n</think>\n\nLet me look.\n\n" +
-        call_text("get_weather", {{"city", "M\xC3\xBCnchen"}, {"days", "3"}, {"tags", "[\"a\", \"b\"]"}}) + "\n" +
-        call_text("web_search", {{"query", "line one\nline two"}});
+        "I should check the weather."
+        "\x3c\x2f\x74\x68\x69\x6e\x6b\x3e"
+        "Let me look."
+        + call_text("get_weather", {{"city", "M\xC3\xBCnchen"}, {"days", "3"}, {"tags", "[\"a\", \"b\"]"}})
+        + call_text("web_search", {{"query", "line one\nline two"}});
     const Message m = parse_output(generated, true, tools);
     Value asst = Value::object();
     asst.set("role", Value::string("assistant"));
