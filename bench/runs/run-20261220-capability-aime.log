@@ -1,0 +1,61 @@
+[capability] 2026-12-20T16:46:05+01:00 driver pid 1813192; cmdline: limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 --spec dflash --draft-model /home/alca/models/dflash2-cyber-frost --draft-quant bf16 -v -vv --vvv --ctx 142000 --mmproj /home/alca/projects/limbo-engine/data/nvfp4/mmproj-Cyber-Frost-35B-BF16.gguf 
+[capability] 2026-12-20T16:46:05+01:00 stopping the daily driver
+[capability] 2026-12-20T16:46:09+01:00 VRAM now: 509 MiB, 0 %
+[capability] 2026-12-20T16:46:09+01:00 booting bench server: -m PLE gguf, 8 slots @ 65536, --spec off (q8 KV default)
+[capability] 2026-12-20T16:46:59+01:00 bench server up: {"default_generation_settings":{"id":0,"n_ctx":65536},"total_slots":8,"n_ctx":65536,"model_alias":"Cyber Frost Nvfp4","model_path":"Cyber-Frost-35B-NVFP4-Q8-ple.gguf","chat_template":"{#- Qwen4 Jinja chat template for co
+[capability] suite aime2024_30: 30 items, 0 already done, 30 to run (concurrency 8, t=1.0 top_p=0.95 top_k=20 effort=xhigh max_tokens=65536)
+  [1/30] aime24_69: OK (gold 116, pred 116, stop, 632 tok, 45.0 s)
+  [2/30] aime24_60: OK (gold 204, pred 204, stop, 826 tok, 56.6 s)
+  [3/30] aime24_84: OK (gold 033, pred 33, stop, 1092 tok, 72.2 s)
+  [4/30] aime24_79: OK (gold 321, pred 321, stop, 1173 tok, 78.2 s)
+  [5/30] aime24_72: OK (gold 540, pred 540, stop, 765 tok, 46.9 s)
+  [6/30] aime24_86: OK (gold 055, pred 55, stop, 1450 tok, 95.6 s)
+  [7/30] aime24_68: OK (gold 809, pred 809, stop, 1599 tok, 105.0 s)
+  [8/30] aime24_67: OK (gold 025, pred 25, stop, 1083 tok, 66.4 s)
+  [9/30] aime24_65: OK (gold 104, pred 104, stop, 1949 tok, 126.4 s)
+  [10/30] aime24_75: OK (gold 073, pred 73, stop, 985 tok, 60.7 s)
+  [11/30] aime24_74: OK (gold 480, pred 480, stop, 1828 tok, 111.0 s)
+  [12/30] aime24_61: OK (gold 113, pred 113, stop, 3622 tok, 228.1 s)
+  [13/30] aime24_70: OK (gold 104, pred 104, stop, 2033 tok, 124.8 s)
+  [14/30] aime24_83: OK (gold 045, pred 45, stop, 3025 tok, 189.6 s)
+  [15/30] aime24_66: OK (gold 721, pred 721, stop, 2987 tok, 187.4 s)
+  [16/30] aime24_80: OK (gold 211, pred 211, stop, 3192 tok, 212.2 s)
+  [17/30] aime24_77: OK (gold 601, pred 601, stop, 4809 tok, 315.6 s)
+  [18/30] aime24_87: OK (gold 699, pred 699, stop, 5821 tok, 388.4 s)
+  [19/30] aime24_82: OK (gold 236, pred 236, stop, 6469 tok, 430.3 s)
+  [20/30] aime24_76: OK (gold 468, pred 468, stop, 3116 tok, 213.8 s)
+  [21/30] aime24_88: OK (gold 127, pred 127, stop, 6454 tok, 440.6 s)
+  [22/30] aime24_64: OK (gold 110, pred 110, stop, 5728 tok, 416.6 s)
+  [23/30] aime24_73: OK (gold 197, pred 197, stop, 11040 tok, 785.2 s)
+  [24/30] aime24_89: OK (gold 902, pred 902, stop, 10938 tok, 778.2 s)
+  [25/30] aime24_78: wrong (gold 023, pred None, length, 15359 tok, 1051.6 s)
+  [26/30] aime24_71: wrong (gold 294, pred None, length, 16782 tok, 1109.5 s)
+  [27/30] aime24_85: OK (gold 080, pred 80, stop, 14752 tok, 965.0 s)
+  [28/30] aime24_63: wrong (gold 385, pred None, length, 14698 tok, 783.1 s)
+  [29/30] aime24_62: OK (gold 371, pred 371, stop, 32905 tok, 1556.3 s)
+  [30/30] aime24_81: wrong (gold 315, pred None, length, 39687 tok, 1707.2 s)
+[capability] aime2024_30: 26/30 (86.67%), 4 capped, 216799 completion tokens, this leg 2377.7s
+{
+  "suite": "aime2024_30",
+  "n_items": 30,
+  "correct": 26,
+  "accuracy_pct": 86.67,
+  "capped_length": 4,
+  "completion_tokens_total": 216799,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "reasoning_effort": "xhigh",
+    "max_tokens": 65536,
+    "enable_thinking": true
+  },
+  "wall_s_this_leg": 2377.7,
+  "results_file": "/home/alca/projects/limbo-engine/bench/capability/results/2026-12-20-aime2024-30-nvfp4-q8-ple-limbo-4060ti.jsonl",
+  "ts": "2026-12-20T17:26:37+0100"
+}
+[capability] 2026-12-20T17:26:37+01:00 capability run exit code: 0
+[capability] 2026-12-20T17:26:38+01:00 restarting the daily driver: limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 --spec dflash --draft-model /home/alca/models/dflash2-cyber-frost --draft-quant bf16 -v -vv --vvv --ctx 142000 --mmproj /home/alca/projects/limbo-engine/data/nvfp4/mmproj-Cyber-Frost-35B-BF16.gguf 
+[capability] 2026-12-20T17:26:38+01:00 restart pid 1946805
+[capability] 2026-12-20T17:27:18+01:00 :8080 check: {"default_generation_settings":{"id":0,"n_ctx":142000},"total_slots":7,"n_ctx":142000,"model_alias":"Cyber Frost Nvfp4","model_path":"Cyber-Frost-35B-NVFP4-Q8-ple.gguf","chat_template":"{#- Qwen4 Jinja chat template for 
+[capability] 2026-12-20T17:27:18+01:00 done 2026-12-20T17:27:18+01:00

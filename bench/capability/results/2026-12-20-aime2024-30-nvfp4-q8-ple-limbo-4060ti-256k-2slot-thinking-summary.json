@@ -1,0 +1,19 @@
+{
+  "suite": "aime2024_30",
+  "n_items": 30,
+  "correct": 28,
+  "accuracy_pct": 93.33,
+  "capped_length": 1,
+  "completion_tokens_total": 247998,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "reasoning_effort": "xhigh",
+    "max_tokens": 65536,
+    "enable_thinking": true
+  },
+  "wall_s_this_leg": 4144.9,
+  "results_file": "/home/alca/projects/limbo-engine/bench/capability/results/2026-12-20-aime2024-30-nvfp4-q8-ple-limbo-4060ti-256k-2slot-thinking.jsonl",
+  "ts": "2026-12-20T18:58:02+0100"
+}

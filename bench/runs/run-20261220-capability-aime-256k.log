@@ -1,0 +1,117 @@
+[capability-256k] 2026-12-20T17:48:08+01:00 driver pid 1946805; cmdline: limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 --spec dflash --draft-model /home/alca/models/dflash2-cyber-frost --draft-quant bf16 -v -vv --vvv --ctx 142000 --mmproj /home/alca/projects/limbo-engine/data/nvfp4/mmproj-Cyber-Frost-35B-BF16.gguf 
+[capability-256k] 2026-12-20T17:48:08+01:00 stopping the daily driver
+[capability-256k] 2026-12-20T17:48:12+01:00 VRAM now: 532 MiB, 4 %
+[capability-256k] 2026-12-20T17:48:12+01:00 booting bench server: -m PLE gguf, 2 slots @ 262144, --spec off (KV auto)
+[capability-256k] 2026-12-20T17:48:57+01:00 bench server up: {"default_generation_settings":{"id":0,"n_ctx":262144},"total_slots":2,"n_ctx":262144,"model_alias":"Cyber Frost Nvfp4","model_path":"Cyber-Frost-35B-NVFP4-Q8-ple.gguf","chat_template":"{#- Qwen4 Jinja chat template for 
+17:48:56.830        pool     262656 positions in 1026 pages of 256 shared by 2 slots
+17:48:56.830        kv       q8, 1026 pages x 256 positions = 262,656 positions for all slots, 2.66 GiB (10.6 KiB a position, every full-attention layer)
+[capability-256k] 2026-12-20T17:48:57+01:00 leg A: thinking ON (xhigh), concurrency 2
+[capability] suite aime2024_30: 30 items, 0 already done, 30 to run (concurrency 2, thinking on, t=1.0 top_p=0.95 top_k=20 effort=xhigh max_tokens=65536)
+  [1/30] aime24_60: OK (gold 204, pred 204, stop, 710 tok, 24.5 s)
+  [2/30] aime24_69: OK (gold 116, pred 116, stop, 2028 tok, 64.4 s)
+  [3/30] aime24_79: OK (gold 321, pred 321, stop, 1329 tok, 41.4 s)
+  [4/30] aime24_84: OK (gold 033, pred 33, stop, 976 tok, 29.5 s)
+  [5/30] aime24_65: OK (gold 104, pred 104, stop, 1678 tok, 49.1 s)
+  [6/30] aime24_86: OK (gold 055, pred 55, stop, 1508 tok, 45.7 s)
+  [7/30] aime24_61: OK (gold 113, pred 113, stop, 5348 tok, 159.5 s)
+  [8/30] aime24_68: OK (gold 809, pred 809, stop, 1987 tok, 59.7 s)
+  [9/30] aime24_72: OK (gold 540, pred 540, stop, 1501 tok, 42.8 s)
+  [10/30] aime24_67: OK (gold 025, pred 25, stop, 1236 tok, 35.6 s)
+  [11/30] aime24_83: OK (gold 045, pred 45, stop, 2190 tok, 62.6 s)
+  [12/30] aime24_74: OK (gold 480, pred 480, stop, 2368 tok, 69.5 s)
+  [13/30] aime24_75: OK (gold 073, pred 73, stop, 707 tok, 23.6 s)
+  [14/30] aime24_66: OK (gold 721, pred 721, stop, 2327 tok, 67.9 s)
+  [15/30] aime24_82: OK (gold 236, pred 236, stop, 4222 tok, 139.9 s)
+  [16/30] aime24_70: OK (gold 104, pred 104, stop, 9125 tok, 284.8 s)
+  [17/30] aime24_77: OK (gold 601, pred 601, stop, 2888 tok, 87.7 s)
+  [18/30] aime24_80: OK (gold 211, pred 211, stop, 3358 tok, 99.5 s)
+  [19/30] aime24_73: OK (gold 197, pred 197, stop, 5827 tok, 180.9 s)
+  [20/30] aime24_87: OK (gold 699, pred 699, stop, 12434 tok, 384.0 s)
+  [21/30] aime24_88: OK (gold 127, pred 127, stop, 5741 tok, 178.8 s)
+  [22/30] aime24_78: OK (gold 023, pred 23, stop, 7025 tok, 219.2 s)
+  [23/30] aime24_89: OK (gold 902, pred 902, stop, 12247 tok, 376.9 s)
+  [24/30] aime24_76: OK (gold 468, pred 468, stop, 2421 tok, 73.6 s)
+  [25/30] aime24_71: OK (gold 294, pred 294, stop, 11554 tok, 357.8 s)
+  [26/30] aime24_64: OK (gold 110, pred 110, stop, 12451 tok, 403.0 s)
+  [27/30] aime24_62: OK (gold 371, pred 371, stop, 9648 tok, 313.0 s)
+  [28/30] aime24_85: OK (gold 080, pred 80, stop, 18244 tok, 592.4 s)
+  [29/30] aime24_63: wrong (gold 385, pred 384, stop, 39384 tok, 1293.7 s)
+  [30/30] aime24_81: wrong (gold 315, pred None, length, 65536 tok, 1955.4 s)
+[capability] aime2024_30: 28/30 (93.33%), 1 capped, 247998 completion tokens, this leg 4144.9s
+{
+  "suite": "aime2024_30",
+  "n_items": 30,
+  "correct": 28,
+  "accuracy_pct": 93.33,
+  "capped_length": 1,
+  "completion_tokens_total": 247998,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "reasoning_effort": "xhigh",
+    "max_tokens": 65536,
+    "enable_thinking": true
+  },
+  "wall_s_this_leg": 4144.9,
+  "results_file": "/home/alca/projects/limbo-engine/bench/capability/results/2026-12-20-aime2024-30-nvfp4-q8-ple-limbo-4060ti-256k-2slot-thinking.jsonl",
+  "ts": "2026-12-20T18:58:02+0100"
+}
+[capability-256k] 2026-12-20T18:58:02+01:00 leg A exit code: 0
+[capability-256k] 2026-12-20T18:58:02+01:00 leg B: thinking OFF, concurrency 2
+[capability] suite aime2024_30: 30 items, 0 already done, 30 to run (concurrency 2, thinking off, t=1.0 top_p=0.95 top_k=20 effort=off max_tokens=65536)
+  [1/30] aime24_60: OK (gold 204, pred 204, stop, 587 tok, 18.4 s)
+  [2/30] aime24_69: OK (gold 116, pred 116, stop, 1066 tok, 32.3 s)
+  [3/30] aime24_84: OK (gold 033, pred 33, stop, 1181 tok, 33.3 s)
+  [4/30] aime24_79: OK (gold 321, pred 321, stop, 1856 tok, 53.4 s)
+  [5/30] aime24_65: OK (gold 104, pred 104, stop, 1395 tok, 40.1 s)
+  [6/30] aime24_86: OK (gold 055, pred 55, stop, 1224 tok, 36.1 s)
+  [7/30] aime24_68: wrong (gold 809, pred 405, stop, 1679 tok, 50.2 s)
+  [8/30] aime24_72: OK (gold 540, pred 540, stop, 4708 tok, 145.0 s)
+  [9/30] aime24_67: OK (gold 025, pred 25, stop, 850 tok, 25.8 s)
+  [10/30] aime24_83: wrong (gold 045, pred 49, stop, 1136 tok, 34.5 s)
+  [11/30] aime24_74: OK (gold 480, pred 480, stop, 1630 tok, 49.8 s)
+  [12/30] aime24_75: OK (gold 073, pred 73, stop, 1331 tok, 41.2 s)
+  [13/30] aime24_61: OK (gold 113, pred 113, stop, 14645 tok, 444.3 s)
+  [14/30] aime24_70: OK (gold 104, pred 104, stop, 3294 tok, 98.5 s)
+  [15/30] aime24_82: wrong (gold 236, pred 246, stop, 830 tok, 24.7 s)
+  [16/30] aime24_77: wrong (gold 601, pred 7, stop, 2158 tok, 66.6 s)
+  [17/30] aime24_66: OK (gold 721, pred 721, stop, 12735 tok, 394.4 s)
+  [18/30] aime24_87: OK (gold 699, pred 699, stop, 7190 tok, 226.8 s)
+  [19/30] aime24_80: wrong (gold 211, pred 13, stop, 1930 tok, 58.2 s)
+  [20/30] aime24_73: wrong (gold 197, pred 3371, stop, 2593 tok, 76.9 s)
+  [21/30] aime24_88: wrong (gold 127, pred 403, stop, 2525 tok, 76.5 s)
+  [22/30] aime24_78: OK (gold 023, pred 23, stop, 1056 tok, 30.7 s)
+  [23/30] aime24_71: OK (gold 294, pred 294, stop, 480 tok, 14.7 s)
+  [24/30] aime24_76: wrong (gold 468, pred 104, stop, 1340 tok, 40.8 s)
+  [25/30] aime24_64: wrong (gold 110, pred 134, stop, 4829 tok, 152.9 s)
+  [26/30] aime24_85: wrong (gold 080, pred 200, stop, 1050 tok, 32.5 s)
+  [27/30] aime24_89: OK (gold 902, pred 902, stop, 10750 tok, 333.7 s)
+  [28/30] aime24_81: wrong (gold 315, pred 15, stop, 664 tok, 20.5 s)
+  [29/30] aime24_62: wrong (gold 371, pred 453, stop, 3196 tok, 99.1 s)
+  [30/30] aime24_63: wrong (gold 385, pred 72, stop, 1678 tok, 47.8 s)
+[capability] aime2024_30: 17/30 (56.67%), 0 capped, 91586 completion tokens, this leg 1405.3s
+{
+  "suite": "aime2024_30",
+  "n_items": 30,
+  "correct": 17,
+  "accuracy_pct": 56.67,
+  "capped_length": 0,
+  "completion_tokens_total": 91586,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "reasoning_effort": "off",
+    "max_tokens": 65536,
+    "enable_thinking": false
+  },
+  "wall_s_this_leg": 1405.3,
+  "results_file": "/home/alca/projects/limbo-engine/bench/capability/results/2026-12-20-aime2024-30-nvfp4-q8-ple-limbo-4060ti-256k-2slot-nothinking.jsonl",
+  "ts": "2026-12-20T19:21:27+0100"
+}
+[capability-256k] 2026-12-20T19:21:27+01:00 leg B exit code: 0
+[capability-256k] 2026-12-20T19:21:29+01:00 restarting the daily driver: limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 --spec dflash --draft-model /home/alca/models/dflash2-cyber-frost --draft-quant bf16 -v -vv --vvv --ctx 142000 --mmproj /home/alca/projects/limbo-engine/data/nvfp4/mmproj-Cyber-Frost-35B-BF16.gguf 
+[capability-256k] 2026-12-20T19:21:29+01:00 restart pid 2272877
+[capability-256k] 2026-12-20T19:22:14+01:00 :8080 check: {"default_generation_settings":{"id":0,"n_ctx":142000},"total_slots":7,"n_ctx":142000,"model_alias":"Cyber Frost Nvfp4","model_path":"Cyber-Frost-35B-NVFP4-Q8-ple.gguf","chat_template":"{#- Qwen4 Jinja chat template for 
+[capability-256k] 2026-12-20T19:22:14+01:00 done 2026-12-20T19:22:14+01:00

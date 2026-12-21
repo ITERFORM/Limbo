@@ -1,0 +1,27 @@
+[script] 2026-12-20T16:27:27+01:00 brain comparison run starting (model: /home/alca/.cache/huggingface/hub/models--Saiko016--Cyber-Frost-35B-NVFP4-GGUF/snapshots/b33a0ff7ead6ddc16c4054451479d98ee49e6ba1/Cyber-Frost-35B-NVFP4-Q8.gguf)
+[script] giving the in-flight turn 120 s before touching :8080
+[script] stopping the daily driver: 1782046 limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 --spec dflash --draft-model /home/alca/models/dflash2-cyber-frost --draft-quant bf16 -v -vv --vvv --ctx 142000 --mmproj /home/alca/projects/limbo-engine/data/nvfp4/mmproj-Cyber-Frost-35B-BF16.gguf;
+[script] VRAM now: 518 MiB, 16380 MiB
+[script] 2026-12-20T16:29:30+01:00 inception run: cyber-frost-brain-nvfp4-q8-nople (q8 KV, same settings as the card's q8 column)
+Traceback (most recent call last):
+  File "/home/alca/projects/limbo-engine/bench/inception.py", line 27, in <module>
+    sys.exit(main())  # noqa: F405
+             ~~~~^^
+  File "/home/alca/projects/limbo-engine/bench/limbo_bench/cli.py", line 101, in main
+    return bench_main(sys.argv[1:])
+  File "/home/alca/projects/limbo-engine/bench/limbo_bench/cli.py", line 95, in bench_main
+    print(table([run_all(a, flags)]))
+                 ~~~~~~~^^^^^^^^^^
+  File "/home/alca/projects/limbo-engine/bench/limbo_bench/run.py", line 95, in run_all
+    with boot_ctx as srv:
+         ^^^^^^^^
+  File "/home/alca/projects/limbo-engine/bench/limbo_bench/server.py", line 95, in __enter__
+    raise RuntimeError("the server did not come up: " + tail)
+RuntimeError: the server did not come up: 16:29:30.644        boot     limbo_serve_gpu  verbose 1  model /home/alca/.cache/huggingface/hub/models--Saiko016--Cyber-Frost-35B-NVFP4-GGUF/snapshots/b33a0ff7ead6ddc16c4054451479d98ee49e6ba1/Cyber-Frost-35B-NVFP4-Q8.gguf  ctx 65,536  slots 8  checkpoints 16
+limbo_serve_gpu: the GPU engine refused to load: gpu: the model has no tensor per_layer_token_embd.weight
+
+[script] 2026-12-20T16:29:31+01:00 brain column exit code: 1
+[script] 2026-12-20T16:29:31+01:00 restarting the daily driver
+[script] restart pid 1813192
+[script] :8080 check: {"default_generation_settings":{"id":0,"n_ctx":142000},"total_slots":4,"n_ctx":142000,"model_alias":"Cyber Frost Nvfp4","model_path":"Cyber-Frost-35B-NVFP4-Q8-ple.gguf","chat_template":"{#- Qwen4 Jinj
+[script] done 2026-12-20T16:30:31+01:00

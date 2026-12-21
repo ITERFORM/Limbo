@@ -1,0 +1,47 @@
+[script] 2026-12-20T21:14:12+01:00 256k q8 2-slot re-run starting
+[script] giving the in-flight turn 120 s before touching :8080
+[script] stopping the daily driver: 2272877 limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 --spec dflash --draft-model /home/alca/models/dflash2-cyber-frost --draft-quant bf16 -v -vv --vvv --ctx 142000 --mmproj /home/alca/projects/limbo-engine/data/nvfp4/mmproj-Cyber-Frost-35B-BF16.gguf;
+[script] VRAM now: 513 MiB, 16380 MiB
+[script] 2026-12-20T21:16:15+01:00 inception run: cyber-frost-nvfp4-ple-2slot-256k-noreason (q8 KV)
+inception: cyber-frost-nvfp4-ple-2slot-256k-noreason  ctx 262144  slots 2  port 58847
+  alone, dream 1: escaped, depth 5/5, 18 calls, cache 86.7%, 93 s
+  alone, dream 2: escaped, depth 5/5, 18 calls, cache 71.5%, 111 s
+  alone, dream 3: escaped, depth 5/5, 19 calls, cache 85.3%, 88 s
+  together x1: 1/1 back, kick True, bled 0, 26.8 tok/s, 18 s
+  together x2: 2/2 back, kick True, bled 0, 42.0 tok/s, 30 s
+  together x4: 4/4 back, kick True, bled 0, 40.1 tok/s, 104 s
+  together x8: 6/8 back, kick False, bled 0, None tok/s, 900 s
+inception: wrote bench/results/2026-12-20-cyber-frost-nvfp4-ple-2slot-256k-noreason.json
+| run                                          | cyber-frost-nvfp4-ple-2slot-256k-noreason |
+|:---------------------------------------------|------------------------------------------:|
+| **the setting**                              |                                           |
+| date                                         |                                2026-12-20 |
+| K/V cache                                    |                                        q8 |
+| speculation                                  |                                       off |
+| context                                      |                                   262,144 |
+| slots                                        |                                         2 |
+| experts on the card                          |                                     4,160 |
+| **one agent, alone**                         |                                           |
+| dreams escaped                               |                                    3 of 3 |
+| layers right                                 |                                 5.00 of 5 |
+| decode, tokens a second                      |                                      40.3 |
+| prefill, tokens a second                     |                                       698 |
+| answered from the cache                      |                                    81.2 % |
+| **agents at once, tokens a second in total** |                                           |
+| 1 agent                                      |                                      41.4 |
+| 2 agents                                     |                                      56.4 |
+| 4 agents                                     |                                     104.4 |
+| 8 agents                                     |                                     203.2 |
+| **did they all get out**                     |                                           |
+| agents back, per step                        |                     1/1 · 2/2 · 4/4 · 6/8 |
+| words that crossed rooms (must be 0)         |                                         0 |
+
+Alone: one agent plays the puzzle three times by itself; decode and prefill are the server's own timings while it plays.
+At once: tokens a second decoded in total with that many agents on the server (agents times the mean speed of one stream
+while it generates, server timings; a room that thinks for ever cannot hold it up). Back: agents that got out, per step.
+Crossed rooms: words that moved from one agent's room into another's. Compare columns of one model file only.
+[script] 2026-12-20T21:39:33+01:00 256k run exit code: 0
+[script] 2026-12-20T21:39:33+01:00 restarting the daily driver
+[script] restart pid 2498971
+[script] :8080 check: {"default_generation_settings":{"id":0,"n_ctx":142000},"total_slots":7,"n_ctx":142000,"model_alias":"Cyber Frost Nvfp4","model_path":"Cyber-Frost-35B-NVFP4-Q8-ple.gguf","chat_template":"{#- Qwen4 Jinj
+[script] done 2026-12-20T21:40:23+01:00

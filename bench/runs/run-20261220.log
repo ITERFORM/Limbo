@@ -1,0 +1,98 @@
+[script] 2026-12-20T15:34:39+01:00 fresh README comparison run starting
+[script] giving the in-flight turn 120 s before touching :8080
+[script] stopping the daily driver: 1643512 limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 --spec dflash --draft-model /home/alca/models/dflash2-cyber-frost --draft-quant bf16 -v -vv --vvv --ctx 142000 --mmproj data/nvfp4/mmproj-Cyber-Frost-35B-BF16.gguf;
+[script] VRAM now: 743 MiB, 16380 MiB
+[script] 2026-12-20T15:36:41+01:00 e2e: booting -hf without --spec (expect drafter auto-promotion)
+[script] e2e: server ready: {"default_generation_settings":{"id":0,"n_ctx":65536},"total_slots":4,"n_ctx":65536,"model_alias":"Cyber Frost Nvfp4","model_path":"Cyber-Frost-35B-NVFP4-Q8-ple
+[script] e2e: drafter evidence from build/tmp/e2e-autopromo-20261220.log:
+limbo_serve_gpu: drafter Blackfrost-AI/Cyber-Frost-35B-DFlash2 (Cyber-Frost-35B's dflash drafter, 1 quant) -> /home/alca/.cache/huggingface/hub/models--Blackfrost-AI--Cyber-Frost-35B-DFlash2/snapshots/25e32e51fafed76458fcd12c9581183178f2f0f5
+limbo_serve_gpu: the drafter is the spec: --spec dflash --draft-quant bf16 (auto would keep the MTP layer and the ngram tape)
+dflash: admitted leaving 173 MiB free -- under the 450 MiB target; raise LIMBO_Q4E_HEADROOM_MB to shrink the expert slab and leave more
+15:37:26.456        kv       budget 2,626 MiB (3,042 free with the pool made at open, less the 256 MiB reserve and a 160 MiB slack); the pool for 264 pages (65536 positions + a page per slot) plus 8 slot(s) with 2 checkpoint slots each needs: f16 3,164 MiB (no); q8 2,545 MiB (fits) <- chosen; q4 2,215 MiB (fits); auto takes the most exact format that fits; the DFlash2 drafter takes 969 MiB with 8 context(s)
+15:37:26.456        mtp      not loaded (--spec ngram, no block in the file, or it did not fit); windows calibrated: plain row 20.3 ms, windows of 2/3/4/8 rows 25.6/26.2/28.6/38.7 ms
+15:37:26.456        dflash   /home/alca/.cache/huggingface/hub/models--Blackfrost-AI--Cyber-Frost-35B-DFlash2/snapshots/25e32e51fafed76458fcd12c9581183178f2f0f5, matrices in bf16, candidates from the first 65,536 ids, one pass drafts up to 7 tokens (3.2 ms; plain row 20.3 ms); a context of 2,048 positions a slot (10 MiB); fed by every pass, chosen per cycle by tokens per ms, k by the drafts' own confidence
+15:37:26.456        ngram    off (--spec mtp or off)
+15:37:26.456        vram     DFlash2 drafter      608 MiB  weights, scratch, stages and 4 contexts of 10 MiB
+limbo_serve_gpu: Cyber Frost Nvfp4 ctx 65536, NVIDIA GeForce RTX 4060 Ti, 12.50 GB of VRAM, K/V q8 (auto: a pool of 264 pages = 67584 positions for all slots, 8 slots planned with 2 checkpoint slots each, in 2626 MiB above the reserve and a 160 MiB slack; f16 needs 3052 MiB), prefill planes 2 chunk 4096, speculation DFlash2 (row 20.3 ms, windows of 2/3/4 rows 25.6/26.2/28.6, block step 0.0, drafter 3.2), listening on http://127.0.0.1:8080
+[script] 2026-12-20T15:37:28+01:00 inception run: cyber-frost-nvfp4-ple (q8 KV)
+inception: cyber-frost-nvfp4-ple  ctx 65536  slots 8  port 39029
+  alone, dream 1: escaped, depth 5/5, 18 calls, cache 83.5%, 91 s
+  alone, dream 2: escaped, depth 5/5, 18 calls, cache 75.0%, 103 s
+  alone, dream 3: escaped, depth 5/5, 20 calls, cache 88.0%, 98 s
+  together x1: 1/1 back, kick True, bled 0, 26.9 tok/s, 19 s
+  together x2: 2/2 back, kick True, bled 0, 38.3 tok/s, 110 s
+  together x4: 3/4 back, kick False, bled 0, 50.1 tok/s, 51 s
+  together x8: 6/8 back, kick False, bled 0, 54.6 tok/s, 244 s
+inception: wrote bench/results/2026-12-20-cyber-frost-nvfp4-ple.json
+| run                                          | cyber-frost-nvfp4-ple |
+|:---------------------------------------------|----------------------:|
+| **the setting**                              |                       |
+| date                                         |            2026-12-20 |
+| K/V cache                                    |                    q8 |
+| speculation                                  |                   off |
+| context                                      |                65,536 |
+| slots                                        |                     8 |
+| experts on the card                          |                 5,080 |
+| **one agent, alone**                         |                       |
+| dreams escaped                               |                3 of 3 |
+| layers right                                 |             5.00 of 5 |
+| decode, tokens a second                      |                  41.4 |
+| prefill, tokens a second                     |                   741 |
+| answered from the cache                      |                82.7 % |
+| **agents at once, tokens a second in total** |                       |
+| 1 agent                                      |                  42.5 |
+| 2 agents                                     |                  66.4 |
+| 4 agents                                     |                  75.2 |
+| 8 agents                                     |                 120.0 |
+| **did they all get out**                     |                       |
+| agents back, per step                        | 1/1 · 2/2 · 3/4 · 6/8 |
+| words that crossed rooms (must be 0)         |                     0 |
+
+Alone: one agent plays the puzzle three times by itself; decode and prefill are the server's own timings while it plays.
+At once: tokens a second decoded in total with that many agents on the server (agents times the mean speed of one stream
+while it generates, server timings; a room that thinks for ever cannot hold it up). Back: agents that got out, per step.
+Crossed rooms: words that moved from one agent's room into another's. Compare columns of one model file only.
+[script] 2026-12-20T15:50:13+01:00 q8 column exit code: 0
+[script] 2026-12-20T15:50:13+01:00 inception run: cyber-frost-nvfp4-ple-kv-f16 (--kv f16)
+inception: cyber-frost-nvfp4-ple-kv-f16  ctx 65536  slots 8  port 59401
+  alone, dream 1: escaped, depth 5/5, 18 calls, cache 86.6%, 75 s
+  alone, dream 2: escaped, depth 5/5, 21 calls, cache 79.0%, 86 s
+  alone, dream 3: woke up wrong, depth 4/5, 18 calls, cache 84.6%, 82 s
+  together x1: 1/1 back, kick True, bled 0, 30.0 tok/s, 16 s
+  together x2: 2/2 back, kick True, bled 0, 45.2 tok/s, 24 s
+  together x4: 4/4 back, kick True, bled 0, 49.8 tok/s, 76 s
+  together x8: 4/8 back, kick False, bled 0, None tok/s, 900 s
+inception: wrote bench/results/2026-12-20-cyber-frost-nvfp4-ple-kv-f16.json
+| run                                          | cyber-frost-nvfp4-ple-kv-f16 |
+|:---------------------------------------------|-----------------------------:|
+| **the setting**                              |                              |
+| date                                         |                   2026-12-20 |
+| K/V cache                                    |                          f16 |
+| speculation                                  |                          off |
+| context                                      |                       65,536 |
+| slots                                        |                            8 |
+| experts on the card                          |                        4,800 |
+| **one agent, alone**                         |                              |
+| dreams escaped                               |                       2 of 3 |
+| layers right                                 |                    4.67 of 5 |
+| decode, tokens a second                      |                         43.4 |
+| prefill, tokens a second                     |                          741 |
+| answered from the cache                      |                       83.1 % |
+| **agents at once, tokens a second in total** |                              |
+| 1 agent                                      |                         43.8 |
+| 2 agents                                     |                         56.4 |
+| 4 agents                                     |                         90.0 |
+| 8 agents                                     |                        108.0 |
+| **did they all get out**                     |                              |
+| agents back, per step                        |        1/1 · 2/2 · 4/4 · 4/8 |
+| words that crossed rooms (must be 0)         |                            0 |
+
+Alone: one agent plays the puzzle three times by itself; decode and prefill are the server's own timings while it plays.
+At once: tokens a second decoded in total with that many agents on the server (agents times the mean speed of one stream
+while it generates, server timings; a room that thinks for ever cannot hold it up). Back: agents that got out, per step.
+Crossed rooms: words that moved from one agent's room into another's. Compare columns of one model file only.
+[script] 2026-12-20T16:11:53+01:00 f16 column exit code: 0
+[script] 2026-12-20T16:11:53+01:00 restarting the daily driver
+[script] restart pid 1782046
+[script] :8080 check: {"default_generation_settings":{"id":0,"n_ctx":142000},"total_slots":7,"n_ctx":142000,"model_alias":"Cyber Frost Nvfp4","model_path":"Cyber-Frost-35B-NVFP4-Q8-ple.gguf","chat_template":"{#- Qwen4 Jinj
+[script] done 2026-12-20T16:12:43+01:00

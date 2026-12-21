@@ -1,0 +1,688 @@
+17:48:12.623        boot     limbo_serve_gpu  verbose 1  model /home/alca/.cache/huggingface/hub/models--ITERFORM--Cyber-Frost-35B-NVFP4-Q8-PLE/snapshots/7a2df4e88c35c187412798544e7f4bf5a0705771/Cyber-Frost-35B-NVFP4-Q8-ple.gguf  ctx 262,144  slots 2  checkpoints 8
+q4e experts: 4160 in VRAM (6.86 GiB), 6080 in pinned RAM (10.61 GiB), 0 on the drive; warm 38.8 s
+17:48:56.828        boot     backend open in 44.2 s
+17:48:56.828        boot     sampling defaults: temperature 1  top_k 20  top_p 0.95  min_p 0  presence_penalty 0
+17:48:56.830        slots    2 of 2 asked (1507 MiB free before, 223.1 MiB per slot, 256 MiB reserve, 1283 MiB free after)
+17:48:56.830        pool     262656 positions in 1026 pages of 256 shared by 2 slots
+17:48:56.830        ckpt     8 of 8 asked, 63.1 MiB each (1027 MiB free after)
+17:48:56.830        model    qwen4exp, 41 layers (full attention every 4), hidden 2,048, 16 heads / 2 KV, head dim 256, vocab 248,320, 256 experts (8 used), MTP block in the file; weights 2.35 GiB in 2.06 s (NVIDIA GeForce RTX 4060 Ti)
+17:48:56.830        kv       q8, 1026 pages x 256 positions = 262,656 positions for all slots, 2.66 GiB (10.6 KiB a position, every full-attention layer)
+17:48:56.830        kv       budget 4,149 MiB (4,565 free with the pool made at open, less the 256 MiB reserve and a 160 MiB slack); the pool for 1026 pages (262144 positions + a page per slot) plus 2 slot(s) with 2 checkpoint slots each needs: f16 5,605 MiB (no); q8 3,200 MiB (fits) <- chosen; q4 1,918 MiB (fits); auto takes the most exact format that fits
+17:48:56.830        boot     prefill planes 2, chunk 4096 tokens
+17:48:56.830        mtp      off (--spec off or ngram unusable, no block in the file, or it did not fit)
+17:48:56.830        ngram    off (--spec mtp or off)
+17:48:56.830        http     POST /v1/chat/completions; GET /health /v1/models /props /slots /metrics (llama-server's llamacpp: counters); POST /slots/N?action=erase
+17:48:56.830        http     no API key: every endpoint is open (--api-key KEY to require Authorization: Bearer)
+17:48:56.830        vram     weights         2.35 GiB  the model's tensors, resident
+17:48:56.830        vram     K/V pool        2.66 GiB  q8: 1026 pages x 256 positions
+17:48:56.830        vram     slot state       446 MiB  2 slots x 223 MiB of recurrent state
+17:48:56.830        vram     checkpoints      505 MiB  8 snapshot slots x 63 MiB
+17:48:56.830        vram     scratch              0 B  prefill buffers and split flash-decode partials
+17:48:56.830        vram     other           7.98 GiB  CUDA context, captured graphs, workspaces
+17:48:56.830        vram     reserve          256 MiB  kept free for the desktop (--vram-reserve-mib)
+17:48:56.830        vram     free            1.00 GiB  above the reserve
+17:48:56.830        vram     total          15.17 GiB  the sum: the card's free memory when the engine started loading
+limbo_serve_gpu: Cyber Frost Nvfp4 ctx 262144, NVIDIA GeForce RTX 4060 Ti, 11.00 GB of VRAM, K/V q8 (auto: a pool of 1026 pages = 262656 positions for all slots, 2 slots planned with 2 checkpoint slots each, in 4150 MiB above the reserve and a 160 MiB slack; f16 needs 5606 MiB), prefill planes 2 chunk 4096, no speculation, listening on http://127.0.0.1:8080
+17:48:57.293  #1    req      POST /v1/chat/completions  slot 0 via lru  prompt 194 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 0
+17:48:57.293  #1    pages    slot 0 takes 1 page for the prompt (0 -> 1)  pool 1/1026 pages, 0 shared
+17:48:57.293  #1    cache    cached 0 of 194 (0.0%)  new 194  via empty slot
+17:48:57.293  #2    req      POST /v1/chat/completions  slot 1 via lru  prompt 185 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 0
+17:48:57.293  #2    pages    slot 1 takes 1 page for the prompt (0 -> 1)  pool 2/1026 pages, 0 shared
+17:48:57.293  #2    cache    cached 0 of 185 (0.0%)  new 185  via empty slot
+17:48:57.532  #1    prefill  piece 1/3  14 tok  pos 0..14  239 ms  58.6 tok/s
+17:48:57.533  #1    slot     checkpoint @14 (root) in snapshot slot 0
+17:48:58.946  #2    prefill  piece 1/3  14 tok  pos 0..14  1.52 s  9.2 tok/s
+17:48:58.947  #2    slot     checkpoint @14 (root) in snapshot slot 1
+17:49:00.176  #1    prefill  piece 2/3  176 tok  pos 14..190  2.64 s  66.6 tok/s
+17:49:00.177  #1    slot     checkpoint @190 (head) in snapshot slot 2
+17:49:00.223  #1    prefill  piece 3/3  3 tok  pos 190..193  46.5 ms  64.5 tok/s
+17:49:00.251  #1    prefill  last token + first sample  28.4 ms
+17:49:00.251  #2    prefill  piece 2/3  167 tok  pos 14..181  1.30 s  128 tok/s
+17:49:00.252  #2    slot     checkpoint @181 (head) in snapshot slot 3
+17:49:00.284  #2    prefill  piece 3/3  3 tok  pos 181..184  32.4 ms  92.5 tok/s
+17:49:00.318  #2    prefill  last token + first sample  34.3 ms
+17:49:21.801  #1    decode   710 tok in 21.5 s  32.9 tok/s  finish stop
+17:49:21.801  #1    done     /v1/chat/completions  slot 0  prompt 194 (cached 0) + gen 710  wall 24.5 s  tape 903  ckpts 2  pool 8/1026 pages, 0 shared
+17:49:21.802  #3    req      POST /v1/chat/completions  slot 0 via lru  prompt 122 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 903
+17:49:21.802  #3    pages    slot 0 cut back to 14 positions: 3 pages freed  (pool 5/1026 pages, 0 shared)
+17:49:21.802  #3    slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 903 -> 14; 1 later checkpoint released
+17:49:21.802  #3    pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 5/1026 pages, 0 shared
+17:49:21.802  #3    cache    cached 14 of 122 (11.5%)  new 108  via checkpoint restore
+17:49:22.500  #3    prefill  piece 1/2  104 tok  pos 14..118  697 ms  149 tok/s
+17:49:22.500  #3    slot     checkpoint @118 (head) in snapshot slot 2
+17:49:22.529  #3    prefill  piece 2/2  3 tok  pos 118..121  29.2 ms  103 tok/s
+17:49:22.556  #3    prefill  last token + first sample  27.1 ms
+17:50:01.653  #2    decode   2,028 tok in 61.3 s  33.1 tok/s  finish stop
+17:50:01.653  #2    done     /v1/chat/completions  slot 1  prompt 185 (cached 0) + gen 2,028  wall 64.4 s  tape 2,212  ckpts 2  pool 15/1026 pages, 0 shared
+17:50:01.653  #4    req      POST /v1/chat/completions  slot 1 via lru  prompt 206 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 2,212
+17:50:01.654  #4    pages    slot 1 cut back to 14 positions: 8 pages freed  (pool 7/1026 pages, 0 shared)
+17:50:01.654  #4    slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 2,212 -> 14; 1 later checkpoint released
+17:50:01.654  #4    pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 7/1026 pages, 0 shared
+17:50:01.654  #4    cache    cached 14 of 206 (6.8%)  new 192  via checkpoint restore
+17:50:02.856  #4    prefill  piece 1/2  188 tok  pos 14..202  1.20 s  156 tok/s
+17:50:02.857  #4    slot     checkpoint @202 (head) in snapshot slot 3
+17:50:02.889  #4    prefill  piece 2/2  3 tok  pos 202..205  32.3 ms  92.9 tok/s
+17:50:02.919  #4    prefill  last token + first sample  30.1 ms
+17:50:03.197  #3    decode   1,329 tok in 40.6 s  32.7 tok/s  finish stop
+17:50:03.197  #3    done     /v1/chat/completions  slot 0  prompt 122 (cached 14) + gen 1,329  wall 41.4 s  tape 1,450  ckpts 2  pool 7/1026 pages, 0 shared
+17:50:03.198  #5    req      POST /v1/chat/completions  slot 0 via lru  prompt 167 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,450
+17:50:03.198  #5    pages    slot 0 cut back to 14 positions: 5 pages freed  (pool 2/1026 pages, 0 shared)
+17:50:03.198  #5    slot     restore  ckpt @14 (root): the prompt diverges from the tape at 56, tape 1,450 -> 14; 1 later checkpoint released
+17:50:03.198  #5    pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 2/1026 pages, 0 shared
+17:50:03.198  #5    cache    cached 14 of 167 (8.4%)  new 153  via checkpoint restore
+17:50:04.156  #5    prefill  piece 1/2  149 tok  pos 14..163  958 ms  156 tok/s
+17:50:04.156  #5    slot     checkpoint @163 (head) in snapshot slot 2
+17:50:04.185  #5    prefill  piece 2/2  3 tok  pos 163..166  29.4 ms  102 tok/s
+17:50:04.219  #5    prefill  last token + first sample  33.4 ms
+17:50:31.109  #4    decode   976 tok in 28.2 s  34.6 tok/s  finish stop
+17:50:31.109  #4    done     /v1/chat/completions  slot 1  prompt 206 (cached 14) + gen 976  wall 29.5 s  tape 1,181  ckpts 2  pool 10/1026 pages, 0 shared
+17:50:31.110  #6    req      POST /v1/chat/completions  slot 1 via lru  prompt 212 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,181
+17:50:31.111  #6    pages    slot 1 cut back to 14 positions: 4 pages freed  (pool 6/1026 pages, 0 shared)
+17:50:31.111  #6    slot     restore  ckpt @14 (root): the prompt diverges from the tape at 57, tape 1,181 -> 14; 1 later checkpoint released
+17:50:31.111  #6    pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 6/1026 pages, 0 shared
+17:50:31.111  #6    cache    cached 14 of 212 (6.6%)  new 198  via checkpoint restore
+17:50:32.293  #6    prefill  piece 1/2  194 tok  pos 14..208  1.18 s  164 tok/s
+17:50:32.293  #6    slot     checkpoint @208 (head) in snapshot slot 3
+17:50:32.321  #6    prefill  piece 2/2  3 tok  pos 208..211  27.7 ms  108 tok/s
+17:50:32.348  #6    prefill  last token + first sample  27.1 ms
+17:51:20.199  #6    decode   1,678 tok in 47.9 s  35.1 tok/s  finish stop
+17:51:20.199  #6    done     /v1/chat/completions  slot 1  prompt 212 (cached 14) + gen 1,678  wall 49.1 s  tape 1,889  ckpts 2  pool 19/1026 pages, 0 shared
+17:51:20.223  #7    req      POST /v1/chat/completions  slot 1 via lru  prompt 122 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,889
+17:51:20.223  #7    pages    slot 1 cut back to 14 positions: 7 pages freed  (pool 12/1026 pages, 0 shared)
+17:51:20.223  #7    slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 1,889 -> 14; 1 later checkpoint released
+17:51:20.223  #7    pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 12/1026 pages, 0 shared
+17:51:20.223  #7    cache    cached 14 of 122 (11.5%)  new 108  via checkpoint restore
+17:51:20.897  #7    prefill  piece 1/2  104 tok  pos 14..118  674 ms  154 tok/s
+17:51:20.897  #7    slot     checkpoint @118 (head) in snapshot slot 3
+17:51:20.927  #7    prefill  piece 2/2  3 tok  pos 118..121  30.5 ms  98.4 tok/s
+17:51:20.956  #7    prefill  last token + first sample  28.8 ms
+17:52:05.900  #7    decode   1,508 tok in 44.9 s  33.6 tok/s  finish stop
+17:52:05.900  #7    done     /v1/chat/completions  slot 1  prompt 122 (cached 14) + gen 1,508  wall 45.7 s  tape 1,629  ckpts 2  pool 24/1026 pages, 0 shared
+17:52:05.924  #8    req      POST /v1/chat/completions  slot 1 via lru  prompt 159 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,629
+17:52:05.924  #8    pages    slot 1 cut back to 14 positions: 6 pages freed  (pool 18/1026 pages, 0 shared)
+17:52:05.924  #8    slot     restore  ckpt @14 (root): the prompt diverges from the tape at 56, tape 1,629 -> 14; 1 later checkpoint released
+17:52:05.924  #8    pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 18/1026 pages, 0 shared
+17:52:05.924  #8    cache    cached 14 of 159 (8.8%)  new 145  via checkpoint restore
+17:52:06.878  #8    prefill  piece 1/2  141 tok  pos 14..155  954 ms  148 tok/s
+17:52:06.879  #8    slot     checkpoint @155 (head) in snapshot slot 3
+17:52:06.907  #8    prefill  piece 2/2  3 tok  pos 155..158  28.3 ms  106 tok/s
+17:52:06.937  #8    prefill  last token + first sample  29.9 ms
+17:52:42.711  #5    decode   5,348 tok in 158.5 s  33.7 tok/s  finish stop
+17:52:42.711  #5    done     /v1/chat/completions  slot 0  prompt 167 (cached 14) + gen 5,348  wall 159.5 s  tape 5,514  ckpts 2  pool 28/1026 pages, 0 shared
+17:52:42.712  #9    req      POST /v1/chat/completions  slot 0 via lru  prompt 108 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 5,514
+17:52:42.712  #9    pages    slot 0 cut back to 14 positions: 21 pages freed  (pool 7/1026 pages, 0 shared)
+17:52:42.712  #9    slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 5,514 -> 14; 1 later checkpoint released
+17:52:42.712  #9    pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 7/1026 pages, 0 shared
+17:52:42.712  #9    cache    cached 14 of 108 (13.0%)  new 94  via checkpoint restore
+17:52:43.322  #9    prefill  piece 1/2  90 tok  pos 14..104  610 ms  148 tok/s
+17:52:43.323  #9    slot     checkpoint @104 (head) in snapshot slot 2
+17:52:43.350  #9    prefill  piece 2/2  3 tok  pos 104..107  27.7 ms  108 tok/s
+17:52:43.381  #9    prefill  last token + first sample  31.2 ms
+17:53:05.611  #8    decode   1,987 tok in 58.7 s  33.9 tok/s  finish stop
+17:53:05.611  #8    done     /v1/chat/completions  slot 1  prompt 159 (cached 14) + gen 1,987  wall 59.7 s  tape 2,145  ckpts 2  pool 13/1026 pages, 0 shared
+17:53:05.612  #10   req      POST /v1/chat/completions  slot 1 via lru  prompt 110 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 2,145
+17:53:05.612  #10   pages    slot 1 cut back to 14 positions: 8 pages freed  (pool 5/1026 pages, 0 shared)
+17:53:05.612  #10   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 2,145 -> 14; 1 later checkpoint released
+17:53:05.612  #10   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 5/1026 pages, 0 shared
+17:53:05.612  #10   cache    cached 14 of 110 (12.7%)  new 96  via checkpoint restore
+17:53:06.198  #10   prefill  piece 1/2  92 tok  pos 14..106  586 ms  157 tok/s
+17:53:06.198  #10   slot     checkpoint @106 (head) in snapshot slot 3
+17:53:06.229  #10   prefill  piece 2/2  3 tok  pos 106..109  30.9 ms  97.1 tok/s
+17:53:06.255  #10   prefill  last token + first sample  26.1 ms
+17:53:25.479  #9    decode   1,501 tok in 42.1 s  35.7 tok/s  finish stop
+17:53:25.479  #9    done     /v1/chat/completions  slot 0  prompt 108 (cached 14) + gen 1,501  wall 42.8 s  tape 1,608  ckpts 2  pool 11/1026 pages, 0 shared
+17:53:25.480  #11   req      POST /v1/chat/completions  slot 0 via lru  prompt 200 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,608
+17:53:25.481  #11   pages    slot 0 cut back to 14 positions: 6 pages freed  (pool 5/1026 pages, 0 shared)
+17:53:25.481  #11   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 57, tape 1,608 -> 14; 1 later checkpoint released
+17:53:25.481  #11   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 5/1026 pages, 0 shared
+17:53:25.481  #11   cache    cached 14 of 200 (7.0%)  new 186  via checkpoint restore
+17:53:26.634  #11   prefill  piece 1/2  182 tok  pos 14..196  1.15 s  158 tok/s
+17:53:26.635  #11   slot     checkpoint @196 (head) in snapshot slot 2
+17:53:26.662  #11   prefill  piece 2/2  3 tok  pos 196..199  27.5 ms  109 tok/s
+17:53:26.688  #11   prefill  last token + first sample  25.7 ms
+17:53:41.242  #10   decode   1,236 tok in 35.0 s  35.3 tok/s  finish stop
+17:53:41.242  #10   done     /v1/chat/completions  slot 1  prompt 110 (cached 14) + gen 1,236  wall 35.6 s  tape 1,345  ckpts 2  pool 9/1026 pages, 0 shared
+17:53:41.243  #12   req      POST /v1/chat/completions  slot 1 via lru  prompt 144 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,345
+17:53:41.243  #12   pages    slot 1 cut back to 14 positions: 5 pages freed  (pool 4/1026 pages, 0 shared)
+17:53:41.243  #12   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 1,345 -> 14; 1 later checkpoint released
+17:53:41.243  #12   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 4/1026 pages, 0 shared
+17:53:41.243  #12   cache    cached 14 of 144 (9.7%)  new 130  via checkpoint restore
+17:53:42.053  #12   prefill  piece 1/2  126 tok  pos 14..140  810 ms  155 tok/s
+17:53:42.054  #12   slot     checkpoint @140 (head) in snapshot slot 3
+17:53:42.081  #12   prefill  piece 2/2  3 tok  pos 140..143  27.6 ms  109 tok/s
+17:53:42.107  #12   prefill  last token + first sample  26.1 ms
+17:54:28.068  #11   decode   2,190 tok in 61.4 s  35.7 tok/s  finish stop
+17:54:28.068  #11   done     /v1/chat/completions  slot 0  prompt 200 (cached 14) + gen 2,190  wall 62.6 s  tape 2,389  ckpts 2  pool 18/1026 pages, 0 shared
+17:54:28.091  #13   req      POST /v1/chat/completions  slot 0 via lru  prompt 173 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 2,389
+17:54:28.091  #13   pages    slot 0 cut back to 14 positions: 9 pages freed  (pool 9/1026 pages, 0 shared)
+17:54:28.091  #13   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 2,389 -> 14; 1 later checkpoint released
+17:54:28.091  #13   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 9/1026 pages, 0 shared
+17:54:28.091  #13   cache    cached 14 of 173 (8.1%)  new 159  via checkpoint restore
+17:54:29.134  #13   prefill  piece 1/2  155 tok  pos 14..169  1.04 s  149 tok/s
+17:54:29.135  #13   slot     checkpoint @169 (head) in snapshot slot 2
+17:54:29.162  #13   prefill  piece 2/2  3 tok  pos 169..172  27.6 ms  109 tok/s
+17:54:29.188  #13   prefill  last token + first sample  26.4 ms
+17:54:50.709  #12   decode   2,368 tok in 68.6 s  34.5 tok/s  finish stop
+17:54:50.709  #12   done     /v1/chat/completions  slot 1  prompt 144 (cached 14) + gen 2,368  wall 69.5 s  tape 2,511  ckpts 2  pool 14/1026 pages, 0 shared
+17:54:50.709  #14   req      POST /v1/chat/completions  slot 1 via lru  prompt 157 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 2,511
+17:54:50.710  #14   pages    slot 1 cut back to 14 positions: 9 pages freed  (pool 5/1026 pages, 0 shared)
+17:54:50.710  #14   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 56, tape 2,511 -> 14; 1 later checkpoint released
+17:54:50.710  #14   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 5/1026 pages, 0 shared
+17:54:50.710  #14   cache    cached 14 of 157 (8.9%)  new 143  via checkpoint restore
+17:54:51.630  #13   decode   707 tok in 22.4 s  31.5 tok/s  finish stop
+17:54:51.630  #13   done     /v1/chat/completions  slot 0  prompt 173 (cached 14) + gen 707  wall 23.5 s  tape 879  ckpts 2  pool 5/1026 pages, 0 shared
+17:54:51.630  #14   prefill  piece 1/2  139 tok  pos 14..153  921 ms  151 tok/s
+17:54:51.631  #14   slot     checkpoint @153 (head) in snapshot slot 3
+17:54:51.664  #14   prefill  piece 2/2  3 tok  pos 153..156  33.4 ms  89.8 tok/s
+17:54:51.685  #14   prefill  last token + first sample  21.5 ms
+17:54:51.686  #15   req      POST /v1/chat/completions  slot 0 via lru  prompt 138 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 879
+17:54:51.686  #15   pages    slot 0 cut back to 14 positions: 3 pages freed  (pool 2/1026 pages, 0 shared)
+17:54:51.686  #15   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 879 -> 14; 1 later checkpoint released
+17:54:51.686  #15   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 2/1026 pages, 0 shared
+17:54:51.686  #15   cache    cached 14 of 138 (10.1%)  new 124  via checkpoint restore
+17:54:52.459  #15   prefill  piece 1/2  120 tok  pos 14..134  773 ms  155 tok/s
+17:54:52.459  #15   slot     checkpoint @134 (head) in snapshot slot 2
+17:54:52.488  #15   prefill  piece 2/2  3 tok  pos 134..137  28.7 ms  104 tok/s
+17:54:52.517  #15   prefill  last token + first sample  28.6 ms
+17:55:58.658  #14   decode   2,327 tok in 67.0 s  34.7 tok/s  finish stop
+17:55:58.658  #14   done     /v1/chat/completions  slot 1  prompt 157 (cached 14) + gen 2,327  wall 67.9 s  tape 2,483  ckpts 2  pool 20/1026 pages, 0 shared
+17:55:58.659  #16   req      POST /v1/chat/completions  slot 1 via lru  prompt 139 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 2,483
+17:55:58.659  #16   pages    slot 1 cut back to 14 positions: 9 pages freed  (pool 11/1026 pages, 0 shared)
+17:55:58.659  #16   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 2,483 -> 14; 1 later checkpoint released
+17:55:58.659  #16   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 11/1026 pages, 0 shared
+17:55:58.659  #16   cache    cached 14 of 139 (10.1%)  new 125  via checkpoint restore
+17:55:59.497  #16   prefill  piece 1/2  121 tok  pos 14..135  838 ms  144 tok/s
+17:55:59.497  #16   slot     checkpoint @135 (head) in snapshot slot 3
+17:55:59.528  #16   prefill  piece 2/2  3 tok  pos 135..138  30.9 ms  97.2 tok/s
+17:55:59.562  #16   prefill  last token + first sample  33.8 ms
+17:58:18.581  #16   decode   4,222 tok in 139.0 s  30.4 tok/s  finish stop
+17:58:18.581  #16   done     /v1/chat/completions  slot 1  prompt 139 (cached 14) + gen 4,222  wall 139.9 s  tape 4,360  ckpts 2  pool 45/1026 pages, 0 shared
+17:58:18.605  #17   req      POST /v1/chat/completions  slot 1 via lru  prompt 149 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 4,360
+17:58:18.605  #17   pages    slot 1 cut back to 14 positions: 17 pages freed  (pool 28/1026 pages, 0 shared)
+17:58:18.605  #17   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 4,360 -> 14; 1 later checkpoint released
+17:58:18.605  #17   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 28/1026 pages, 0 shared
+17:58:18.605  #17   cache    cached 14 of 149 (9.4%)  new 135  via checkpoint restore
+17:58:19.411  #17   prefill  piece 1/2  131 tok  pos 14..145  806 ms  163 tok/s
+17:58:19.412  #17   slot     checkpoint @145 (head) in snapshot slot 3
+17:58:19.439  #17   prefill  piece 2/2  3 tok  pos 145..148  27.4 ms  109 tok/s
+17:58:19.467  #17   prefill  last token + first sample  28.0 ms
+17:59:36.458  #15   decode   9,125 tok in 283.9 s  32.1 tok/s  finish stop
+17:59:36.458  #15   done     /v1/chat/completions  slot 0  prompt 138 (cached 14) + gen 9,125  wall 284.8 s  tape 9,262  ckpts 2  pool 48/1026 pages, 0 shared
+17:59:36.459  #18   req      POST /v1/chat/completions  slot 0 via lru  prompt 131 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 9,262
+17:59:36.459  #18   pages    slot 0 cut back to 14 positions: 36 pages freed  (pool 12/1026 pages, 0 shared)
+17:59:36.459  #18   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 9,262 -> 14; 1 later checkpoint released
+17:59:36.459  #18   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 12/1026 pages, 0 shared
+17:59:36.459  #18   cache    cached 14 of 131 (10.7%)  new 117  via checkpoint restore
+17:59:37.196  #18   prefill  piece 1/2  113 tok  pos 14..127  736 ms  153 tok/s
+17:59:37.196  #18   slot     checkpoint @127 (head) in snapshot slot 2
+17:59:37.224  #18   prefill  piece 2/2  3 tok  pos 127..130  28.0 ms  107 tok/s
+17:59:37.252  #18   prefill  last token + first sample  28.0 ms
+17:59:46.328  #17   decode   2,888 tok in 86.9 s  33.2 tok/s  finish stop
+17:59:46.329  #17   done     /v1/chat/completions  slot 1  prompt 149 (cached 14) + gen 2,888  wall 87.7 s  tape 3,036  ckpts 2  pool 14/1026 pages, 0 shared
+17:59:46.329  #19   req      POST /v1/chat/completions  slot 1 via lru  prompt 208 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 3,036
+17:59:46.330  #19   pages    slot 1 cut back to 14 positions: 11 pages freed  (pool 3/1026 pages, 0 shared)
+17:59:46.330  #19   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 3,036 -> 14; 1 later checkpoint released
+17:59:46.330  #19   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 3/1026 pages, 0 shared
+17:59:46.330  #19   cache    cached 14 of 208 (6.7%)  new 194  via checkpoint restore
+17:59:47.465  #19   prefill  piece 1/2  190 tok  pos 14..204  1.14 s  167 tok/s
+17:59:47.465  #19   slot     checkpoint @204 (head) in snapshot slot 3
+17:59:47.496  #19   prefill  piece 2/2  3 tok  pos 204..207  30.9 ms  96.9 tok/s
+17:59:47.522  #19   prefill  last token + first sample  26.1 ms
+18:01:25.796  #19   decode   3,358 tok in 98.3 s  34.2 tok/s  finish stop
+18:01:25.796  #19   done     /v1/chat/completions  slot 1  prompt 208 (cached 14) + gen 3,358  wall 99.5 s  tape 3,565  ckpts 2  pool 29/1026 pages, 0 shared
+18:01:25.819  #20   req      POST /v1/chat/completions  slot 1 via lru  prompt 154 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 3,565
+18:01:25.820  #20   pages    slot 1 cut back to 14 positions: 13 pages freed  (pool 16/1026 pages, 0 shared)
+18:01:25.820  #20   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 3,565 -> 14; 1 later checkpoint released
+18:01:25.820  #20   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 16/1026 pages, 0 shared
+18:01:25.820  #20   cache    cached 14 of 154 (9.1%)  new 140  via checkpoint restore
+18:01:26.633  #20   prefill  piece 1/2  136 tok  pos 14..150  814 ms  167 tok/s
+18:01:26.634  #20   slot     checkpoint @150 (head) in snapshot slot 3
+18:01:26.662  #20   prefill  piece 2/2  3 tok  pos 150..153  28.8 ms  104 tok/s
+18:01:26.691  #20   prefill  last token + first sample  28.6 ms
+18:04:26.708  #20   decode   5,827 tok in 180.0 s  32.4 tok/s  finish stop
+18:04:26.708  #20   done     /v1/chat/completions  slot 1  prompt 154 (cached 14) + gen 5,827  wall 180.9 s  tape 5,980  ckpts 2  pool 62/1026 pages, 0 shared
+18:04:26.732  #21   req      POST /v1/chat/completions  slot 1 via lru  prompt 454 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 5,980
+18:04:26.732  #21   pages    slot 1 cut back to 14 positions: 23 pages freed  (pool 39/1026 pages, 0 shared)
+18:04:26.732  #21   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 5,980 -> 14; 1 later checkpoint released
+18:04:26.732  #21   pages    slot 1 takes 1 page for the prompt (1 -> 2)  pool 40/1026 pages, 0 shared
+18:04:26.732  #21   cache    cached 14 of 454 (3.1%)  new 440  via checkpoint restore
+18:04:29.282  #21   prefill  piece 1/2  436 tok  pos 14..450  2.55 s  171 tok/s
+18:04:29.282  #21   slot     checkpoint @450 (head) in snapshot slot 3
+18:04:29.311  #21   prefill  piece 2/2  3 tok  pos 450..453  29.4 ms  102 tok/s
+18:04:29.340  #21   prefill  last token + first sample  28.6 ms
+18:06:00.462  #18   decode   12,434 tok in 383.2 s  32.4 tok/s  finish stop
+18:06:00.462  #18   done     /v1/chat/completions  slot 0  prompt 131 (cached 14) + gen 12,434  wall 384.0 s  tape 12,564  ckpts 2  pool 64/1026 pages, 0 shared
+18:06:00.463  #22   req      POST /v1/chat/completions  slot 0 via lru  prompt 162 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 12,564
+18:06:00.464  #22   pages    slot 0 cut back to 14 positions: 49 pages freed  (pool 15/1026 pages, 0 shared)
+18:06:00.464  #22   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 12,564 -> 14; 1 later checkpoint released
+18:06:00.464  #22   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 15/1026 pages, 0 shared
+18:06:00.464  #22   cache    cached 14 of 162 (8.6%)  new 148  via checkpoint restore
+18:06:01.397  #22   prefill  piece 1/2  144 tok  pos 14..158  933 ms  154 tok/s
+18:06:01.397  #22   slot     checkpoint @158 (head) in snapshot slot 2
+18:06:01.425  #22   prefill  piece 2/2  3 tok  pos 158..161  28.3 ms  106 tok/s
+18:06:01.454  #22   prefill  last token + first sample  28.7 ms
+18:07:25.494  #21   decode   5,741 tok in 176.2 s  32.6 tok/s  finish stop
+18:07:25.494  #21   done     /v1/chat/completions  slot 1  prompt 454 (cached 14) + gen 5,741  wall 178.8 s  tape 6,194  ckpts 2  pool 37/1026 pages, 0 shared
+18:07:25.495  #23   req      POST /v1/chat/completions  slot 1 via lru  prompt 258 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 6,194
+18:07:25.495  #23   pages    slot 1 cut back to 14 positions: 24 pages freed  (pool 13/1026 pages, 0 shared)
+18:07:25.495  #23   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 6,194 -> 14; 1 later checkpoint released
+18:07:25.495  #23   pages    slot 1 takes 1 page for the prompt (1 -> 2)  pool 14/1026 pages, 0 shared
+18:07:25.495  #23   cache    cached 14 of 258 (5.4%)  new 244  via checkpoint restore
+18:07:26.957  #23   prefill  piece 1/2  240 tok  pos 14..254  1.46 s  164 tok/s
+18:07:26.958  #23   slot     checkpoint @254 (head) in snapshot slot 3
+18:07:26.986  #23   prefill  piece 2/2  3 tok  pos 254..257  28.2 ms  107 tok/s
+18:07:27.014  #23   prefill  last token + first sample  28.2 ms
+18:11:04.736  #23   decode   7,025 tok in 217.7 s  32.3 tok/s  finish stop
+18:11:04.736  #23   done     /v1/chat/completions  slot 1  prompt 258 (cached 14) + gen 7,025  wall 219.2 s  tape 7,282  ckpts 2  pool 69/1026 pages, 0 shared
+18:11:04.761  #24   req      POST /v1/chat/completions  slot 1 via lru  prompt 115 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 7,282
+18:11:04.761  #24   pages    slot 1 cut back to 14 positions: 28 pages freed  (pool 41/1026 pages, 0 shared)
+18:11:04.761  #24   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 7,282 -> 14; 1 later checkpoint released
+18:11:04.761  #24   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 41/1026 pages, 0 shared
+18:11:04.761  #24   cache    cached 14 of 115 (12.2%)  new 101  via checkpoint restore
+18:11:05.408  #24   prefill  piece 1/2  97 tok  pos 14..111  646 ms  150 tok/s
+18:11:05.408  #24   slot     checkpoint @111 (head) in snapshot slot 3
+18:11:05.436  #24   prefill  piece 2/2  3 tok  pos 111..114  28.9 ms  104 tok/s
+18:11:05.467  #24   prefill  last token + first sample  30.7 ms
+18:12:17.330  #22   decode   12,247 tok in 375.9 s  32.6 tok/s  finish stop
+18:12:17.330  #22   done     /v1/chat/completions  slot 0  prompt 162 (cached 14) + gen 12,247  wall 376.9 s  tape 12,408  ckpts 2  pool 59/1026 pages, 0 shared
+18:12:17.331  #25   req      POST /v1/chat/completions  slot 0 via lru  prompt 113 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 12,408
+18:12:17.331  #25   pages    slot 0 cut back to 14 positions: 48 pages freed  (pool 11/1026 pages, 0 shared)
+18:12:17.331  #25   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 12,408 -> 14; 1 later checkpoint released
+18:12:17.331  #25   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 11/1026 pages, 0 shared
+18:12:17.331  #25   cache    cached 14 of 113 (12.4%)  new 99  via checkpoint restore
+18:12:17.934  #25   prefill  piece 1/2  95 tok  pos 14..109  603 ms  157 tok/s
+18:12:17.935  #25   slot     checkpoint @109 (head) in snapshot slot 2
+18:12:17.963  #25   prefill  piece 2/2  3 tok  pos 109..112  28.6 ms  105 tok/s
+18:12:17.991  #25   prefill  last token + first sample  28.5 ms
+18:13:30.934  #25   decode   2,421 tok in 72.9 s  33.2 tok/s  finish stop
+18:13:30.934  #25   done     /v1/chat/completions  slot 0  prompt 113 (cached 14) + gen 2,421  wall 73.6 s  tape 2,533  ckpts 2  pool 30/1026 pages, 0 shared
+18:13:30.960  #26   req      POST /v1/chat/completions  slot 0 via lru  prompt 126 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 2,533
+18:13:30.960  #26   pages    slot 0 cut back to 14 positions: 9 pages freed  (pool 21/1026 pages, 0 shared)
+18:13:30.960  #26   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 56, tape 2,533 -> 14; 1 later checkpoint released
+18:13:30.960  #26   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 21/1026 pages, 0 shared
+18:13:30.960  #26   cache    cached 14 of 126 (11.1%)  new 112  via checkpoint restore
+18:13:31.602  #26   prefill  piece 1/2  108 tok  pos 14..122  642 ms  168 tok/s
+18:13:31.602  #26   slot     checkpoint @122 (head) in snapshot slot 2
+18:13:31.630  #26   prefill  piece 2/2  3 tok  pos 122..125  27.8 ms  108 tok/s
+18:13:31.660  #26   prefill  last token + first sample  29.9 ms
+18:17:02.520  #24   decode   11,554 tok in 357.1 s  32.4 tok/s  finish stop
+18:17:02.520  #24   done     /v1/chat/completions  slot 1  prompt 115 (cached 14) + gen 11,554  wall 357.8 s  tape 11,668  ckpts 2  pool 73/1026 pages, 0 shared
+18:17:02.521  #27   req      POST /v1/chat/completions  slot 1 via lru  prompt 123 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 11,668
+18:17:02.521  #27   pages    slot 1 cut back to 14 positions: 45 pages freed  (pool 28/1026 pages, 0 shared)
+18:17:02.521  #27   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 11,668 -> 14; 1 later checkpoint released
+18:17:02.521  #27   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 28/1026 pages, 0 shared
+18:17:02.521  #27   cache    cached 14 of 123 (11.4%)  new 109  via checkpoint restore
+18:17:03.267  #27   prefill  piece 1/2  105 tok  pos 14..119  746 ms  141 tok/s
+18:17:03.268  #27   slot     checkpoint @119 (head) in snapshot slot 3
+18:17:03.299  #27   prefill  piece 2/2  3 tok  pos 119..122  31.5 ms  95.2 tok/s
+18:17:03.329  #27   prefill  last token + first sample  30.1 ms
+18:20:13.898  #26   decode   12,451 tok in 402.2 s  31.0 tok/s  finish stop
+18:20:13.898  #26   done     /v1/chat/completions  slot 0  prompt 126 (cached 14) + gen 12,451  wall 402.9 s  tape 12,576  ckpts 2  pool 73/1026 pages, 0 shared
+18:20:13.899  #28   req      POST /v1/chat/completions  slot 0 via lru  prompt 137 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 12,576
+18:20:13.899  #28   pages    slot 0 cut back to 14 positions: 49 pages freed  (pool 24/1026 pages, 0 shared)
+18:20:13.899  #28   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 12,576 -> 14; 1 later checkpoint released
+18:20:13.899  #28   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 24/1026 pages, 0 shared
+18:20:13.899  #28   cache    cached 14 of 137 (10.2%)  new 123  via checkpoint restore
+18:20:14.720  #28   prefill  piece 1/2  119 tok  pos 14..133  821 ms  145 tok/s
+18:20:14.720  #28   slot     checkpoint @133 (head) in snapshot slot 2
+18:20:14.753  #28   prefill  piece 2/2  3 tok  pos 133..136  32.6 ms  92.0 tok/s
+18:20:14.785  #28   prefill  last token + first sample  32.5 ms
+18:25:26.861  #28   decode   9,648 tok in 312.1 s  30.9 tok/s  finish stop
+18:25:26.861  #28   done     /v1/chat/completions  slot 0  prompt 137 (cached 14) + gen 9,648  wall 313.0 s  tape 9,784  ckpts 2  pool 100/1026 pages, 0 shared
+18:25:26.887  #29   req      POST /v1/chat/completions  slot 0 via lru  prompt 241 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 9,784
+18:25:26.887  #29   pages    slot 0 cut back to 14 positions: 38 pages freed  (pool 62/1026 pages, 0 shared)
+18:25:26.887  #29   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 9,784 -> 14; 1 later checkpoint released
+18:25:26.887  #29   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 62/1026 pages, 0 shared
+18:25:26.887  #29   cache    cached 14 of 241 (5.8%)  new 227  via checkpoint restore
+18:25:28.295  #29   prefill  piece 1/2  223 tok  pos 14..237  1.41 s  158 tok/s
+18:25:28.296  #29   slot     checkpoint @237 (head) in snapshot slot 2
+18:25:28.323  #29   prefill  piece 2/2  3 tok  pos 237..240  27.7 ms  108 tok/s
+18:25:28.352  #29   prefill  last token + first sample  28.5 ms
+18:26:54.962  #27   decode   18,244 tok in 591.6 s  30.8 tok/s  finish stop
+18:26:54.962  #27   done     /v1/chat/completions  slot 1  prompt 123 (cached 14) + gen 18,244  wall 592.4 s  tape 18,366  ckpts 2  pool 85/1026 pages, 0 shared
+18:26:54.988  #30   req      POST /v1/chat/completions  slot 1 via lru  prompt 142 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 18,366
+18:26:54.988  #30   pages    slot 1 cut back to 14 positions: 71 pages freed  (pool 14/1026 pages, 0 shared)
+18:26:54.988  #30   slot     restore  ckpt @14 (root): the prompt diverges from the tape at 55, tape 18,366 -> 14; 1 later checkpoint released
+18:26:54.988  #30   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 14/1026 pages, 0 shared
+18:26:54.988  #30   cache    cached 14 of 142 (9.9%)  new 128  via checkpoint restore
+18:26:55.845  #30   prefill  piece 1/2  124 tok  pos 14..138  857 ms  145 tok/s
+18:26:55.846  #30   slot     checkpoint @138 (head) in snapshot slot 3
+18:26:55.880  #30   prefill  piece 2/2  3 tok  pos 138..141  34.5 ms  87.0 tok/s
+18:26:55.911  #30   prefill  last token + first sample  31.2 ms
+18:48:28.700  #30   decode   39,384 tok in 1292.8 s  30.5 tok/s  finish stop
+18:48:28.700  #30   done     /v1/chat/completions  slot 1  prompt 142 (cached 14) + gen 39,384  wall 1293.7 s  tape 39,525  ckpts 2  pool 321/1026 pages, 0 shared
+18:58:02.212  #29   decode   65,536 tok in 1953.9 s  33.5 tok/s  finish length
+18:58:02.212  #29   done     /v1/chat/completions  slot 0  prompt 241 (cached 14) + gen 65,536  wall 1955.3 s  tape 65,776  ckpts 2  pool 412/1026 pages, 0 shared
+18:58:02.295  #31   req      POST /v1/chat/completions  slot 0 via lru  prompt 194 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 65,776
+18:58:02.295  #31   pages    slot 0 reset: 257 pages freed  (pool 155/1026 pages, 0 shared)
+18:58:02.295  #31   pages    slot 0 takes 1 page for the prompt (0 -> 1)  pool 156/1026 pages, 0 shared
+18:58:02.295  #31   cache    cached 0 of 194 (0.0%)  new 194  via diverged with no checkpoint: reset
+18:58:02.295  #32   req      POST /v1/chat/completions  slot 1 via lru  prompt 185 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 39,525
+18:58:02.296  #32   pages    slot 1 reset: 155 pages freed  (pool 1/1026 pages, 0 shared)
+18:58:02.296  #32   pages    slot 1 takes 1 page for the prompt (0 -> 1)  pool 2/1026 pages, 0 shared
+18:58:02.296  #32   cache    cached 0 of 185 (0.0%)  new 185  via diverged with no checkpoint: reset
+18:58:02.530  #31   prefill  piece 1/3  13 tok  pos 0..13  235 ms  55.4 tok/s
+18:58:02.531  #31   slot     checkpoint @13 (root) in snapshot slot 3
+18:58:03.566  #32   prefill  piece 1/3  13 tok  pos 0..13  1.15 s  11.3 tok/s
+18:58:03.567  #32   slot     checkpoint @13 (root) in snapshot slot 1
+18:58:04.503  #31   prefill  piece 2/3  176 tok  pos 13..189  1.97 s  89.2 tok/s
+18:58:04.503  #31   slot     checkpoint @189 (head) in snapshot slot 2
+18:58:04.537  #31   prefill  piece 3/3  4 tok  pos 189..193  34.8 ms  115 tok/s
+18:58:04.561  #31   prefill  last token + first sample  23.1 ms
+18:58:04.561  #32   prefill  piece 2/3  167 tok  pos 13..180  994 ms  168 tok/s
+18:58:04.561  #32   slot     checkpoint @180 (head) in snapshot slot 0
+18:58:04.592  #32   prefill  piece 3/3  4 tok  pos 180..184  31.4 ms  127 tok/s
+18:58:04.621  #32   prefill  last token + first sample  29.3 ms
+18:58:20.659  #31   decode   587 tok in 16.1 s  36.5 tok/s  finish stop
+18:58:20.659  #31   done     /v1/chat/completions  slot 0  prompt 194 (cached 0) + gen 587  wall 18.4 s  tape 780  ckpts 2  pool 8/1026 pages, 0 shared
+18:58:20.660  #33   req      POST /v1/chat/completions  slot 0 via lru  prompt 122 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 780
+18:58:20.660  #33   pages    slot 0 cut back to 13 positions: 3 pages freed  (pool 5/1026 pages, 0 shared)
+18:58:20.660  #33   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 780 -> 13; 1 later checkpoint released
+18:58:20.660  #33   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 5/1026 pages, 0 shared
+18:58:20.660  #33   cache    cached 13 of 122 (10.7%)  new 109  via checkpoint restore
+18:58:21.269  #33   prefill  piece 1/2  104 tok  pos 13..117  609 ms  171 tok/s
+18:58:21.269  #33   slot     checkpoint @117 (head) in snapshot slot 2
+18:58:21.302  #33   prefill  piece 2/2  4 tok  pos 117..121  33.5 ms  119 tok/s
+18:58:21.335  #33   prefill  last token + first sample  32.5 ms
+18:58:34.540  #32   decode   1,066 tok in 29.9 s  35.6 tok/s  finish stop
+18:58:34.540  #32   done     /v1/chat/completions  slot 1  prompt 185 (cached 0) + gen 1,066  wall 32.2 s  tape 1,250  ckpts 2  pool 8/1026 pages, 0 shared
+18:58:34.541  #34   req      POST /v1/chat/completions  slot 1 via lru  prompt 206 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,250
+18:58:34.541  #34   pages    slot 1 cut back to 13 positions: 4 pages freed  (pool 4/1026 pages, 0 shared)
+18:58:34.541  #34   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 1,250 -> 13; 1 later checkpoint released
+18:58:34.541  #34   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 4/1026 pages, 0 shared
+18:58:34.541  #34   cache    cached 13 of 206 (6.3%)  new 193  via checkpoint restore
+18:58:35.600  #34   prefill  piece 1/2  188 tok  pos 13..201  1.06 s  177 tok/s
+18:58:35.601  #34   slot     checkpoint @201 (head) in snapshot slot 0
+18:58:35.633  #34   prefill  piece 2/2  4 tok  pos 201..205  32.1 ms  125 tok/s
+18:58:35.660  #34   prefill  last token + first sample  26.9 ms
+18:59:07.818  #34   decode   1,181 tok in 32.2 s  36.7 tok/s  finish stop
+18:59:07.818  #34   done     /v1/chat/completions  slot 1  prompt 206 (cached 13) + gen 1,181  wall 33.3 s  tape 1,386  ckpts 2  pool 13/1026 pages, 0 shared
+18:59:07.841  #35   req      POST /v1/chat/completions  slot 1 via lru  prompt 167 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,386
+18:59:07.841  #35   pages    slot 1 cut back to 13 positions: 5 pages freed  (pool 8/1026 pages, 0 shared)
+18:59:07.841  #35   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 56, tape 1,386 -> 13; 1 later checkpoint released
+18:59:07.841  #35   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 8/1026 pages, 0 shared
+18:59:07.841  #35   cache    cached 13 of 167 (7.8%)  new 154  via checkpoint restore
+18:59:08.677  #35   prefill  piece 1/2  149 tok  pos 13..162  836 ms  178 tok/s
+18:59:08.677  #35   slot     checkpoint @162 (head) in snapshot slot 0
+18:59:08.706  #35   prefill  piece 2/2  4 tok  pos 162..166  29.5 ms  136 tok/s
+18:59:08.736  #35   prefill  last token + first sample  29.5 ms
+18:59:14.027  #33   decode   1,856 tok in 52.7 s  35.2 tok/s  finish stop
+18:59:14.027  #33   done     /v1/chat/completions  slot 0  prompt 122 (cached 13) + gen 1,856  wall 53.4 s  tape 1,977  ckpts 2  pool 10/1026 pages, 0 shared
+18:59:14.029  #36   req      POST /v1/chat/completions  slot 0 via lru  prompt 212 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,977
+18:59:14.029  #36   pages    slot 0 cut back to 13 positions: 7 pages freed  (pool 3/1026 pages, 0 shared)
+18:59:14.029  #36   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 55, tape 1,977 -> 13; 1 later checkpoint released
+18:59:14.029  #36   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 3/1026 pages, 0 shared
+18:59:14.029  #36   cache    cached 13 of 212 (6.1%)  new 199  via checkpoint restore
+18:59:15.066  #36   prefill  piece 1/2  194 tok  pos 13..207  1.04 s  187 tok/s
+18:59:15.066  #36   slot     checkpoint @207 (head) in snapshot slot 2
+18:59:15.097  #36   prefill  piece 2/2  4 tok  pos 207..211  30.7 ms  130 tok/s
+18:59:15.123  #36   prefill  last token + first sample  26.4 ms
+18:59:54.091  #36   decode   1,395 tok in 39.0 s  35.8 tok/s  finish stop
+18:59:54.091  #36   done     /v1/chat/completions  slot 0  prompt 212 (cached 13) + gen 1,395  wall 40.1 s  tape 1,606  ckpts 2  pool 14/1026 pages, 0 shared
+18:59:54.112  #37   req      POST /v1/chat/completions  slot 0 via lru  prompt 122 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,606
+18:59:54.113  #37   pages    slot 0 cut back to 13 positions: 6 pages freed  (pool 8/1026 pages, 0 shared)
+18:59:54.113  #37   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 1,606 -> 13; 1 later checkpoint released
+18:59:54.113  #37   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 8/1026 pages, 0 shared
+18:59:54.113  #37   cache    cached 13 of 122 (10.7%)  new 109  via checkpoint restore
+18:59:54.749  #37   prefill  piece 1/2  104 tok  pos 13..117  636 ms  163 tok/s
+18:59:54.749  #37   slot     checkpoint @117 (head) in snapshot slot 2
+18:59:54.782  #37   prefill  piece 2/2  4 tok  pos 117..121  32.7 ms  122 tok/s
+18:59:54.809  #37   prefill  last token + first sample  27.4 ms
+19:00:30.164  #37   decode   1,224 tok in 35.4 s  34.6 tok/s  finish stop
+19:00:30.164  #37   done     /v1/chat/completions  slot 0  prompt 122 (cached 13) + gen 1,224  wall 36.1 s  tape 1,345  ckpts 2  pool 18/1026 pages, 0 shared
+19:00:30.191  #38   req      POST /v1/chat/completions  slot 0 via lru  prompt 159 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,345
+19:00:30.191  #38   pages    slot 0 cut back to 13 positions: 5 pages freed  (pool 13/1026 pages, 0 shared)
+19:00:30.191  #38   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 55, tape 1,345 -> 13; 1 later checkpoint released
+19:00:30.191  #38   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 13/1026 pages, 0 shared
+19:00:30.191  #38   cache    cached 13 of 159 (8.2%)  new 146  via checkpoint restore
+19:00:31.177  #38   prefill  piece 1/2  141 tok  pos 13..154  986 ms  143 tok/s
+19:00:31.177  #38   slot     checkpoint @154 (head) in snapshot slot 2
+19:00:31.207  #38   prefill  piece 2/2  4 tok  pos 154..158  30.3 ms  132 tok/s
+19:00:31.237  #38   prefill  last token + first sample  29.4 ms
+19:01:20.412  #38   decode   1,679 tok in 49.2 s  34.1 tok/s  finish stop
+19:01:20.412  #38   done     /v1/chat/completions  slot 0  prompt 159 (cached 13) + gen 1,679  wall 50.2 s  tape 1,837  ckpts 2  pool 27/1026 pages, 0 shared
+19:01:20.435  #39   req      POST /v1/chat/completions  slot 0 via lru  prompt 108 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,837
+19:01:20.436  #39   pages    slot 0 cut back to 13 positions: 7 pages freed  (pool 20/1026 pages, 0 shared)
+19:01:20.436  #39   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 1,837 -> 13; 1 later checkpoint released
+19:01:20.436  #39   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 20/1026 pages, 0 shared
+19:01:20.436  #39   cache    cached 13 of 108 (12.0%)  new 95  via checkpoint restore
+19:01:20.956  #39   prefill  piece 1/2  90 tok  pos 13..103  520 ms  173 tok/s
+19:01:20.956  #39   slot     checkpoint @103 (head) in snapshot slot 2
+19:01:20.986  #39   prefill  piece 2/2  4 tok  pos 103..107  30.3 ms  132 tok/s
+19:01:21.014  #39   prefill  last token + first sample  28.2 ms
+19:03:45.450  #39   decode   4,708 tok in 144.4 s  32.6 tok/s  finish stop
+19:03:45.450  #39   done     /v1/chat/completions  slot 0  prompt 108 (cached 13) + gen 4,708  wall 145.0 s  tape 4,815  ckpts 2  pool 56/1026 pages, 0 shared
+19:03:45.475  #40   req      POST /v1/chat/completions  slot 0 via lru  prompt 110 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 4,815
+19:03:45.475  #40   pages    slot 0 cut back to 13 positions: 18 pages freed  (pool 38/1026 pages, 0 shared)
+19:03:45.475  #40   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 4,815 -> 13; 1 later checkpoint released
+19:03:45.475  #40   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 38/1026 pages, 0 shared
+19:03:45.475  #40   cache    cached 13 of 110 (11.8%)  new 97  via checkpoint restore
+19:03:46.028  #40   prefill  piece 1/2  92 tok  pos 13..105  553 ms  166 tok/s
+19:03:46.028  #40   slot     checkpoint @105 (head) in snapshot slot 2
+19:03:46.058  #40   prefill  piece 2/2  4 tok  pos 105..109  29.5 ms  136 tok/s
+19:03:46.085  #40   prefill  last token + first sample  27.5 ms
+19:04:11.290  #40   decode   850 tok in 25.2 s  33.7 tok/s  finish stop
+19:04:11.290  #40   done     /v1/chat/completions  slot 0  prompt 110 (cached 13) + gen 850  wall 25.8 s  tape 959  ckpts 2  pool 44/1026 pages, 0 shared
+19:04:11.318  #41   req      POST /v1/chat/completions  slot 0 via lru  prompt 200 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 959
+19:04:11.318  #41   pages    slot 0 cut back to 13 positions: 3 pages freed  (pool 41/1026 pages, 0 shared)
+19:04:11.318  #41   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 959 -> 13; 1 later checkpoint released
+19:04:11.318  #41   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 41/1026 pages, 0 shared
+19:04:11.318  #41   cache    cached 13 of 200 (6.5%)  new 187  via checkpoint restore
+19:04:12.316  #41   prefill  piece 1/2  182 tok  pos 13..195  998 ms  182 tok/s
+19:04:12.316  #41   slot     checkpoint @195 (head) in snapshot slot 2
+19:04:12.346  #41   prefill  piece 2/2  4 tok  pos 195..199  30.0 ms  133 tok/s
+19:04:12.375  #41   prefill  last token + first sample  28.6 ms
+19:04:45.805  #41   decode   1,136 tok in 33.4 s  34.0 tok/s  finish stop
+19:04:45.805  #41   done     /v1/chat/completions  slot 0  prompt 200 (cached 13) + gen 1,136  wall 34.5 s  tape 1,335  ckpts 2  pool 51/1026 pages, 0 shared
+19:04:45.828  #42   req      POST /v1/chat/completions  slot 0 via lru  prompt 144 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,335
+19:04:45.829  #42   pages    slot 0 cut back to 13 positions: 5 pages freed  (pool 46/1026 pages, 0 shared)
+19:04:45.829  #42   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 1,335 -> 13; 1 later checkpoint released
+19:04:45.829  #42   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 46/1026 pages, 0 shared
+19:04:45.829  #42   cache    cached 13 of 144 (9.0%)  new 131  via checkpoint restore
+19:04:46.545  #42   prefill  piece 1/2  126 tok  pos 13..139  717 ms  176 tok/s
+19:04:46.546  #42   slot     checkpoint @139 (head) in snapshot slot 2
+19:04:46.577  #42   prefill  piece 2/2  4 tok  pos 139..143  31.4 ms  127 tok/s
+19:04:46.606  #42   prefill  last token + first sample  28.7 ms
+19:05:35.588  #42   decode   1,630 tok in 49.0 s  33.3 tok/s  finish stop
+19:05:35.588  #42   done     /v1/chat/completions  slot 0  prompt 144 (cached 13) + gen 1,630  wall 49.8 s  tape 1,773  ckpts 2  pool 58/1026 pages, 0 shared
+19:05:35.612  #43   req      POST /v1/chat/completions  slot 0 via lru  prompt 173 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,773
+19:05:35.613  #43   pages    slot 0 cut back to 13 positions: 6 pages freed  (pool 52/1026 pages, 0 shared)
+19:05:35.613  #43   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 1,773 -> 13; 1 later checkpoint released
+19:05:35.613  #43   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 52/1026 pages, 0 shared
+19:05:35.613  #43   cache    cached 13 of 173 (7.5%)  new 160  via checkpoint restore
+19:05:36.589  #43   prefill  piece 1/2  155 tok  pos 13..168  976 ms  159 tok/s
+19:05:36.589  #43   slot     checkpoint @168 (head) in snapshot slot 2
+19:05:36.621  #43   prefill  piece 2/2  4 tok  pos 168..172  32.4 ms  124 tok/s
+19:05:36.650  #43   prefill  last token + first sample  29.2 ms
+19:06:16.832  #43   decode   1,331 tok in 40.2 s  33.1 tok/s  finish stop
+19:06:16.832  #43   done     /v1/chat/completions  slot 0  prompt 173 (cached 13) + gen 1,331  wall 41.2 s  tape 1,503  ckpts 2  pool 62/1026 pages, 0 shared
+19:06:16.857  #44   req      POST /v1/chat/completions  slot 0 via lru  prompt 157 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,503
+19:06:16.857  #44   pages    slot 0 cut back to 13 positions: 5 pages freed  (pool 57/1026 pages, 0 shared)
+19:06:16.857  #44   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 1,503 -> 13; 1 later checkpoint released
+19:06:16.857  #44   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 57/1026 pages, 0 shared
+19:06:16.857  #44   cache    cached 13 of 157 (8.3%)  new 144  via checkpoint restore
+19:06:17.653  #44   prefill  piece 1/2  139 tok  pos 13..152  796 ms  175 tok/s
+19:06:17.654  #44   slot     checkpoint @152 (head) in snapshot slot 2
+19:06:17.684  #44   prefill  piece 2/2  4 tok  pos 152..156  31.1 ms  129 tok/s
+19:06:17.713  #44   prefill  last token + first sample  28.2 ms
+19:06:32.092  #35   decode   14,645 tok in 443.4 s  33.0 tok/s  finish stop
+19:06:32.092  #35   done     /v1/chat/completions  slot 1  prompt 167 (cached 13) + gen 14,645  wall 444.3 s  tape 14,811  ckpts 2  pool 61/1026 pages, 0 shared
+19:06:32.093  #45   req      POST /v1/chat/completions  slot 1 via lru  prompt 138 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 14,811
+19:06:32.093  #45   pages    slot 1 cut back to 13 positions: 57 pages freed  (pool 4/1026 pages, 0 shared)
+19:06:32.093  #45   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 14,811 -> 13; 1 later checkpoint released
+19:06:32.093  #45   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 4/1026 pages, 0 shared
+19:06:32.093  #45   cache    cached 13 of 138 (9.4%)  new 125  via checkpoint restore
+19:06:32.769  #45   prefill  piece 1/2  120 tok  pos 13..133  675 ms  178 tok/s
+19:06:32.769  #45   slot     checkpoint @133 (head) in snapshot slot 0
+19:06:32.798  #45   prefill  piece 2/2  4 tok  pos 133..137  29.8 ms  134 tok/s
+19:06:32.826  #45   prefill  last token + first sample  28.1 ms
+19:08:10.612  #45   decode   3,294 tok in 97.8 s  33.7 tok/s  finish stop
+19:08:10.612  #45   done     /v1/chat/completions  slot 1  prompt 138 (cached 13) + gen 3,294  wall 98.5 s  tape 3,431  ckpts 2  pool 30/1026 pages, 0 shared
+19:08:10.635  #46   req      POST /v1/chat/completions  slot 1 via lru  prompt 139 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 3,431
+19:08:10.636  #46   pages    slot 1 cut back to 13 positions: 13 pages freed  (pool 17/1026 pages, 0 shared)
+19:08:10.636  #46   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 3,431 -> 13; 1 later checkpoint released
+19:08:10.636  #46   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 17/1026 pages, 0 shared
+19:08:10.636  #46   cache    cached 13 of 139 (9.4%)  new 126  via checkpoint restore
+19:08:11.344  #46   prefill  piece 1/2  121 tok  pos 13..134  708 ms  171 tok/s
+19:08:11.344  #46   slot     checkpoint @134 (head) in snapshot slot 0
+19:08:11.374  #46   prefill  piece 2/2  4 tok  pos 134..138  30.7 ms  130 tok/s
+19:08:11.403  #46   prefill  last token + first sample  29.0 ms
+19:08:35.327  #46   decode   830 tok in 23.9 s  34.7 tok/s  finish stop
+19:08:35.327  #46   done     /v1/chat/completions  slot 1  prompt 139 (cached 13) + gen 830  wall 24.7 s  tape 968  ckpts 2  pool 23/1026 pages, 0 shared
+19:08:35.351  #47   req      POST /v1/chat/completions  slot 1 via lru  prompt 149 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 968
+19:08:35.351  #47   pages    slot 1 cut back to 13 positions: 3 pages freed  (pool 20/1026 pages, 0 shared)
+19:08:35.351  #47   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 968 -> 13; 1 later checkpoint released
+19:08:35.351  #47   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 20/1026 pages, 0 shared
+19:08:35.351  #47   cache    cached 13 of 149 (8.7%)  new 136  via checkpoint restore
+19:08:36.084  #47   prefill  piece 1/2  131 tok  pos 13..144  733 ms  179 tok/s
+19:08:36.084  #47   slot     checkpoint @144 (head) in snapshot slot 0
+19:08:36.115  #47   prefill  piece 2/2  4 tok  pos 144..148  30.9 ms  129 tok/s
+19:08:36.144  #47   prefill  last token + first sample  28.9 ms
+19:09:41.915  #47   decode   2,158 tok in 65.8 s  32.8 tok/s  finish stop
+19:09:41.915  #47   done     /v1/chat/completions  slot 1  prompt 149 (cached 13) + gen 2,158  wall 66.6 s  tape 2,306  ckpts 2  pool 38/1026 pages, 0 shared
+19:09:41.941  #48   req      POST /v1/chat/completions  slot 1 via lru  prompt 131 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 2,306
+19:09:41.941  #48   pages    slot 1 cut back to 13 positions: 9 pages freed  (pool 29/1026 pages, 0 shared)
+19:09:41.941  #48   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 2,306 -> 13; 1 later checkpoint released
+19:09:41.941  #48   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 29/1026 pages, 0 shared
+19:09:41.941  #48   cache    cached 13 of 131 (9.9%)  new 118  via checkpoint restore
+19:09:42.683  #48   prefill  piece 1/2  113 tok  pos 13..126  742 ms  152 tok/s
+19:09:42.684  #48   slot     checkpoint @126 (head) in snapshot slot 0
+19:09:42.720  #48   prefill  piece 2/2  4 tok  pos 126..130  36.6 ms  109 tok/s
+19:09:42.755  #48   prefill  last token + first sample  35.1 ms
+19:12:51.183  #44   decode   12,735 tok in 393.5 s  32.4 tok/s  finish stop
+19:12:51.183  #44   done     /v1/chat/completions  slot 0  prompt 157 (cached 13) + gen 12,735  wall 394.3 s  tape 12,891  ckpts 2  pool 75/1026 pages, 0 shared
+19:12:51.184  #49   req      POST /v1/chat/completions  slot 0 via lru  prompt 208 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 12,891
+19:12:51.184  #49   pages    slot 0 cut back to 13 positions: 50 pages freed  (pool 25/1026 pages, 0 shared)
+19:12:51.184  #49   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 55, tape 12,891 -> 13; 1 later checkpoint released
+19:12:51.184  #49   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 25/1026 pages, 0 shared
+19:12:51.184  #49   cache    cached 13 of 208 (6.2%)  new 195  via checkpoint restore
+19:12:52.255  #49   prefill  piece 1/2  190 tok  pos 13..203  1.07 s  177 tok/s
+19:12:52.256  #49   slot     checkpoint @203 (head) in snapshot slot 2
+19:12:52.290  #49   prefill  piece 2/2  4 tok  pos 203..207  34.7 ms  115 tok/s
+19:12:52.323  #49   prefill  last token + first sample  33.1 ms
+19:13:28.750  #48   decode   7,190 tok in 226.0 s  31.8 tok/s  finish stop
+19:13:28.750  #48   done     /v1/chat/completions  slot 1  prompt 131 (cached 13) + gen 7,190  wall 226.8 s  tape 7,320  ckpts 2  pool 35/1026 pages, 0 shared
+19:13:28.751  #50   req      POST /v1/chat/completions  slot 1 via lru  prompt 154 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 7,320
+19:13:28.751  #50   pages    slot 1 cut back to 13 positions: 28 pages freed  (pool 7/1026 pages, 0 shared)
+19:13:28.751  #50   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 7,320 -> 13; 1 later checkpoint released
+19:13:28.751  #50   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 7/1026 pages, 0 shared
+19:13:28.751  #50   cache    cached 13 of 154 (8.4%)  new 141  via checkpoint restore
+19:13:29.553  #50   prefill  piece 1/2  136 tok  pos 13..149  802 ms  170 tok/s
+19:13:29.553  #50   slot     checkpoint @149 (head) in snapshot slot 0
+19:13:29.585  #50   prefill  piece 2/2  4 tok  pos 149..153  32.1 ms  125 tok/s
+19:13:29.614  #50   prefill  last token + first sample  28.6 ms
+19:13:49.372  #49   decode   1,930 tok in 57.0 s  33.8 tok/s  finish stop
+19:13:49.372  #49   done     /v1/chat/completions  slot 0  prompt 208 (cached 13) + gen 1,930  wall 58.2 s  tape 2,137  ckpts 2  pool 13/1026 pages, 0 shared
+19:13:49.373  #51   req      POST /v1/chat/completions  slot 0 via lru  prompt 454 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 2,137
+19:13:49.373  #51   pages    slot 0 cut back to 13 positions: 8 pages freed  (pool 5/1026 pages, 0 shared)
+19:13:49.373  #51   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 2,137 -> 13; 1 later checkpoint released
+19:13:49.373  #51   pages    slot 0 takes 1 page for the prompt (1 -> 2)  pool 6/1026 pages, 0 shared
+19:13:49.373  #51   cache    cached 13 of 454 (2.9%)  new 441  via checkpoint restore
+19:13:51.493  #51   prefill  piece 1/2  436 tok  pos 13..449  2.12 s  206 tok/s
+19:13:51.494  #51   slot     checkpoint @449 (head) in snapshot slot 2
+19:13:51.527  #51   prefill  piece 2/2  4 tok  pos 449..453  34.1 ms  117 tok/s
+19:13:51.557  #51   prefill  last token + first sample  29.7 ms
+19:14:45.612  #50   decode   2,593 tok in 76.0 s  34.1 tok/s  finish stop
+19:14:45.612  #50   done     /v1/chat/completions  slot 1  prompt 154 (cached 13) + gen 2,593  wall 76.9 s  tape 2,746  ckpts 2  pool 21/1026 pages, 0 shared
+19:14:45.613  #52   req      POST /v1/chat/completions  slot 1 via lru  prompt 162 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 2,746
+19:14:45.613  #52   pages    slot 1 cut back to 13 positions: 10 pages freed  (pool 11/1026 pages, 0 shared)
+19:14:45.613  #52   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 2,746 -> 13; 1 later checkpoint released
+19:14:45.613  #52   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 11/1026 pages, 0 shared
+19:14:45.613  #52   cache    cached 13 of 162 (8.0%)  new 149  via checkpoint restore
+19:14:46.522  #52   prefill  piece 1/2  144 tok  pos 13..157  909 ms  158 tok/s
+19:14:46.522  #52   slot     checkpoint @157 (head) in snapshot slot 0
+19:14:46.559  #52   prefill  piece 2/2  4 tok  pos 157..161  37.2 ms  108 tok/s
+19:14:46.590  #52   prefill  last token + first sample  30.5 ms
+19:15:05.829  #51   decode   2,525 tok in 74.3 s  34.0 tok/s  finish stop
+19:15:05.829  #51   done     /v1/chat/completions  slot 0  prompt 454 (cached 13) + gen 2,525  wall 76.5 s  tape 2,978  ckpts 2  pool 16/1026 pages, 0 shared
+19:15:05.830  #53   req      POST /v1/chat/completions  slot 0 via lru  prompt 258 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 2,978
+19:15:05.831  #53   pages    slot 0 cut back to 13 positions: 11 pages freed  (pool 5/1026 pages, 0 shared)
+19:15:05.831  #53   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 2,978 -> 13; 1 later checkpoint released
+19:15:05.831  #53   pages    slot 0 takes 1 page for the prompt (1 -> 2)  pool 6/1026 pages, 0 shared
+19:15:05.831  #53   cache    cached 13 of 258 (5.0%)  new 245  via checkpoint restore
+19:15:07.173  #53   prefill  piece 1/2  240 tok  pos 13..253  1.34 s  179 tok/s
+19:15:07.173  #53   slot     checkpoint @253 (head) in snapshot slot 2
+19:15:07.207  #53   prefill  piece 2/2  4 tok  pos 253..257  33.8 ms  118 tok/s
+19:15:07.236  #53   prefill  last token + first sample  29.6 ms
+19:15:36.529  #53   decode   1,056 tok in 29.3 s  36.0 tok/s  finish stop
+19:15:36.529  #53   done     /v1/chat/completions  slot 0  prompt 258 (cached 13) + gen 1,056  wall 30.7 s  tape 1,313  ckpts 2  pool 14/1026 pages, 0 shared
+19:15:36.553  #54   req      POST /v1/chat/completions  slot 0 via lru  prompt 115 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,313
+19:15:36.553  #54   pages    slot 0 cut back to 13 positions: 5 pages freed  (pool 9/1026 pages, 0 shared)
+19:15:36.553  #54   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 1,313 -> 13; 1 later checkpoint released
+19:15:36.553  #54   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 9/1026 pages, 0 shared
+19:15:36.553  #54   cache    cached 13 of 115 (11.3%)  new 102  via checkpoint restore
+19:15:37.141  #54   prefill  piece 1/2  97 tok  pos 13..110  587 ms  165 tok/s
+19:15:37.141  #54   slot     checkpoint @110 (head) in snapshot slot 2
+19:15:37.173  #54   prefill  piece 2/2  4 tok  pos 110..114  32.4 ms  123 tok/s
+19:15:37.203  #54   prefill  last token + first sample  29.7 ms
+19:15:51.246  #54   decode   480 tok in 14.0 s  34.2 tok/s  finish stop
+19:15:51.246  #54   done     /v1/chat/completions  slot 0  prompt 115 (cached 13) + gen 480  wall 14.7 s  tape 594  ckpts 2  pool 13/1026 pages, 0 shared
+19:15:51.273  #55   req      POST /v1/chat/completions  slot 0 via lru  prompt 113 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 594
+19:15:51.273  #55   pages    slot 0 cut back to 13 positions: 2 pages freed  (pool 11/1026 pages, 0 shared)
+19:15:51.273  #55   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 594 -> 13; 1 later checkpoint released
+19:15:51.273  #55   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 11/1026 pages, 0 shared
+19:15:51.273  #55   cache    cached 13 of 113 (11.5%)  new 100  via checkpoint restore
+19:15:51.834  #55   prefill  piece 1/2  95 tok  pos 13..108  561 ms  169 tok/s
+19:15:51.834  #55   slot     checkpoint @108 (head) in snapshot slot 2
+19:15:51.865  #55   prefill  piece 2/2  4 tok  pos 108..112  31.5 ms  127 tok/s
+19:15:51.893  #55   prefill  last token + first sample  27.9 ms
+19:16:32.032  #55   decode   1,340 tok in 40.1 s  33.4 tok/s  finish stop
+19:16:32.032  #55   done     /v1/chat/completions  slot 0  prompt 113 (cached 13) + gen 1,340  wall 40.8 s  tape 1,452  ckpts 2  pool 21/1026 pages, 0 shared
+19:16:32.056  #56   req      POST /v1/chat/completions  slot 0 via lru  prompt 126 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,452
+19:16:32.056  #56   pages    slot 0 cut back to 13 positions: 5 pages freed  (pool 16/1026 pages, 0 shared)
+19:16:32.056  #56   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 55, tape 1,452 -> 13; 1 later checkpoint released
+19:16:32.056  #56   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 16/1026 pages, 0 shared
+19:16:32.056  #56   cache    cached 13 of 126 (10.3%)  new 113  via checkpoint restore
+19:16:32.710  #56   prefill  piece 1/2  108 tok  pos 13..121  653 ms  165 tok/s
+19:16:32.710  #56   slot     checkpoint @121 (head) in snapshot slot 2
+19:16:32.742  #56   prefill  piece 2/2  4 tok  pos 121..125  32.4 ms  123 tok/s
+19:16:32.773  #56   prefill  last token + first sample  30.9 ms
+19:19:04.967  #56   decode   4,829 tok in 152.2 s  31.7 tok/s  finish stop
+19:19:04.967  #56   done     /v1/chat/completions  slot 0  prompt 126 (cached 13) + gen 4,829  wall 152.9 s  tape 4,954  ckpts 2  pool 54/1026 pages, 0 shared
+19:19:04.992  #57   req      POST /v1/chat/completions  slot 0 via lru  prompt 123 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 4,954
+19:19:04.993  #57   pages    slot 0 cut back to 13 positions: 19 pages freed  (pool 35/1026 pages, 0 shared)
+19:19:04.993  #57   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 55, tape 4,954 -> 13; 1 later checkpoint released
+19:19:04.993  #57   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 35/1026 pages, 0 shared
+19:19:04.993  #57   cache    cached 13 of 123 (10.6%)  new 110  via checkpoint restore
+19:19:05.643  #57   prefill  piece 1/2  105 tok  pos 13..118  651 ms  161 tok/s
+19:19:05.644  #57   slot     checkpoint @118 (head) in snapshot slot 2
+19:19:05.678  #57   prefill  piece 2/2  4 tok  pos 118..122  34.6 ms  116 tok/s
+19:19:05.707  #57   prefill  last token + first sample  28.6 ms
+19:19:37.475  #57   decode   1,050 tok in 31.8 s  33.1 tok/s  finish stop
+19:19:37.475  #57   done     /v1/chat/completions  slot 0  prompt 123 (cached 13) + gen 1,050  wall 32.5 s  tape 1,172  ckpts 2  pool 43/1026 pages, 0 shared
+19:19:37.501  #58   req      POST /v1/chat/completions  slot 0 via lru  prompt 137 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 1,172
+19:19:37.502  #58   pages    slot 0 cut back to 13 positions: 4 pages freed  (pool 39/1026 pages, 0 shared)
+19:19:37.502  #58   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 1,172 -> 13; 1 later checkpoint released
+19:19:37.502  #58   pages    slot 0 takes 0 pages for the prompt (1 -> 1)  pool 39/1026 pages, 0 shared
+19:19:37.502  #58   cache    cached 13 of 137 (9.5%)  new 124  via checkpoint restore
+19:19:38.231  #58   prefill  piece 1/2  119 tok  pos 13..132  729 ms  163 tok/s
+19:19:38.231  #58   slot     checkpoint @132 (head) in snapshot slot 2
+19:19:38.264  #58   prefill  piece 2/2  4 tok  pos 132..136  33.0 ms  121 tok/s
+19:19:38.294  #58   prefill  last token + first sample  29.7 ms
+19:20:19.343  #52   decode   10,750 tok in 332.8 s  32.3 tok/s  finish stop
+19:20:19.343  #52   done     /v1/chat/completions  slot 1  prompt 162 (cached 13) + gen 10,750  wall 333.7 s  tape 10,911  ckpts 2  pool 49/1026 pages, 0 shared
+19:20:19.344  #59   req      POST /v1/chat/completions  slot 1 via lru  prompt 241 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 10,911
+19:20:19.344  #59   pages    slot 1 cut back to 13 positions: 42 pages freed  (pool 7/1026 pages, 0 shared)
+19:20:19.344  #59   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 10,911 -> 13; 1 later checkpoint released
+19:20:19.344  #59   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 7/1026 pages, 0 shared
+19:20:19.344  #59   cache    cached 13 of 241 (5.4%)  new 228  via checkpoint restore
+19:20:20.722  #59   prefill  piece 1/2  223 tok  pos 13..236  1.38 s  162 tok/s
+19:20:20.722  #59   slot     checkpoint @236 (head) in snapshot slot 0
+19:20:20.756  #59   prefill  piece 2/2  4 tok  pos 236..240  34.3 ms  117 tok/s
+19:20:20.784  #59   prefill  last token + first sample  28.1 ms
+19:20:39.807  #59   decode   664 tok in 19.0 s  34.9 tok/s  finish stop
+19:20:39.807  #59   done     /v1/chat/completions  slot 1  prompt 241 (cached 13) + gen 664  wall 20.5 s  tape 904  ckpts 2  pool 13/1026 pages, 0 shared
+19:20:39.833  #60   req      POST /v1/chat/completions  slot 1 via lru  prompt 142 tok  max 65,536  temp 1.00  no-stream  1 msgs, 0 tools  tape 904
+19:20:39.833  #60   pages    slot 1 cut back to 13 positions: 3 pages freed  (pool 10/1026 pages, 0 shared)
+19:20:39.833  #60   slot     restore  ckpt @13 (root): the prompt diverges from the tape at 54, tape 904 -> 13; 1 later checkpoint released
+19:20:39.833  #60   pages    slot 1 takes 0 pages for the prompt (1 -> 1)  pool 10/1026 pages, 0 shared
+19:20:39.833  #60   cache    cached 13 of 142 (9.2%)  new 129  via checkpoint restore
+19:20:40.604  #60   prefill  piece 1/2  124 tok  pos 13..137  770 ms  161 tok/s
+19:20:40.604  #60   slot     checkpoint @137 (head) in snapshot slot 0
+19:20:40.639  #60   prefill  piece 2/2  4 tok  pos 137..141  35.5 ms  113 tok/s
+19:20:40.671  #60   prefill  last token + first sample  31.8 ms
+19:21:16.609  #58   decode   3,196 tok in 98.3 s  32.5 tok/s  finish stop
+19:21:16.609  #58   done     /v1/chat/completions  slot 0  prompt 137 (cached 13) + gen 3,196  wall 99.1 s  tape 3,332  ckpts 2  pool 20/1026 pages, 0 shared
+19:21:27.624  #60   decode   1,678 tok in 47.0 s  35.7 tok/s  finish stop
+19:21:27.624  #60   done     /v1/chat/completions  slot 1  prompt 142 (cached 13) + gen 1,678  wall 47.8 s  tape 1,819  ckpts 2  pool 22/1026 pages, 0 shared
+limbo_serve_gpu: stopped
