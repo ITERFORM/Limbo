@@ -17,7 +17,8 @@ namespace limbo::hf {
 namespace {
 
 // The helper huggingface_hub runs: mode, repo, argument in argv (never pasted into code); the answer is one path on
-// stdout, every message on stderr (the download's progress included), the exit status 0 or 2.
+// stdout, every message on stderr (the download's progress included); the exit status is 0 (an answer), 2 (the lookup
+// failed), 3 (LIMBO_HF_DRY) or 4 (huggingface_hub itself is missing).
 constexpr const char* kHelper = R"PY(
 import json, os, re, shutil, sys
 mode, repo, arg = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -27,7 +28,8 @@ def fail(msg):
 try:
     from huggingface_hub import HfApi, hf_hub_download, constants
 except ImportError:
-    fail("needs huggingface_hub (pip install --user huggingface_hub)")
+    print("limbo -hf: needs huggingface_hub (pip install --user huggingface_hub)", file=sys.stderr)
+    sys.exit(4)
 dirs = [os.path.expanduser(d) for d in os.environ.get("LIMBO_MODEL_DIRS", "~/models").split(":") if d]
 def local(name):
     base = os.path.basename(name)
@@ -307,6 +309,12 @@ bool helper(const char* mode, const std::string& repo, const std::string& arg, s
     const std::string last = nl == std::string::npos ? text : text.substr(nl + 1);
     if (WIFEXITED(st) && WEXITSTATUS(st) == 3) {
         if (err) *err = "-hf " + repo + ": LIMBO_HF_DRY is set, nothing downloaded";
+        return false;
+    }
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 4) {
+        // The helper could not even import huggingface_hub. Surface that in *err (not just stderr) so
+        // callers — and tests that skip when the dependency is absent — can see the actual reason.
+        if (err) *err = "-hf " + repo + ": needs huggingface_hub (pip install --user huggingface_hub)";
         return false;
     }
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || last.empty()) {
