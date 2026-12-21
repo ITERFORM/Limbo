@@ -162,9 +162,25 @@ def fetch(files, sizes, look_local=True):
             if not mine:
                 raise
             print("limbo -hf: could not fetch the new %s (%s); using the outdated copy" % (f, type(e).__name__), file=sys.stderr)
-            got[f] = mine[-1]
-        if idents.get(f) and blob_of(got[f]) != idents[f]:
-            print("limbo -hf: %s is not the repo's current file; using the copy that is here" % f, file=sys.stderr)
+            got[f] = mine[-1]   # the new copy is out of reach: the outdated one stays (hf_test pins this)
+        else:
+            if idents.get(f) and blob_of(got[f]) != idents[f]:
+                if not mine:
+                    print("limbo -hf: %s is not the repo's current file; using the copy that is here" % f, file=sys.stderr)
+                else:
+                    # The cache handed back an outdated copy: an old huggingface_hub returns a blob that is
+                    # already there without checking it against the repo. The user asked for the new file, so
+                    # drop the outdated copies and fetch once more; never serve a file that is still not the
+                    # repo's (a wrong GGUF loads and answers quietly with the wrong weights).
+                    for p in mine:
+                        if os.path.lexists(p):
+                            drop(p)
+                    try:
+                        got[f] = hf_hub_download(repo, f)
+                    except Exception as e:
+                        fail("%s: could not re-fetch after dropping the outdated copy (%s)" % (f, type(e).__name__))
+                    if idents.get(f) and blob_of(got[f]) != idents[f]:
+                        fail("%s: still not the repo's current file after a re-fetch (here %s, wanted %s)" % (f, blob_of(got[f])[:10], idents[f][:10]))
     keep = {os.path.realpath(v) for v in got.values()}
     for f, p in old:   # only once the new copy is here; never the one in use, and only what is still outdated (a download may have taken the same path)
         if os.path.lexists(p) and os.path.realpath(p) not in keep and blob_of(p) != idents.get(f):
