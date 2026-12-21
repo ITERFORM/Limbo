@@ -39,7 +39,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ make
+          sudo apt-get install -y g++ make python3-venv
 
       # The GPU-architecture selection in mk/cuda.mk, exercised against a fake nvcc and a fake
       # nvidia-smi. No GPU and no CUDA toolkit required — this is the arch-detection unit test.
@@ -48,6 +48,15 @@ jobs:
 
       - name: Build CPU library
         run: make -j"$(nproc)" lib
+
+      # tests/hf_test.cpp resolves `-hf` against a fabricated Hugging Face cache, entirely offline, but it
+      # needs the huggingface_hub package, which is not in the Ubuntu archive. An isolated venv on PATH so
+      # the suite actually runs here instead of taking its dependency skip.
+      - name: Install huggingface_hub for the hf suite
+        run: |
+          python3 -m venv "$HOME/limbo-hf-venv"
+          "$HOME/limbo-hf-venv/bin/pip install --quiet huggingface_hub"
+          echo "$HOME/limbo-hf-venv/bin" >> "$GITHUB_PATH"
 
       # Build every CPU suite, then run each one. A suite that needs a model file it does not
       # have skips itself (exit 0); a genuine check failure fails the job.
@@ -78,11 +87,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y wget gnupg
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           # Toolkit only (no driver): compiling CUDA needs nvcc + headers, not a GPU.
-          sudo apt-get install -y cuda-toolkit-12-6 g++ make
+          # 13.5 is what the GPU box runs, so the gate and the GPU job share a toolkit. CUDA 12.6 is
+          # out: its host_config.h rejects the GCC 15 ubuntu-latest (26.04) defaults to, and nvcc
+          # offers no supported override (CUDAHOSTCXX is not honoured; -allow-unsupported-compiler
+          # risks miscompiles). 13.x accepts GCC 15/16.
+          sudo apt-get install -y cuda-toolkit-13-5 g++ make
           echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
 
       - name: nvcc version
