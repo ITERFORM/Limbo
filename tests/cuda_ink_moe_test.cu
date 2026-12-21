@@ -641,8 +641,16 @@ void test_count_add() {
 int main() {
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) {
-        std::printf("cuda_ink_moe_test: SKIP (no GPU)\n");
-        return limbo::test::finish("cuda_ink_moe");
+        return limbo::test::cuda_skip("cuda_ink_moe_test", "no CUDA device");
+    }
+    // Peak device footprint is test_pair()'s "real" pair (IQ1_S/Q2_0, n_expert 128,
+    // n_embd 2304, n_ff 1152): d_gu ~133 MB + d_dn ~96 MB ~ 228 MB, plus scratch. Require
+    // 1 GiB free so the suite SKIPs cleanly under VRAM pressure instead of failing a
+    // cudaMalloc (the operator's live server can hold most of the card).
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    if (free_b < (1ull << 30)) {
+        return limbo::test::cuda_skip("cuda_ink_moe_test", "insufficient VRAM");
     }
     std::string err;
     if (!cu::init_tables(&err)) {

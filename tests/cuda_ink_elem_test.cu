@@ -72,8 +72,7 @@ void ref_conv(const std::vector<double>& cur, const std::vector<double>& dyn, co
 int main() {
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) {
-        std::printf("cuda_ink_elem_test: SKIP (no GPU)\n");
-        return limbo::test::finish("cuda_ink_elem");
+        return limbo::test::cuda_skip("cuda_ink_elem_test", "no CUDA device");
     }
 
     uint32_t seed = 2468013579u;

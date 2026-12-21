@@ -487,14 +487,12 @@ void test_mutations() {
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        std::printf("SKIP cuda_qsa_correctness_test: no CUDA device\n");
-        return 0;
+        return limbo::test::cuda_skip("cuda_qsa_correctness_test", "no CUDA device");
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < (64ull << 20)) {
-        std::printf("SKIP cuda_qsa_correctness_test: %.2f GB free\n", double(free_b) / 1e9);
-        return 0;
+        return limbo::test::cuda_skip("cuda_qsa_correctness_test", "insufficient VRAM");
     }
     test_score_k();
     test_attention();

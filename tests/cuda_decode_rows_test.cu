@@ -42,22 +42,19 @@ double max_diff(const float* a, const float* b, size_t n) {
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        std::printf("SKIP cuda_decode_rows_test: no CUDA device\n");
-        return 0;
+        return limbo::test::cuda_skip("cuda_decode_rows_test", "no CUDA device");
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < static_cast<size_t>(15.5e9)) {
-        std::printf("SKIP cuda_decode_rows_test: %.2f GB free of %.2f GB, need 15.5 GB\n", double(free_b) / 1e9, double(total_b) / 1e9);
-        return 0;
+        return limbo::test::cuda_skip("cuda_decode_rows_test", "insufficient VRAM");
     }
     const char* env = std::getenv("LIMBO_TEST_GGUF");
     const std::string path = env && *env && !std::strchr(env, ':') ? env : limbo::home_path(kRung1);
     std::string err;
     auto model = limbo::model::Model::open({path}, &err);
     if (!model) {
-        std::printf("SKIP cuda_decode_rows_test: cannot open %s: %s\n", path.c_str(), err.c_str());
-        return 0;
+        return limbo::test::cuda_skip("cuda_decode_rows_test", "model file cannot be opened");
     }
     auto gpu = limbo::cuda::Gpu::open(*model, 128, static_cast<uint64_t>(14.6e9), &err);
     CHECK(gpu != nullptr, "the engine opens");

@@ -339,14 +339,12 @@ void run(int f) {
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        std::printf("SKIP cuda_paged_test: no CUDA device\n");
-        return 0;
+        return limbo::test::cuda_skip("cuda_paged_test", "no CUDA device");
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < (512ull << 20)) {
-        std::printf("SKIP cuda_paged_test: %.2f GB free\n", double(free_b) / 1e9);
-        return 0;
+        return limbo::test::cuda_skip("cuda_paged_test", "insufficient VRAM");
     }
     for (int f = 0; f < 3; ++f) run(f);
     return limbo::test::finish("cuda_paged_test");

@@ -1,0 +1,125 @@
+# Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+# Limbo CI — three gates, cheapest first.
+#
+#   host-checks   GPU-free: GPU-architecture selection logic (fake nvcc/nvidia-smi), the CPU
+#                 library, and the 16 CPU test suites (tests/*_test.cpp). Always runs.
+#   cuda-compile  Compile-only CUDA gate: builds every tests/cuda_*_test.cu against the CUDA
+#                 toolkit but never runs it (GitHub-hosted runners have no GPU). Catches kernel
+#                 and test-policy compile regressions without a card.
+#   gpu-tests     The real gate: a self-hosted runner with an NVIDIA GPU builds and runs the full
+#                 suite with LIMBO_TEST_REQUIRE_CUDA=1, so every availability SKIP becomes a
+#                 FAILURE. This is what stops "the suite passed because no GPU was present".
+#
+# The gpu-tests job is inert until the repo variable LIMBO_GPU_RUNNER is set to a non-empty value;
+# register a self-hosted runner on the GPU box and label it `cuda`, then set that variable.
+
+name: test
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ------------------------------------------------------------------ GPU-free host checks
+  host-checks:
+    name: host checks (no GPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make python3-venv
+
+      # The GPU-architecture selection in mk/cuda.mk, exercised against a fake nvcc and a fake
+      # nvidia-smi. No GPU and no CUDA toolkit required — this is the arch-detection unit test.
+      - name: GPU-architecture selection
+        run: make cuda-arch-test
+
+      - name: Build CPU library
+        run: make -j"$(nproc)" lib
+
+      # tests/hf_test.cpp resolves `-hf` against a fabricated Hugging Face cache, entirely offline, but it
+      # needs the huggingface_hub package, which is not in the Ubuntu archive. An isolated venv on PATH so
+      # the suite actually runs here instead of taking its dependency skip.
+      - name: Install huggingface_hub for the hf suite
+        run: |
+          python3 -m venv "$HOME/limbo-hf-venv"
+          "$HOME/limbo-hf-venv/bin/pip" install --quiet huggingface_hub
+          echo "$HOME/limbo-hf-venv/bin" >> "$GITHUB_PATH"
+
+      # Build every CPU suite, then run each one. A suite that needs a model file it does not
+      # have skips itself (exit 0); a genuine check failure fails the job.
+      - name: Build and run CPU test suites
+        run: |
+          rc=0
+          mkdir -p build/tmp
+          for src in tests/*_test.cpp; do
+            name="$(basename "${src%.cpp}")"
+            bin="build/bin/tests/$name"
+            if ! make "$bin"; then echo "::error::build failed: $name"; rc=1; continue; fi
+            echo "== $name"
+            LIMBO_TEST_TMP="build/tmp/$name" "$bin" || rc=1
+          done
+          exit $rc
+
+  # ------------------------------------------------------------------ CUDA compile-only gate
+  cuda-compile:
+    name: CUDA compile (no GPU)
+    runs-on: ubuntu-latest
+    env:
+      # Pin the target so CI does not depend on nvidia-smi being present to pick an arch.
+      CUDA_ARCH: "89"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA toolkit + build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          # Toolkit only (no driver): compiling CUDA needs nvcc + headers, not a GPU.
+          # 13.5 is what the GPU box runs, so the gate and the GPU job share a toolkit. CUDA 12.6 is
+          # out: its host_config.h rejects the GCC 15 ubuntu-latest (26.04) defaults to, and nvcc
+          # offers no supported override (CUDAHOSTCXX is not honoured; -allow-unsupported-compiler
+          # risks miscompiles). 13.x accepts GCC 15/16.
+          sudo apt-get install -y cuda-toolkit-13-5 g++ make
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+
+      - name: nvcc version
+        run: nvcc --version
+
+      # Compile every CUDA test binary. Linking pulls in liblimbo_cuda.a, so this also compiles
+      # all of src/cuda/*.cu. Nothing is executed — there is no GPU on this runner.
+      - name: Compile CUDA test binaries
+        run: |
+          BINS=$(for f in tests/cuda_*_test.cu; do echo "build/bin/tests/$(basename "${f%.cu}")"; done | tr '\n' ' ')
+          make -j"$(nproc)" CUDA_ARCH="$CUDA_ARCH" $BINS
+
+  # ------------------------------------------------------------------ GPU run: skips are failures
+  gpu-tests:
+    name: GPU suite (skips are failures)
+    if: ${{ vars.LIMBO_GPU_RUNNER != '' }}
+    runs-on: [self-hosted, linux, X64, cuda]
+    env:
+      # The whole point: a missing GPU/VRAM/model is a FAILURE, not a silent skip.
+      LIMBO_TEST_REQUIRE_CUDA: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      # LIMBO_TEST_GGUF must point at a qwen4exp GGUF on the runner for the model-dependent
+      # suites; the rest of the CUDA suites are synthetic and need only the GPU.
+      - name: Build and run the full suite
+        run: make test

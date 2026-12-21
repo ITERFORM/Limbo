@@ -16,6 +16,7 @@
 #include "limbo/cpu_lane.hpp"
 #include "dec_ops.hpp"
 #include "limbo/cuda/dflash.hpp"
+#include "limbo/cuda/execution_plan.hpp"
 #include "limbo/cuda/gemm.hpp"
 #include "limbo/cuda/gemv.hpp"
 #include "limbo/cuda/gpu.hpp"
@@ -159,6 +160,9 @@ struct Gpu::Impl {
     // the model must outlive the Gpu for those host reads). Decode only: no batched prefill, no graph capture
     // (the PLE rows and the lane round trips visit the host inside the pass).
     bool q4e = false;
+    // Execution mode and placement-decision recording (reproducible placement). Selected via
+    // LIMBO_Q4E_EXEC_MODE; the plan records the mode actually used and the decisions taken.
+    ExecutionPlan exec_plan;
     struct Q4e {
         int hc = 0, rank = 0;       // residual streams, the mixers' low rank
         int np = 0;                 // one PLE table row's width (n_embd_per_layer)

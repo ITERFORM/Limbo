@@ -41,8 +41,7 @@ float frand(uint32_t& s) {
 int main() {
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) {
-        std::printf("cuda_ink_flow_test: SKIP (no GPU)\n");
-        return limbo::test::finish("cuda_ink_flow");
+        return limbo::test::cuda_skip("cuda_ink_flow_test", "no CUDA device");
     }
     uint32_t seed = 1122334455u;
 
