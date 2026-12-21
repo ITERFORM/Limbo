@@ -55,7 +55,7 @@ jobs:
       - name: Install huggingface_hub for the hf suite
         run: |
           python3 -m venv "$HOME/limbo-hf-venv"
-          "$HOME/limbo-hf-venv/bin/pip install --quiet huggingface_hub"
+          "$HOME/limbo-hf-venv/bin/pip" install --quiet huggingface_hub
           echo "$HOME/limbo-hf-venv/bin" >> "$GITHUB_PATH"
 
       # Build every CPU suite, then run each one. A suite that needs a model file it does not
