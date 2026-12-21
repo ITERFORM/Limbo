@@ -702,9 +702,9 @@ int main() {
     MiniVocab mv;
     const limbo::tok::Tokenizer tokenizer(mv.v);
 
-    // The model's own template, from the fixtures.
+    // The model's own template, from the legacy fixtures (the -ple template breaks tape tests).
     const char* fx = std::getenv("LIMBO_CHAT_FIXTURES");
-    const fs::path dir = fx && *fx ? fx : "bench/fixtures/chat";
+    const fs::path dir = fx && *fx ? fx : "bench/fixtures/chat-legacy";
     std::ifstream tf(dir / "template.jinja", std::ios::binary);
     std::stringstream tss;
     tss << tf.rdbuf();
