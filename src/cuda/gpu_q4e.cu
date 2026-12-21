@@ -419,6 +419,8 @@ void touch_ahead(const uint8_t* p, uint64_t n) {
 bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::string* err) {
     Q4e& qq = q;
     if (const char* g = std::getenv("LIMBO_Q4E_GROUPED")) qq.grouped_probe = std::atoi(g) != 0;
+    // The execution mode is explicit and recorded in the run manifest; it must not change silently.
+    exec_plan.mode = execution_mode_from_env();
     const int nl = c.n_layer_main, ne = c.n_expert;
     qq.slab.assign(size_t(nl), Q4e::Slab());
     qq.ram_release.assign(size_t(nl), std::vector<int32_t>());
@@ -986,6 +988,8 @@ void Gpu::Impl::q4e_pr_drain() {
 
 void Gpu::Impl::q4e_cache_close() {
     Q4e& qq = q;
+    // The run's execution plan (mode + placement decisions), recorded for audit/reproduction.
+    std::fprintf(stderr, "q4e execution plan: %s\n", exec_plan.describe().c_str());
     qq.profile_save();
     qq.ple_ahead.join();
     qq.fill_stop.store(true, std::memory_order_release);
@@ -1234,6 +1238,12 @@ void Gpu::Impl::q4e_cache_admit(int l, const int32_t* sel, const int32_t* dslot,
                 (void)cudaEventRecord(qq.pr_ev[size_t(l)], qq.cstream);
                 --qq.pr_budget;
                 ++qq.promotions;
+                ++exec_plan.admissions;
+                exec_plan.record(uint32_t(l), e, PlacementAction::Admit);
+                if (v >= 0) {
+                    ++exec_plan.evictions;
+                    exec_plan.record(uint32_t(l), v, PlacementAction::Evict);
+                }
             }
         }
     }
@@ -1488,8 +1498,17 @@ void Gpu::Impl::q4e_prefetch(int l1) {
     const uint32_t want = qq.seq;
     const uint32_t* f = qq.flag_h + Q4e::kPred + l1;
     const auto t0 = std::chrono::steady_clock::now();
+    // Adaptive races the 300 us prediction window for throughput; deterministic waits a fixed,
+    // generous budget so the placement decision does not depend on whether the device finished in
+    // time. The prediction kernel raises its flag deterministically right behind the bell.
+    const bool det = exec_plan.mode == ExecutionMode::Deterministic;
+    const uint64_t budget_us = det ? kDeterministicPredictBudgetUs : 300;
     while (__atomic_load_n(f, __ATOMIC_ACQUIRE) != want)
-        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(300)) return;
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(budget_us)) return;
+    if (det)
+        ++exec_plan.prefetch_deterministic;
+    else
+        ++exec_plan.prefetch_adaptive;
     Q4e::Slab& sb = qq.slab[size_t(l1)];
     if (!sb.ram || !sb.slot_of) return;
     const int set = l1 & 1;
