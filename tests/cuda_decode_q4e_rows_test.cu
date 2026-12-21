@@ -70,15 +70,12 @@ int main() {
     if (!std::getenv("LIMBO_Q4E_PLANES")) setenv("LIMBO_Q4E_PLANES", "3", 1);
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        std::printf("SKIP cuda_decode_q4e_rows_test: no CUDA device\n");
-        return 0;
+        return limbo::test::cuda_skip("cuda_decode_q4e_rows_test", "no CUDA device");
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < static_cast<size_t>(15.5e9)) {
-        std::printf("SKIP cuda_decode_q4e_rows_test: %.2f GB free of %.2f GB, need 15.5 GB\n", double(free_b) / 1e9,
-                    double(total_b) / 1e9);
-        return 0;
+        return limbo::test::cuda_skip("cuda_decode_q4e_rows_test", "insufficient VRAM");
     }
     const char* env = std::getenv("LIMBO_TEST_GGUF");
     std::vector<std::string> paths = split(env && *env ? env : kQ4eDefault);
@@ -86,8 +83,7 @@ int main() {
     std::string err;
     auto model = limbo::model::Model::open(paths, &err);
     if (!model) {
-        std::printf("SKIP cuda_decode_q4e_rows_test: cannot open %s: %s\n", paths[0].c_str(), err.c_str());
-        return 0;
+        return limbo::test::cuda_skip("cuda_decode_q4e_rows_test", "model file cannot be opened");
     }
     // LIMBO_TEST_KV=q8: the same run over a Q8 K/V pool
     const char* tkv = std::getenv("LIMBO_TEST_KV");

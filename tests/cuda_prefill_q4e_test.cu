@@ -71,22 +71,18 @@ int main() {
     const char* env = std::getenv("LIMBO_TEST_GGUF");
     int n_dev = 0;
     if (!env || !*env || cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        std::printf("SKIP cuda_prefill_q4e_test: needs a CUDA device and LIMBO_TEST_GGUF (a qwen4exp file)\n");
-        return 0;
+        return limbo::test::cuda_skip("cuda_prefill_q4e_test", "no CUDA device");
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < static_cast<size_t>(15.5e9)) {
-        std::printf("SKIP cuda_prefill_q4e_test: %.2f GB free of %.2f GB, need 15.5 GB\n", double(free_b) / 1e9,
-                    double(total_b) / 1e9);
-        return 0;
+        return limbo::test::cuda_skip("cuda_prefill_q4e_test", "insufficient VRAM");
     }
     const std::vector<std::string> paths = split(env);
     std::string err;
     auto model = limbo::model::Model::open(paths, &err);
     if (!model) {
-        std::printf("SKIP cuda_prefill_q4e_test: cannot open %s: %s\n", paths[0].c_str(), err.c_str());
-        return 0;
+        return limbo::test::cuda_skip("cuda_prefill_q4e_test", "model file cannot be opened");
     }
     auto gpu = limbo::cuda::Gpu::open(*model, 1024, static_cast<uint64_t>(14.6e9), &err, limbo::cuda::KvFormat::Q8);
     CHECK(gpu != nullptr, "the engine opens");

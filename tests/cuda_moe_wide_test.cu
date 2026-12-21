@@ -247,10 +247,10 @@ void run_geo(const Geo& g) {
 
 int main() {
     int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) { std::printf("SKIP: no CUDA device\n"); return 0; }
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return limbo::test::cuda_skip("cuda_moe_wide_test", "no CUDA device");
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    if (free_b < (2ull << 30)) { std::printf("SKIP: under 2 GB of VRAM free\n"); return 0; }
+    if (free_b < (2ull << 30)) return limbo::test::cuda_skip("cuda_moe_wide_test", "insufficient VRAM");
     for (const Geo& g : kGeos) run_geo(g);
     return limbo::test::finish("cuda_moe_wide");
 }

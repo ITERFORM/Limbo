@@ -183,16 +183,14 @@ bool run_with(limbo::model::Model& m, const char* fraction, const std::string& p
 int main() {
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) {
-        std::printf("cuda_ink_place_test: SKIP (no GPU)\n");
-        return limbo::test::finish("cuda_ink_place");
+        return limbo::test::cuda_skip("cuda_ink_place_test", "no CUDA device");
     }
     const char* env = std::getenv("LIMBO_TEST_INK_GGUF");
     const std::string path = env && *env ? env : limbo::home_path(kModel);
     if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
         std::fclose(f);
     } else {
-        std::printf("cuda_ink_place_test: SKIP (no model at %s)\n", path.c_str());
-        return limbo::test::finish("cuda_ink_place");
+        return limbo::test::cuda_skip("cuda_ink_place_test", "model file missing");
     }
     std::string err;
     std::unique_ptr<limbo::model::Model> m = limbo::model::Model::open({path}, &err);
@@ -205,9 +203,7 @@ int main() {
     {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || uint64_t(free_b) < bytes + bytes / 8 + (uint64_t(1) << 30)) {
-            std::printf("cuda_ink_place_test: SKIP (%zu MB of VRAM free, the whole model resident needs ~%llu MB)\n", free_b >> 20,
-                        (unsigned long long)((bytes + bytes / 8 + (uint64_t(1) << 30)) >> 20));
-            return limbo::test::finish("cuda_ink_place");
+            return limbo::test::cuda_skip("cuda_ink_place_test", "insufficient VRAM");
         }
     }
     const limbo::model::Geometry& geo = m->geometry();

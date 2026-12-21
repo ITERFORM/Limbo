@@ -1107,14 +1107,12 @@ void test_mixed_tier_integration() {
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        std::printf("SKIP cuda_host_kv_correctness_test: no CUDA device\n");
-        return 0;
+        return limbo::test::cuda_skip("cuda_host_kv_correctness_test", "no CUDA device");
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < (64ull << 20)) {
-        std::printf("SKIP cuda_host_kv_correctness_test: %.2f GB free (need 64 MB)\n", double(free_b) / 1e9);
-        return 0;
+        return limbo::test::cuda_skip("cuda_host_kv_correctness_test", "insufficient VRAM");
     }
 
     // B: Host-tier write/read coverage
