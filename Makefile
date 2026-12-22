@@ -40,7 +40,7 @@ TOOL_BINS := $(patsubst tools/%.cpp,$(BIN)/tools/%,$(TOOL_SRCS))
 # One fragment per subsystem that needs its own rules (CUDA, ...); each appends to TEST_BINS / TOOL_BINS.
 -include mk/*.mk
 
-.PHONY: all lib test lane-test tools oracle probe parity clean cuda-arch-test
+.PHONY: all lib test build-tests lane-test tools oracle probe parity clean cuda-arch-test
 # The mk/*.mk fragments are included BEFORE `all` is defined, and the first target in cuda.mk (cuda-info)
 # would otherwise become the default goal: bare `make` printed the CUDA report and built nothing. Pin it.
 .DEFAULT_GOAL := all
@@ -99,6 +99,11 @@ $(BIN)/tools/%: tools/%.cpp $(LIB)
 # deliberately-lossy planes=1 mode misses its peak-error budget (the default planes=3, the pool and gemv_cols
 # all pass). Run it on demand with `make lane-test` when the lane is resumed.
 GATED_TESTS := $(filter-out $(BIN)/tests/cpu_lane_test,$(TEST_BINS))
+
+# Build every gated test binary without running anything. CI uses this to compile the suite while the
+# GPU may still be busy, then wait for a free card and only then run `test` (whose $(TEST_BINS)
+# prerequisite is already up to date, so it goes straight to execution).
+build-tests: $(TEST_BINS)
 
 test: $(TEST_BINS)
 	@mkdir -p $(TESTTMP)

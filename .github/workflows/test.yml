@@ -121,5 +121,33 @@ jobs:
 
       # LIMBO_TEST_GGUF must point at a qwen4exp GGUF on the runner for the model-dependent
       # suites; the rest of the CUDA suites are synthetic and need only the GPU.
-      - name: Build and run the full suite
-        run: make -j"$(nproc)" test
+      #
+      # Split build / wait / run. On this box the operator's daily-driver serve can hold the card,
+      # and the model-dependent suites gate on ~15.5 GB of free VRAM. Compiling first (needs no GPU)
+      # and then waiting for a free window — instead of skipping at once, which REQUIRE_CUDA turns
+      # into a failure — lets the gate go green on the next quiet moment without anyone babysitting
+      # CI. A green run still means every suite actually ran on the GPU; nothing is skipped.
+      - name: Build the full suite (no GPU needed)
+        run: make -j"$(nproc)" build-tests
+
+      - name: Wait for a free GPU
+        run: |
+          # The model suites skip below ~15.5e9 bytes free (~14782 MiB); require a small margin on
+          # top so the first suite does not race a stray allocation. 30 min bound: if the card never
+          # frees, the job fails loudly rather than hanging forever (a newer push cancels it anyway).
+          need_mib=14800
+          deadline=$(( $(date +%s) + 30*60 ))
+          while true; do
+            free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+            if [ -z "$free_mib" ]; then echo "::error::nvidia-smi returned no free-VRAM figure"; exit 1; fi
+            if [ "$free_mib" -ge "$need_mib" ]; then echo "GPU free: ${free_mib} MiB — proceeding"; break; fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::card never freed up: need ${need_mib} MiB free, have ${free_mib} MiB after 30 min"
+              exit 1
+            fi
+            echo "waiting for a free GPU: ${free_mib} MiB free, ${need_mib} MiB needed"
+            sleep 15
+          done
+
+      - name: Run the full suite
+        run: make test
