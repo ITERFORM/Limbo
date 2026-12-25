@@ -64,10 +64,11 @@ __device__ __forceinline__ void emul_ldsm4(uint32_t& r0, uint32_t& r1, uint32_t&
     r3 = emul_ldsm_mat(p, 3);
 }
 
-static __device__ __noinline__ void emul_mma_s8(int* d, uint32_t a0, uint32_t a1, uint32_t b0, int c0, int c1, int c2, int c3) {
+static __device__ __forceinline__ void emul_mma_s8(int* d, uint32_t a0, uint32_t a1, uint32_t b0, int c0, int c1, int c2, int c3) {
     const int lane = threadIdx.x & 31, grp = lane >> 2, tid = lane & 3;
     int s0 = c0, s1 = c1, s2 = c2, s3 = c3;
     const int n0 = 2 * tid, n1 = 2 * tid + 1;
+#pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int av0 = static_cast<int>(__shfl_sync(0xffffffffu, a0, grp * 4 + k));
         const int av1 = static_cast<int>(__shfl_sync(0xffffffffu, a1, grp * 4 + k));
@@ -81,11 +82,13 @@ static __device__ __noinline__ void emul_mma_s8(int* d, uint32_t a0, uint32_t a1
     d[0] = s0; d[1] = s1; d[2] = s2; d[3] = s3;
 }
 
-static __device__ __noinline__ void emul_mma_f16(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+static __device__ __forceinline__ void emul_mma_f16(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
     const int lane = threadIdx.x & 31, grp = lane >> 2, tid = lane & 3;
     const int n0 = 2 * tid, n1 = 2 * tid + 1;
+#pragma unroll
     for (int hk = 0; hk < 2; ++hk) {
         const uint32_t ma0 = a[hk * 2], ma1 = a[hk * 2 + 1], mb = hk ? b1 : b0;
+#pragma unroll
         for (int k = 0; k < 4; ++k) {
             const uint32_t av0 = __shfl_sync(0xffffffffu, ma0, grp * 4 + k);
             const uint32_t av1 = __shfl_sync(0xffffffffu, ma1, grp * 4 + k);
