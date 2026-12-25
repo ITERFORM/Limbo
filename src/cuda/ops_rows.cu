@@ -71,12 +71,10 @@ __global__ void head_norm_rows_kernel(const float* in, int in_stride, float* out
     if (w >= n_heads * T) return;
     const int t = w / n_heads, h = w % n_heads;
     const float4 v = *reinterpret_cast<const float4*>(in + static_cast<int64_t>(t) * in_stride + static_cast<int64_t>(h) * 128 + lane * 4);
-    double ss = static_cast<double>(v.x) * v.x + static_cast<double>(v.y) * v.y + static_cast<double>(v.z) * v.z +
-                static_cast<double>(v.w) * v.w;
-    ss = warp_sum(ss);
-    float inv = 0.f;
-    if (lane == 0) inv = static_cast<float>(1.0 / sqrt(ss / 128 + static_cast<double>(eps))) * scale;  // double sqrt: once per row
-    inv = __shfl_sync(0xffffffffu, inv, 0);
+    float ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps) * scale;
     *reinterpret_cast<float4*>(out + static_cast<int64_t>(t) * out_stride + static_cast<int64_t>(h) * 128 + lane * 4) =
         make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
 }
@@ -89,12 +87,10 @@ __global__ void gdn_gate_rows_kernel(const float* o, const float* z, const float
     const int64_t base = static_cast<int64_t>(w) * 128 + lane * 4;
     const float4 ov = *reinterpret_cast<const float4*>(o + base), zv = *reinterpret_cast<const float4*>(z + base);
     const float4 sv = *reinterpret_cast<const float4*>(sn + lane * 4);
-    double ss = static_cast<double>(ov.x) * ov.x + static_cast<double>(ov.y) * ov.y + static_cast<double>(ov.z) * ov.z +
-                static_cast<double>(ov.w) * ov.w;
-    ss = warp_sum(ss);
-    float inv = 0.f;
-    if (lane == 0) inv = static_cast<float>(1.0 / sqrt(ss / 128 + eps));
-    inv = __shfl_sync(0xffffffffu, inv, 0);
+    float ss = fmaf(ov.x, ov.x, fmaf(ov.y, ov.y, fmaf(ov.z, ov.z, ov.w * ov.w)));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    const float inv = rsqrtf(ss * (1.0f / 128.0f) + static_cast<float>(eps));
     float4 r;
     r.x = (ov.x * inv * sv.x) * (sigmoid_z ? sigmoid_f(zv.x) : silu_f(zv.x));
     r.y = (ov.y * inv * sv.y) * (sigmoid_z ? sigmoid_f(zv.y) : silu_f(zv.y));
