@@ -1130,6 +1130,12 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool launch_hc_gate_mix_inject_q8(const float* xn, const float* gate, float* mixed, const uint8_t* W, float* y,
+                                  int e, int T, float inv_hc, cudaStream_t s) {
+    hc_gate_mix_inject_q8_k<<<unsigned(T), 256, 0, s>>>(xn, gate, mixed, W, y, e, T, inv_hc);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 }  // namespace limbo::cuda
 
 // ---- test launch interfaces (internal, not part of public API) -------------------------------------------------
