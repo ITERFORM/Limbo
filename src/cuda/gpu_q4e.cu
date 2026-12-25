@@ -1383,6 +1383,8 @@ bool Gpu::Impl::q4e_attn(int l, const float* mixed, float* out) {
 // Writes out = sum_i w_i expert_i + sigmoid(g . mixed) * shared.
 // Defined below, beside ensure_q4e_rows: one batched launch where the input width is a whole number of 256-blocks,
 // one plain gemv a row otherwise. q4e_moe_rows (the window's MoE) needs it before its definition.
+void frag_aq_scope(cudaStream_t s, bool on);
+
 static bool q4e_gemv_rows(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride,
                           int n_out, int n_in, int T, cudaStream_t s);
 
@@ -1729,9 +1731,12 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
     if (y.ple_key.p) {
         const int ew = qq.n_heads * qq.np;
         if (g == 0 && !I.q4e_wait(Q4e::kPle + pb, qq.emb_hd[pb], qrw.emb, T * ew)) return false;
-        if (!q4e_gemv_rows(y.ple_key.type, y.ple_key.p, qrw.emb + R * ew, ew, qrw.pkey + R * pitch, pitch, pitch, ew, n, s) ||
-            !q4e_gemv_rows(y.ple_value.type, y.ple_value.p, qrw.emb + R * ew, ew, qrw.pval + R * e, e, e, ew, n, s))
-            return false;
+        frag_aq_scope(s, true);
+        const bool ple_ok =
+            q4e_gemv_rows(y.ple_key.type, y.ple_key.p, qrw.emb + R * ew, ew, qrw.pkey + R * pitch, pitch, pitch, ew, n, s) &&
+            q4e_gemv_rows(y.ple_value.type, y.ple_value.p, qrw.emb + R * ew, ew, qrw.pval + R * e, e, e, ew, n, s);
+        frag_aq_scope(s, false);
+        if (!ple_ok) return false;
         ops::ple_gate_rows(qrw.pkey + R * pitch, st, qrw.pval + R * e, y.ple_gk, y.ple_gq, qrw.pgated + R * pitch, hc, e, n, eps, s);
         if (!dec::rmsnorm(qrw.pgated + R * pitch, y.ple_gc, qrw.pnrm + R * pitch, e, eps, n, s, pitch, pitch, hc)) return false;
         if (!batched) {
@@ -1762,14 +1767,18 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
     if (y.full) {
         float *qfull = qrw.qfull + R * 2 * qw, *kbuf = qrw.kbuf + R * kvw, *vbuf = qrw.vbuf + R * kvw, *qbuf = qrw.qbuf + R * qw,
               *attn = qrw.attn + R * qw;
-        if (!q4e_gemv_rows(y.q.type, y.q.p, mixed, e, qfull, 2 * qw, 2 * qw, e, n, s) ||
-            !q4e_gemv_rows(y.k.type, y.k.p, mixed, e, kbuf, kvw, kvw, e, n, s))
-            return false;
+        frag_aq_scope(s, true);
+        bool qkv_ok = q4e_gemv_rows(y.q.type, y.q.p, mixed, e, qfull, 2 * qw, 2 * qw, e, n, s) &&
+                      q4e_gemv_rows(y.k.type, y.k.p, mixed, e, kbuf, kvw, kvw, e, n, s);
         // v may be the raw k projection (before k's norm and rope): the prep writes it to the cache unchanged.
         const float* vsrc = vbuf;
-        if (y.v.p) {
-            if (!q4e_gemv_rows(y.v.type, y.v.p, mixed, e, vbuf, kvw, kvw, e, n, s)) return false;
+        if (qkv_ok && y.v.p) {
+            qkv_ok = q4e_gemv_rows(y.v.type, y.v.p, mixed, e, vbuf, kvw, kvw, e, n, s);
+            frag_aq_scope(s, false);
+            if (!qkv_ok) return false;
         } else {
+            frag_aq_scope(s, false);
+            if (!qkv_ok) return false;
             vsrc = kbuf;
         }
         if (!batched) {
@@ -1876,9 +1885,11 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
         }
     }
     // the shared expert, beside the lane
-    if (!q4e_gemv_rows(y.sgate.type, y.sgate.p, mixed, e, qrw.gs + R * ns, ns, ns, e, n, s) ||
-        !q4e_gemv_rows(y.sup.type, y.sup.p, mixed, e, qrw.us + R * ns, ns, ns, e, n, s))
-        return false;
+    frag_aq_scope(s, true);
+    const bool sh_ok = q4e_gemv_rows(y.sgate.type, y.sgate.p, mixed, e, qrw.gs + R * ns, ns, ns, e, n, s) &&
+                       q4e_gemv_rows(y.sup.type, y.sup.p, mixed, e, qrw.us + R * ns, ns, ns, e, n, s);
+    frag_aq_scope(s, false);
+    if (!sh_ok) return false;
     ops::swiglu(qrw.gs + R * ns, qrw.us + R * ns, qrw.hs + R * ns, n * ns, s);
     if (!q4e_gemv_rows(y.sdown.type, y.sdown.p, qrw.hs + R * ns, ns, qrw.shared + R * e, e, e, ns, n, s)) return false;
     ops::shexp_gate_rows(y.shgate, mixed, qrw.sg + R, e, n, s);
