@@ -42,14 +42,10 @@ __device__ __forceinline__ void emul_mma_f16(float* d, const uint32_t* a, uint32
 
 __device__ __forceinline__ uint32_t emul_ldsm_mat(const void* p, int m) {
     const int lane = threadIdx.x & 31, grp = lane >> 2, tid = lane & 3;
-    uint4 v = make_uint4(0u, 0u, 0u, 0u);
-    if ((lane >> 3) == m) v = *reinterpret_cast<const uint4*>(p);
-    const int src = grp + (m << 3);
-    const uint32_t w0 = __shfl_sync(0xffffffffu, v.x, src);
-    const uint32_t w1 = __shfl_sync(0xffffffffu, v.y, src);
-    const uint32_t w2 = __shfl_sync(0xffffffffu, v.z, src);
-    const uint32_t w3 = __shfl_sync(0xffffffffu, v.w, src);
-    return (tid == 0) ? w0 : (tid == 1) ? w1 : (tid == 2) ? w2 : w3;
+    const uint32_t saddr = __shfl_sync(0xffffffffu, static_cast<uint32_t>(__cvta_generic_to_shared(p)), grp + (m << 3));
+    uint32_t r;
+    asm("ld.shared.u32 %0, [%1];" : "=r"(r) : "r"(saddr + (tid << 2)));
+    return r;
 }
 
 __device__ __forceinline__ void emul_ldsm2(uint32_t& r0, uint32_t& r1, const void* p) {
