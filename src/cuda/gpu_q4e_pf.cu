@@ -8,7 +8,7 @@
 // round the activations, as the other prompt passes do.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 #include <mma.h>
 #endif
 
@@ -48,11 +48,33 @@ __global__ void __launch_bounds__(256) bf16_gemm_k(const uint16_t* __restrict__ 
     const int k_beg = blockIdx.z * k_per, k_end = min(n_in, k_beg + k_per);
     const int tn = (tid & 15) * 4, tt = (tid >> 4) * 4;
     float acc[4][4] = {};
+    const bool full_n = n0 + 64 <= n_out;
+    const bool full_t = t0 + 64 <= T;
+    const bool vec_ok = full_n && full_t && ((n_in & 3) == 0) && ((xs & 3) == 0);
     for (int k0 = k_beg; k0 < k_end; k0 += 32) {
-        for (int i = tid; i < 64 * 32; i += 256) {
-            const int r = i / 32, c = i % 32, n = n0 + r, k = k0 + c, t = t0 + r;
-            sw[c][r] = n < n_out && k < n_in ? __uint_as_float(uint32_t(W[size_t(n) * n_in + k]) << 16) : 0.f;
-            sx[c][r] = t < T && k < n_in ? x[size_t(t) * xs + k] : 0.f;
+        if (vec_ok && k0 + 32 <= n_in) {
+            // 64 rows x 32 cols = 512 float4/uint2 groups; 256 threads => 2 iterations each, zero branches.
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int g = tid + it * 256;
+                const int r = g >> 3, c = (g & 7) << 2;
+                const uint2 wv = *reinterpret_cast<const uint2*>(W + size_t(n0 + r) * n_in + k0 + c);
+                const float4 xv = *reinterpret_cast<const float4*>(x + size_t(t0 + r) * xs + k0 + c);
+                sw[c][r] = __uint_as_float((wv.x & 0xffffu) << 16);
+                sw[c + 1][r] = __uint_as_float(wv.x & 0xffff0000u);
+                sw[c + 2][r] = __uint_as_float((wv.y & 0xffffu) << 16);
+                sw[c + 3][r] = __uint_as_float(wv.y & 0xffff0000u);
+                sx[c][r] = xv.x;
+                sx[c + 1][r] = xv.y;
+                sx[c + 2][r] = xv.z;
+                sx[c + 3][r] = xv.w;
+            }
+        } else {
+            for (int i = tid; i < 64 * 32; i += 256) {
+                const int r = i >> 5, c = i & 31, n = n0 + r, k = k0 + c, t = t0 + r;
+                sw[c][r] = n < n_out && k < n_in ? __uint_as_float(uint32_t(W[size_t(n) * n_in + k]) << 16) : 0.f;
+                sx[c][r] = t < T && k < n_in ? x[size_t(t) * xs + k] : 0.f;
+            }
         }
         __syncthreads();
 #pragma unroll 8
@@ -141,6 +163,79 @@ __global__ void __launch_bounds__(128) bf16_tc_gemm_k(const __nv_bfloat16* __res
         __syncthreads();
     }
     // the warp's 32 x 32 through shared memory: so[warp][t * 32 + n]
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            wmma::store_matrix_sync(&so[warp][(j * 16) * 32 + i * 16], acc[i][j], 32, wmma::mem_col_major);
+    __syncwarp();
+    float* out = y + size_t(blockIdx.z) * size_t(T) * size_t(ys);
+    const int lane = threadIdx.x & 31;
+    for (int r = 0; r < 32; ++r) {
+        const int t = t0 + wt * 32 + r, n = n0 + wn * 32 + lane;
+        if (t < T && n < n_out) out[size_t(t) * ys + n] = so[warp][r * 32 + lane];
+    }
+#else
+    (void)W; (void)x; (void)xs; (void)y; (void)ys; (void)n_out; (void)n_in; (void)T; (void)k_per;
+#endif
+}
+
+// Turing/Volta (sm_70/sm_75) tensor-core path for BF16 weights: converts W (BF16) and x (FP32)
+// to FP16 in shared memory and accumulates in FP32 via wmma 16x16x16. Same 64x64 tile geometry as bf16_tc_gemm_k.
+// Note: opt-out via LIMBO_Q4E_BF16_SIMT=1.
+__global__ void __launch_bounds__(128) bf16_tc75_gemm_k(const uint16_t* __restrict__ W, const float* __restrict__ x, int xs,
+                                                        float* __restrict__ y, int ys, int n_out, int n_in, int T, int k_per) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    constexpr int BK = 32, LD = BK + 8;
+    __shared__ __align__(32) __half sw[64][LD], sx[64][LD];
+    __shared__ __align__(32) float so[4][32 * 32];
+    const int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64, warp = threadIdx.x >> 5, wn = warp & 1, wt = warp >> 1;
+    const int k_lo = blockIdx.z * k_per, k_hi = min(n_in, k_lo + k_per);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
+    for (int k0 = k_lo; k0 < k_hi; k0 += BK) {
+        for (int i = threadIdx.x; i < 64 * 8; i += 128) {
+            const int r = i >> 3, c = (i & 7) * 4, n = n0 + r;
+            __half2 h0 = __float2half2_rn(0.f), h1 = __float2half2_rn(0.f);
+            if (n < n_out) {
+                const uint2 wv = *reinterpret_cast<const uint2*>(W + size_t(n) * n_in + k0 + c);
+                h0 = __floats2half2_rn(__uint_as_float((wv.x & 0xffffu) << 16), __uint_as_float(wv.x & 0xffff0000u));
+                h1 = __floats2half2_rn(__uint_as_float((wv.y & 0xffffu) << 16), __uint_as_float(wv.y & 0xffff0000u));
+            }
+            *reinterpret_cast<__half2*>(&sw[r][c]) = h0;
+            *reinterpret_cast<__half2*>(&sw[r][c + 2]) = h1;
+        }
+        for (int i = threadIdx.x; i < 64 * 8; i += 128) {
+            const int r = i >> 3, c = (i & 7) * 4, t = t0 + r;
+            __half2 h0 = __float2half2_rn(0.f), h1 = __float2half2_rn(0.f);
+            if (t < T) {
+                const float4 v = *reinterpret_cast<const float4*>(x + size_t(t) * xs + k0 + c);
+                h0 = __floats2half2_rn(v.x, v.y);
+                h1 = __floats2half2_rn(v.z, v.w);
+            }
+            *reinterpret_cast<__half2*>(&sx[r][c]) = h0;
+            *reinterpret_cast<__half2*>(&sx[r][c + 2]) = h1;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(a[i], &sw[wn * 32 + i * 16][kk], LD);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(b[j], &sx[wt * 32 + j * 16][kk], LD);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
@@ -322,6 +417,17 @@ static bool dev_has_bf16_tc() {
     return ok != 0;
 }
 
+bool dev_has_fp16_tc() {
+    static int ok = -1;
+    if (ok < 0) {
+        int dev = 0, maj = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        ok = maj >= 7 ? 1 : 0;
+    }
+    return ok != 0;
+}
+
 bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int n_out, int n_in, int T) {
     cudaStream_t s = stream;
     if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && dev_has_bf16_tc() && !std::getenv("LIMBO_Q4E_BF16_SIMT")) {
@@ -340,6 +446,18 @@ bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int
             go(y, ys);
         } else {
             go(qpf.splitk, n_out);
+            splitk_sum_k<<<dim3(unsigned((n_out + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.splitk, y, ys, n_out, T, splits);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && dev_has_fp16_tc() && !std::getenv("LIMBO_Q4E_BF16_SIMT")) {
+        const int splits = n_out <= 512 && n_in >= 2048 && qpf.splitk ? kSplitK : 1;
+        const int k_per = (n_in / 32 + splits - 1) / splits * 32;
+        const dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
+        if (splits == 1) {
+            bf16_tc75_gemm_k<<<g, 128, 0, s>>>(reinterpret_cast<const uint16_t*>(w.p), x, xs, y, ys, n_out, n_in, T, k_per);
+        } else {
+            bf16_tc75_gemm_k<<<g, 128, 0, s>>>(reinterpret_cast<const uint16_t*>(w.p), x, xs, qpf.splitk, n_out, n_out, n_in, T, k_per);
             splitk_sum_k<<<dim3(unsigned((n_out + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.splitk, y, ys, n_out, T, splits);
         }
         return cudaGetLastError() == cudaSuccess;
