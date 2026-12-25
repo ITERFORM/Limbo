@@ -81,32 +81,44 @@ __global__ void index_k(const float* kraw, const float* qraw, const float* ikn, 
 }
 
 // s_j = sum_h relu(q_h . pooled_j) / sqrt(128): one warp per key j, each lane reads 4 halfs (uint2, coalesced)
-// so there is zero register spill (no kf[128]) and 16x fewer cache-line transactions on pool.
-__global__ void score_k(const float* qn, const __half* pool, float* scores, size_t stride, const int* pos0, int kp,
-                        int heads, float w) {
-    __shared__ float q[4 * kDim];
-    const int t = blockIdx.y;
-    for (int i = threadIdx.x; i < heads * kDim; i += blockDim.x) q[i] = qn[size_t(t) * heads * kDim + i];
+// once into registers and scores up to 8 rows per block (8x fewer pool reads at long context). Bitwise identical.
+template <int TB>
+__global__ void score_tb_k(const float* __restrict__ qn, const __half* __restrict__ pool, float* __restrict__ scores,
+                           size_t stride, const int* __restrict__ pos0, int kp, int heads, int T, float w) {
+    __shared__ float q[TB][4 * kDim];
+    const int t0 = static_cast<int>(blockIdx.y) * TB;
+    const int nt = min(TB, T - t0);
+    const int hdim = heads * kDim;
+    for (int r = 0; r < nt; ++r) {
+        const float* qr = qn + size_t(t0 + r) * hdim;
+        for (int i = threadIdx.x; i < hdim; i += blockDim.x) q[r][i] = qr[i];
+    }
     __syncthreads();
-    const int nv = (pos0[0] + t + 1) / kp;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int j = blockIdx.x * 8 + warp;
-    if (j >= nv) return;
+    const int nv_hi = (pos0[0] + t0 + nt) / kp;
+    if (j >= nv_hi) return;
     const uint2 raw = *reinterpret_cast<const uint2*>(pool + size_t(j) * kDim + lane * 4);
     const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
     const float2 a = __half22float2(h2[0]), b = __half22float2(h2[1]);
     const float kf0 = a.x, kf1 = a.y, kf2 = b.x, kf3 = b.y;
     const int d0 = lane * 4;
-    float sc = 0.0f;
-    for (int h = 0; h < heads; ++h) {
-        const float4 qv = *reinterpret_cast<const float4*>(q + h * kDim + d0);
-        float qk = __fadd_rn(__fadd_rn(__fmul_rn(qv.x, kf0), __fmul_rn(qv.y, kf1)),
-                             __fadd_rn(__fmul_rn(qv.z, kf2), __fmul_rn(qv.w, kf3)));
+    const int p0 = pos0[0];
+    for (int r = 0; r < nt; ++r) {
+        const int t = t0 + r;
+        const int nv = (p0 + t + 1) / kp;
+        if (j >= nv) continue;
+        float sc = 0.0f;
+        for (int h = 0; h < heads; ++h) {
+            const float4 qv = *reinterpret_cast<const float4*>(q[r] + h * kDim + d0);
+            float qk = __fadd_rn(__fadd_rn(__fmul_rn(qv.x, kf0), __fmul_rn(qv.y, kf1)),
+                                 __fadd_rn(__fmul_rn(qv.z, kf2), __fmul_rn(qv.w, kf3)));
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) qk = __fadd_rn(qk, __shfl_xor_sync(0xffffffffu, qk, o));
-        if (lane == 0) sc = __fadd_rn(sc, __fmul_rn(fmaxf(qk, 0.0f), w));
+            for (int o = 16; o > 0; o >>= 1) qk = __fadd_rn(qk, __shfl_xor_sync(0xffffffffu, qk, o));
+            if (lane == 0) sc = __fadd_rn(sc, __fmul_rn(fmaxf(qk, 0.0f), w));
+        }
+        if (lane == 0) scores[size_t(t) * stride + j] = sc;
     }
-    if (lane == 0) scores[size_t(t) * stride + j] = sc;
 }
 
 // The same three results for a long run of rows, in parallel (index_rows_par). Pooling: a block per block j this run
@@ -488,8 +500,13 @@ bool index_rows(const float* kraw, const float* qraw, const float* ikn, const fl
 bool select_rows(const float* qn, const __half* pool, float* scores, size_t stride, int32_t* sel, const int* pos0, int T,
                  int nv_max, int kp, int heads, int n_top, cudaStream_t s) {
     if (T < 1 || nv_max < 1) return false;
-    score_k<<<dim3(unsigned((nv_max + 7) / 8), unsigned(T)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads,
-                                                                            1.0f / std::sqrt(float(kDim)));
+    const float w = 1.0f / std::sqrt(float(kDim));
+    const unsigned gx = unsigned((nv_max + 7) / 8);
+    if (T >= 8 && heads <= 4) {
+        score_tb_k<8><<<dim3(gx, unsigned((T + 7) / 8)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads, T, w);
+    } else {
+        score_tb_k<1><<<dim3(gx, unsigned(T)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads, T, w);
+    }
     select_k<<<T, 1024, 0, s>>>(scores, stride, sel, pos0, kp, n_top);
     return cudaGetLastError() == cudaSuccess;
 }
