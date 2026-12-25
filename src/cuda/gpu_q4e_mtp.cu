@@ -494,8 +494,7 @@ bool Gpu::Impl::q4e_mtp_rows(const int32_t* tokens, int T, int q0, bool h_from_m
     ops::swiglu(M.gs, M.us, M.hs, T * M.nsh, s);
     if (!gemv_rows(M.sh_down.type, M.sh_down.p, M.hs, M.nsh, M.shared, e, e, M.nsh, T, s)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
     ops::shexp_gate_rows(M.shgate, qrw.mixed, M.sg, e, T, s);
-    if (cudaMemsetAsync(M.out, 0, sizeof(float) * size_t(T) * e, s) != cudaSuccess) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
-    ops::moe_combine_rows(M.out, M.dnb, qrw.d_pair, M.wts, M.shared, M.sg, e, nu, T, s);
+    ops::moe_combine_rows(M.out, M.dnb, qrw.d_pair, M.wts, M.shared, M.sg, e, nu, T, s, true);
     ops::hc_combine_rows(M.st, M.out, qrw.inj, hc, e, T, inv_hc, s);
     M.last_T = T;
     return cudaGetLastError() == cudaSuccess;
