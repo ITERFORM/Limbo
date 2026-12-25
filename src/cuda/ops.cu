@@ -14,15 +14,15 @@ namespace {
 
 // ---- RMS norm ---------------------------------------------------------------------------------------
 __global__ void rmsnorm_kernel(const float* x, const float* w, float* y, int n, float eps) {
-    __shared__ double sm[32];
-    double ss = 0;
+    __shared__ float sm[32];
+    float ss = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const double v = x[i];
-        ss += v * v;
+        const float v = x[i];
+        ss = fmaf(v, v, ss);
     }
     ss = block_sum(ss, sm);
     __shared__ float s_inv;
-    if (threadIdx.x == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / n + static_cast<double>(eps)));  // one double sqrt
+    if (threadIdx.x == 0) s_inv = rsqrtf(ss / static_cast<float>(n) + eps);
     __syncthreads();
     const float inv = s_inv;
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = x[i] * inv * w[i];
@@ -46,17 +46,17 @@ __global__ void conv_silu_kernel(const float* qkv, float* hist, const float* w, 
 }
 
 __global__ void head_norm_kernel(const float* in, float* out, int hd, float eps, float scale) {
-    __shared__ double sm[32];
+    __shared__ float sm[32];
     const float* src = in + static_cast<int64_t>(blockIdx.x) * hd;
     float* dst = out + static_cast<int64_t>(blockIdx.x) * hd;
-    double ss = 0;
+    float ss = 0.f;
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
-        const double v = src[d];
-        ss += v * v;
+        const float v = src[d];
+        ss = fmaf(v, v, ss);
     }
     ss = block_sum(ss, sm);
     __shared__ float s_inv;
-    if (threadIdx.x == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + static_cast<double>(eps))) * scale;
+    if (threadIdx.x == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + eps) * scale;
     __syncthreads();
     const float inv = s_inv;
     for (int d = threadIdx.x; d < hd; d += blockDim.x) dst[d] = src[d] * inv;
@@ -106,16 +106,16 @@ __global__ void __launch_bounds__(128) gdn_scan_kernel(float* S, const float* qk
 
 __global__ void gdn_gate_kernel(const float* o, const float* z, const float* sn, float* gated, int hd, double eps,
                                 bool sigmoid_z) {
-    __shared__ double sm[32];
+    __shared__ float sm[32];
     const float* oh = o + static_cast<int64_t>(blockIdx.x) * hd;
-    double ss = 0;
+    float ss = 0.f;
     for (int j = threadIdx.x; j < hd; j += blockDim.x) {
-        const double v = oh[j];
-        ss += v * v;
+        const float v = oh[j];
+        ss = fmaf(v, v, ss);
     }
     ss = block_sum(ss, sm);
     __shared__ float s_inv;
-    if (threadIdx.x == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+    if (threadIdx.x == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
     __syncthreads();
     const float inv = s_inv;
     for (int j = threadIdx.x; j < hd; j += blockDim.x) {
@@ -142,32 +142,32 @@ __device__ __forceinline__ float rope_elem(const float* sv, int d, int pos, doub
 __global__ void attn_prep_kernel(const float* qfull, const float* kbuf, const float* vbuf, const float* qn,
                                  const float* kn, float* q_out, __half* kc, __half* vc, const int* pos_dev, int vpitch,
                                  double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd) {
-    __shared__ double sm[32];
+    __shared__ float sm[32];
     __shared__ float sv[256];
     const int b = blockIdx.x, d = threadIdx.x;  // blockDim.x == hd == 256
     const int pos = *pos_dev;
     const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
     if (b < n_head) {
         const float* src = qfull + static_cast<int64_t>(b) * 2 * hd;
-        const double v = src[d];
-        const double ss = block_sum(v * v, sm);
+        const float v = src[d];
+        const float ss = block_sum(v * v, sm);
         __shared__ float s_inv;
-        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = src[d] * inv * qn[d];
+        sv[d] = v * inv * qn[d];
         __syncthreads();
         q_out[static_cast<int64_t>(b) * hd + d] = rope_elem(sv, d, pos, base, rope_dim);
     } else if (b < n_head + n_head_kv) {
         const int kh = b - n_head;
         const float* src = kbuf + static_cast<int64_t>(kh) * hd;
-        const double v = src[d];
-        const double ss = block_sum(v * v, sm);
+        const float v = src[d];
+        const float ss = block_sum(v * v, sm);
         __shared__ float s_inv;
-        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = src[d] * (inv * kn[d]);
+        sv[d] = v * (inv * kn[d]);
         __syncthreads();
         kc[pos * kvw + static_cast<int64_t>(kh) * hd + d] = __float2half_rn(rope_elem(sv, d, pos, base, rope_dim));
     } else {
@@ -333,32 +333,32 @@ __global__ void stack_fill_kernel(float* st, const float* x, int hc, int n) {
 // the signed-square-root gate and the value's broadcast. The norms are the reference's rmsnorm (ss in double).
 __global__ void ple_gate_kernel(const float* key, const float* st, const float* val, const float* gk, const float* gq,
                                 float* gated, int hc, int n, float eps) {
-    __shared__ double sm[32];
+    __shared__ float sm[32];
     __shared__ float s_gate;
     const int s = blockIdx.x;
     const float* ks = key + static_cast<int64_t>(s) * n;
     const float* ss = st + static_cast<int64_t>(s) * n;
     float* gn = gated + static_cast<int64_t>(s) * n;
-    double kn_ss = 0, qn_ss = 0;
+    float kn_ss = 0.f, qn_ss = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const double a = ks[i], b = ss[i];
-        kn_ss += a * a;
-        qn_ss += b * b;
+        const float a = ks[i], b = ss[i];
+        kn_ss = fmaf(a, a, kn_ss);
+        qn_ss = fmaf(b, b, qn_ss);
     }
     kn_ss = block_sum(kn_ss, sm);
     qn_ss = block_sum(qn_ss, sm);
-    const float kinv = static_cast<float>(1.0 / sqrt(kn_ss / n + static_cast<double>(eps)));
-    const float qinv = static_cast<float>(1.0 / sqrt(qn_ss / n + static_cast<double>(eps)));
-    // the reference normed the two rows in float and summed their products in double
-    double dot = 0;
+    const float inv_n = 1.0f / static_cast<float>(n);
+    const float kinv = rsqrtf(kn_ss * inv_n + eps);
+    const float qinv = rsqrtf(qn_ss * inv_n + eps);
+    float dot = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float a = ks[i] * kinv * gk[static_cast<int64_t>(s) * n + i];
         const float b = ss[i] * qinv * gq[static_cast<int64_t>(s) * n + i];
-        dot += static_cast<double>(a) * static_cast<double>(b);
+        dot = fmaf(a, b, dot);
     }
     dot = block_sum(dot, sm);
     if (threadIdx.x == 0) {
-        const float sc = static_cast<float>(dot) * (1.0f / sqrtf(static_cast<float>(n)));
+        const float sc = dot * rsqrtf(static_cast<float>(n));
         const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
         const float sgn = sc > 0.0f ? 1.0f : (sc < 0.0f ? -1.0f : 0.0f);
         s_gate = sigmoid_f(sgn * mag);
@@ -424,7 +424,7 @@ __global__ void hc_combine_rows_kernel(float* st, const float* out, const float*
 // One block per (row, stream): blockIdx.x = t * hc + s.
 __global__ void ple_gate_rows_kernel(const float* key, const float* st, const float* val, const float* gk,
                                      const float* gq, float* gated, int hc, int n, int T, float eps) {
-    __shared__ double sm[32];
+    __shared__ float sm[32];
     __shared__ float s_gate;
     const int s = blockIdx.x % hc, t = blockIdx.x / hc;
     const int64_t kb = static_cast<int64_t>(t) * hc * n + static_cast<int64_t>(s) * n;
@@ -432,25 +432,26 @@ __global__ void ple_gate_rows_kernel(const float* key, const float* st, const fl
     const float* ss = st + kb;
     const float* vs = val + static_cast<int64_t>(t) * n;
     float* gn = gated + kb;
-    double kn_ss = 0, qn_ss = 0;
+    float kn_ss = 0.f, qn_ss = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const double a = ks[i], b = ss[i];
-        kn_ss += a * a;
-        qn_ss += b * b;
+        const float a = ks[i], b = ss[i];
+        kn_ss = fmaf(a, a, kn_ss);
+        qn_ss = fmaf(b, b, qn_ss);
     }
     kn_ss = block_sum(kn_ss, sm);
     qn_ss = block_sum(qn_ss, sm);
-    const float kinv = static_cast<float>(1.0 / sqrt(kn_ss / n + static_cast<double>(eps)));
-    const float qinv = static_cast<float>(1.0 / sqrt(qn_ss / n + static_cast<double>(eps)));
-    double dot = 0;
+    const float inv_n = 1.0f / static_cast<float>(n);
+    const float kinv = rsqrtf(kn_ss * inv_n + eps);
+    const float qinv = rsqrtf(qn_ss * inv_n + eps);
+    float dot = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float a = ks[i] * kinv * gk[static_cast<int64_t>(s) * n + i];
         const float b = ss[i] * qinv * gq[static_cast<int64_t>(s) * n + i];
-        dot += static_cast<double>(a) * static_cast<double>(b);
+        dot = fmaf(a, b, dot);
     }
     dot = block_sum(dot, sm);
     if (threadIdx.x == 0) {
-        const float sc = static_cast<float>(dot) * (1.0f / sqrtf(static_cast<float>(n)));
+        const float sc = dot * rsqrtf(static_cast<float>(n));
         const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
         const float sgn = sc > 0.0f ? 1.0f : (sc < 0.0f ? -1.0f : 0.0f);
         s_gate = sigmoid_f(sgn * mag);
