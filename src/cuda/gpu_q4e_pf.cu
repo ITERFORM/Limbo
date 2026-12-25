@@ -253,6 +253,78 @@ __global__ void __launch_bounds__(128) bf16_tc75_gemm_k(const uint16_t* __restri
 #endif
 }
 
+// Turing/Volta+ (sm_70+) tensor-core path for F32 weights (e.g. MoE router): converts W and x (FP32)
+// to FP16 in shared memory and accumulates in FP32 via wmma 16x16x16. Opt-out via LIMBO_Q4E_F32_SIMT=1.
+__global__ void __launch_bounds__(128) f32_tc75_gemm_k(const float* __restrict__ W, const float* __restrict__ x, int xs,
+                                                       float* __restrict__ y, int ys, int n_out, int n_in, int T, int k_per) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    constexpr int BK = 32, LD = BK + 8;
+    __shared__ __align__(32) __half sw[64][LD], sx[64][LD];
+    __shared__ __align__(32) float so[4][32 * 32];
+    const int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64, warp = threadIdx.x >> 5, wn = warp & 1, wt = warp >> 1;
+    const int k_lo = blockIdx.z * k_per, k_hi = min(n_in, k_lo + k_per);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
+    for (int k0 = k_lo; k0 < k_hi; k0 += BK) {
+        for (int i = threadIdx.x; i < 64 * 8; i += 128) {
+            const int r = i >> 3, c = (i & 7) * 4, n = n0 + r;
+            __half2 h0 = __float2half2_rn(0.f), h1 = __float2half2_rn(0.f);
+            if (n < n_out) {
+                const float4 v = *reinterpret_cast<const float4*>(W + size_t(n) * n_in + k0 + c);
+                h0 = __floats2half2_rn(v.x, v.y);
+                h1 = __floats2half2_rn(v.z, v.w);
+            }
+            *reinterpret_cast<__half2*>(&sw[r][c]) = h0;
+            *reinterpret_cast<__half2*>(&sw[r][c + 2]) = h1;
+        }
+        for (int i = threadIdx.x; i < 64 * 8; i += 128) {
+            const int r = i >> 3, c = (i & 7) * 4, t = t0 + r;
+            __half2 h0 = __float2half2_rn(0.f), h1 = __float2half2_rn(0.f);
+            if (t < T) {
+                const float4 v = *reinterpret_cast<const float4*>(x + size_t(t) * xs + k0 + c);
+                h0 = __floats2half2_rn(v.x, v.y);
+                h1 = __floats2half2_rn(v.z, v.w);
+            }
+            *reinterpret_cast<__half2*>(&sx[r][c]) = h0;
+            *reinterpret_cast<__half2*>(&sx[r][c + 2]) = h1;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(a[i], &sw[wn * 32 + i * 16][kk], LD);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(b[j], &sx[wt * 32 + j * 16][kk], LD);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            wmma::store_matrix_sync(&so[warp][(j * 16) * 32 + i * 16], acc[i][j], 32, wmma::mem_col_major);
+    __syncwarp();
+    float* out = y + size_t(blockIdx.z) * size_t(T) * size_t(ys);
+    const int lane = threadIdx.x & 31;
+    for (int r = 0; r < 32; ++r) {
+        const int t = t0 + wt * 32 + r, n = n0 + wn * 32 + lane;
+        if (t < T && n < n_out) out[size_t(t) * ys + n] = so[warp][r * 32 + lane];
+    }
+#else
+    (void)W; (void)x; (void)xs; (void)y; (void)ys; (void)n_out; (void)n_in; (void)T; (void)k_per;
+#endif
+}
+
 __global__ void splitk_sum_k(const float* __restrict__ part, float* __restrict__ y, int ys, int n_out, int T, int splits) {
     const int n = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (n >= n_out) return;
@@ -474,8 +546,21 @@ bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int
         }
         return cudaGetLastError() == cudaSuccess;
     }
-    if (w.type == uint32_t(Type::F32) && n_in % 256 == 0 && xs == n_in && ys == n_out)
+    if (w.type == uint32_t(Type::F32) && n_in % 256 == 0 && xs == n_in && ys == n_out) {
+        if (dev_has_fp16_tc() && !std::getenv("LIMBO_Q4E_F32_SIMT")) {
+            const int splits = n_out <= 512 && n_in >= 2048 && qpf.splitk ? kSplitK : 1;
+            const int k_per = (n_in / 32 + splits - 1) / splits * 32;
+            const dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
+            if (splits == 1) {
+                f32_tc75_gemm_k<<<g, 128, 0, s>>>(reinterpret_cast<const float*>(w.p), x, xs, y, ys, n_out, n_in, T, k_per);
+            } else {
+                f32_tc75_gemm_k<<<g, 128, 0, s>>>(reinterpret_cast<const float*>(w.p), x, xs, qpf.splitk, n_out, n_out, n_in, T, k_per);
+                splitk_sum_k<<<dim3(unsigned((n_out + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.splitk, y, ys, n_out, T, splits);
+            }
+            return cudaGetLastError() == cudaSuccess;
+        }
         return gemm_f32(reinterpret_cast<const float*>(w.p), x, y, T, n_out, n_in, s);
+    }
     if (gemm_supported(w.type) && n_in % 128 == 0 && xs == n_in && ys == n_out) {
         const int nt = q4e_pf_planes();
         if (size_t(T) * size_t(n_in) > qpf.qelems) return false;   // a width the scratch was not sized for: refuse, do not write past it
