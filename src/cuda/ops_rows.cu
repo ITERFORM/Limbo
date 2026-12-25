@@ -874,8 +874,55 @@ void shexp_gate_rows(const float* gw, const float* post, float* sg, int n, int T
     shexp_gate_rows_kernel<<<T, 256, 0, s>>>(gw, post, sg, n);
 }
 
+__global__ void moe_combine_rows_f4_k(float4* __restrict__ x, const float4* __restrict__ dn,
+                                      const int32_t* __restrict__ pos_of, const float* __restrict__ wts,
+                                      const float4* __restrict__ shared, const float* __restrict__ sg,
+                                      int n4, bool overwrite) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    __shared__ int32_t sp[8];
+    __shared__ float sw[8];
+    __shared__ float ssg;
+    if (threadIdx.x < 8) {
+        sp[threadIdx.x] = pos_of[t * 8 + threadIdx.x];
+        sw[threadIdx.x] = wts[t * 8 + threadIdx.x];
+        if (threadIdx.x == 0) ssg = sg[t];
+    }
+    __syncthreads();
+    if (j >= n4) return;
+    float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float w = sw[i];
+        const float4 dv = __ldg(dn + static_cast<int64_t>(sp[i]) * n4 + j);
+        ax = fmaf(dv.x, w, ax);
+        ay = fmaf(dv.y, w, ay);
+        az = fmaf(dv.z, w, az);
+        aw = fmaf(dv.w, w, aw);
+    }
+    const float4 sv = __ldg(shared + static_cast<int64_t>(t) * n4 + j);
+    ax = fmaf(sv.x, ssg, ax);
+    ay = fmaf(sv.y, ssg, ay);
+    az = fmaf(sv.z, ssg, az);
+    aw = fmaf(sv.w, ssg, aw);
+    const int64_t xo = static_cast<int64_t>(t) * n4 + j;
+    if (overwrite) {
+        x[xo] = make_float4(ax, ay, az, aw);
+    } else {
+        const float4 xv = x[xo];
+        x[xo] = make_float4(xv.x + ax, xv.y + ay, xv.z + az, xv.w + aw);
+    }
+}
+
 void moe_combine_rows(float* x, const float* dn, const int32_t* pos_of, const float* wts, const float* shared,
-                      const float* sg, int n, int n_used, int T, cudaStream_t s) {
+                      const float* sg, int n, int n_used, int T, cudaStream_t s, bool overwrite) {
+    if (n_used == 8 && (n & 3) == 0) {
+        const int n4 = n >> 2;
+        moe_combine_rows_f4_k<<<dim3(static_cast<unsigned>((n4 + 255) / 256), static_cast<unsigned>(T)), 256, 0, s>>>(
+            reinterpret_cast<float4*>(x), reinterpret_cast<const float4*>(dn), pos_of, wts,
+            reinterpret_cast<const float4*>(shared), sg, n4, overwrite);
+        return;
+    }
     moe_combine_rows_kernel<<<dim3(static_cast<unsigned>((n + 255) / 256), static_cast<unsigned>(T)), 256, 0, s>>>(
         x, dn, pos_of, wts, shared, sg, n, n_used);
 }

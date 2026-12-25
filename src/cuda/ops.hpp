@@ -176,7 +176,7 @@ void shexp_gate_rows(const float* gw, const float* post, float* sg, int n, int T
 
 // x[t][j] += (sum_i dn[pos_of[t*n_used+i]][j] * wts[t][i]) + shared[t][j] * sg[t]
 void moe_combine_rows(float* x, const float* dn, const int32_t* pos_of, const float* wts, const float* shared,
-                      const float* sg, int n, int n_used, int T, cudaStream_t s);
+                      const float* sg, int n, int n_used, int T, cudaStream_t s, bool overwrite = false);
 
 // ---- hyper-connections and the PLE block (qwen4exp; src/step.cpp hc_mix / hc_combine / ple_hash_block) ----
 
