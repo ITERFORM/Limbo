@@ -618,13 +618,64 @@ void add_into(float* st, const float* a, const float* b, int n, cudaStream_t s) 
     add_into_kernel<<<(n + 255) / 256, 256, 0, s>>>(st, a, b, n);
 }
 
+__global__ void hc_gate_mix_rows_f4_k(const float4* __restrict__ xn, const float4* __restrict__ gate,
+                                      float4* __restrict__ mixed, int n4, int T, float inv_hc) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n4 || t >= T) return;
+    const int64_t base = static_cast<int64_t>(t) * 4 * n4;
+    float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float4 xv = xn[base + static_cast<int64_t>(s) * n4 + i];
+        const float4 gv = gate[base + static_cast<int64_t>(s) * n4 + i];
+        ax += xv.x * sigmoid_f(gv.x);
+        ay += xv.y * sigmoid_f(gv.y);
+        az += xv.z * sigmoid_f(gv.z);
+        aw += xv.w * sigmoid_f(gv.w);
+    }
+    mixed[static_cast<int64_t>(t) * n4 + i] = make_float4(ax * inv_hc, ay * inv_hc, az * inv_hc, aw * inv_hc);
+}
+
+__global__ void hc_combine_rows_f4_k(float4* __restrict__ st, const float4* __restrict__ out,
+                                     const float* __restrict__ inject, int n4, int T, float inv_hc) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n4 || t >= T) return;
+    const int64_t base = static_cast<int64_t>(t) * 4 * n4;
+    const float4 ov = out[static_cast<int64_t>(t) * n4 + i];
+    const float* inj = inject + static_cast<int64_t>(t) * 4;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float w = 2.0f * sigmoid_f(inj[s] * inv_hc);
+        float4* rp = st + base + static_cast<int64_t>(s) * n4 + i;
+        float4 rv = *rp;
+        rv.x += ov.x * w;
+        rv.y += ov.y * w;
+        rv.z += ov.z * w;
+        rv.w += ov.w * w;
+        *rp = rv;
+    }
+}
+
 void hc_gate_mix_rows(const float* xn, const float* gate, float* mixed, int hc, int n, int T, float inv_hc,
                       cudaStream_t s) {
+    if (hc == 4 && (n & 3) == 0) {
+        const int n4 = n >> 2;
+        hc_gate_mix_rows_f4_k<<<dim3(unsigned((n4 + 255) / 256), unsigned(T)), 256, 0, s>>>(
+            reinterpret_cast<const float4*>(xn), reinterpret_cast<const float4*>(gate),
+            reinterpret_cast<float4*>(mixed), n4, T, inv_hc);
+        return;
+    }
     hc_gate_mix_rows_kernel<<<dim3(unsigned((n + 255) / 256), unsigned(T)), 256, 0, s>>>(xn, gate, mixed, hc, n, T, inv_hc);
 }
 
 void hc_combine_rows(float* st, const float* out, const float* inject, int hc, int n, int T, float inv_hc,
                      cudaStream_t s) {
+    if (hc == 4 && (n & 3) == 0) {
+        const int n4 = n >> 2;
+        hc_combine_rows_f4_k<<<dim3(unsigned((n4 + 255) / 256), unsigned(T)), 256, 0, s>>>(
+            reinterpret_cast<float4*>(st), reinterpret_cast<const float4*>(out), inject, n4, T, inv_hc);
+        return;
+    }
     hc_combine_rows_kernel<<<dim3(unsigned((n + 255) / 256), unsigned(T)), 256, 0, s>>>(st, out, inject, hc, n, T, inv_hc);
 }
 
