@@ -911,7 +911,9 @@ bool moe_fast_ok(uint32_t type, const Args& a) {
     if (dev_max_smem() <= 49152) return false;
     if (a.K % 256 != 0 || a.expert_bytes % 16 != 0) return false;
     if (a.eptr && ((reinterpret_cast<uintptr_t>(a.W0) | reinterpret_cast<uintptr_t>(a.W1)) % 16) != 0) return false;
+    static const bool ext_frag = std::getenv("LIMBO_MOE_NO_FRAG_EXT") == nullptr;
     if (type == kIQ2_S) return g_sel2_ok;
+    if (type == kIQ3_XXS) return ext_frag && g_t2s != nullptr;
     return type == kIQ3_S || type == kQ6_K;
 }
 
@@ -921,6 +923,7 @@ bool dispatch_moe_type(uint32_t type, const Args& a, dim3 grid, cudaStream_t s) 
         case kIQ2_S: return launch_moe<kIQ2_S, NT, BM, MODE, NBUF, MT>(a, grid, s);
         case kIQ3_S: return launch_moe<kIQ3_S, NT, BM, MODE, NBUF, MT>(a, grid, s);
         case kQ6_K: return launch_moe<kQ6_K, NT, BM, MODE, NBUF, MT>(a, grid, s);
+        case kIQ3_XXS: return launch_moe<kIQ3_XXS, NT, BM, MODE, NBUF, MT>(a, grid, s);
         default: return false;
     }
 }
@@ -1447,6 +1450,14 @@ bool moe_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_t expert_
     a.u_scale = u_scale;
     const dim3 gs(static_cast<unsigned>(n_ff / 64), static_cast<unsigned>(moe_max_tiles_small(n_expert)));
     const dim3 gb(static_cast<unsigned>(n_ff / 64), static_cast<unsigned>(moe_max_tiles_big(n_pairs, n_expert)));
+    if (nt <= 2 && moe_fast_ok(type, a) && mmq::ext_group(type)) {
+        a.tiles = L.tiles_small;
+        a.n_tiles = L.n_tiles;
+        if (!dispatch_moe<kMoeBmSmall, kGateUp, 1>(nt, type, a, gs, s)) return false;
+        a.tiles = L.tiles_big;
+        a.n_tiles = L.n_tiles + 1;
+        return L.big_bm == 64 ? dispatch_moe<64, kGateUp, 1>(nt, type, a, gb, s) : dispatch_moe<kMoeBmBig, kGateUp, 1>(nt, type, a, gb, s);
+    }
     if (mmq::ext_group(type)) {
         if (gemm_needs_sums(type) && !xsum) return false;
         a.tiles = L.tiles_small;
@@ -1486,6 +1497,14 @@ bool moe_down(uint32_t type, const void* Wd, uint64_t expert_bytes, const int8_t
     a.d_scale = d_scale;
     const dim3 gs(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>(moe_max_tiles_small(n_expert)));
     const dim3 gb(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>(moe_max_tiles_big(n_pairs, n_expert)));
+    if (nt <= 2 && moe_fast_ok(type, a) && mmq::ext_group(type)) {
+        a.tiles = L.tiles_small;
+        a.n_tiles = L.n_tiles;
+        if (!dispatch_moe<kMoeBmSmall, kStore, 1>(nt, type, a, gs, s)) return false;
+        a.tiles = L.tiles_big;
+        a.n_tiles = L.n_tiles + 1;
+        return L.big_bm == 64 ? dispatch_moe<64, kStore, 1>(nt, type, a, gb, s) : dispatch_moe<kMoeBmBig, kStore, 1>(nt, type, a, gb, s);
+    }
     if (mmq::ext_group(type)) {
         if (gemm_needs_sums(type) && !hsum) return false;
         a.tiles = L.tiles_small;
