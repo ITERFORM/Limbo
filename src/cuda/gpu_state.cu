@@ -28,10 +28,15 @@ uint64_t up(uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 struct Sizes {
     uint64_t S = 0, hist = 0;  // bytes of one layer's S and conv history
     uint64_t phist = 0;        // bytes of the qwen4exp PLE chain's conv history (one buffer, not per layer)
+    uint64_t swa_ring = 0;     // bytes of one sliding layer's ring K+V plane (LSP-09)
+    std::vector<uint64_t> swa_ring_layer;  // per ring-layer plane bytes (per-layer KV widths)
+    std::vector<uint64_t> swa_stash_layer; // per ring-layer stash K+V plane bytes (per-layer KV widths)
+    uint64_t swa_stash = 0;    // bytes of one slot's whole stash (sum of swa_stash_layer)
+    uint64_t edge = 0;         // bytes of one full-attention layer's Limbus edge planes (lek+lev), LSP-08b
     // qwen4exp's sparse indexer, per full-attention layer: the ring of raw keys (the block being filled: checkpointed and a
     // slot's own) and the pooled block keys (positional like K/V: a slot's own, copied when a prefix is shared)
     uint64_t qring = 0, qpool = 0;
-    int n_gdn = 0, n_full = 0;
+    int n_gdn = 0, n_full = 0, n_swa = 0;
 };
 
 // A template only because Gpu::Impl is private: the type is deduced, never named here.
@@ -48,9 +53,34 @@ Sizes sizes_of(const I_& I) {
         z.phist = uint64_t(I.q.kern > 0 ? I.q.kern - 1 : 0) * uint64_t(I.q.ngram) * uint64_t(I.q.hc) * uint64_t(c.n_embd) *
                   sizeof(float);
     for (const Layer& y : I.L) (y.full ? z.n_full : z.n_gdn)++;
+    z.n_swa = 0;
+    for (const Layer& y : I.L) if (y.sliding) ++z.n_swa;
+    if (z.n_swa > 0 && I.ring_ov && !I.ring_plane_floats.empty()) {
+        // Per-layer plane bytes: the ring is allocated with the file's per-layer KV widths, so the
+        // per-slot carve must use the same widths (uniform c.n_head_kv would under/over-size).
+        z.swa_ring_layer.reserve(size_t(z.n_swa));
+        uint64_t max_plane = 0;
+        for (int64_t pf : I.ring_plane_floats) {
+            const uint64_t b = uint64_t(pf) * sizeof(float) * 2;  // K + V
+            z.swa_ring_layer.push_back(b);
+            if (b > max_plane) max_plane = b;
+        }
+        z.swa_ring = max_plane;  // the largest plane: the blob must hold the widest layer
+        // The stash planes are per-layer too (the same widths), so the per-slot blob must carry them.
+        z.swa_stash_layer.reserve(size_t(z.n_swa));
+        for (int64_t pf : I.stash_plane_floats)
+            z.swa_stash_layer.push_back(uint64_t(pf) * sizeof(float) * 2);  // K + V
+        for (uint64_t b : z.swa_stash_layer) z.swa_stash += up(b);
+    }
     if (I.q4e && I.q.idx_kpool > 0) {
         z.qring = 16 * 128 * sizeof(__half);
         z.qpool = (uint64_t(I.n_ctx) / uint64_t(I.q.idx_kpool) + 1) * 128 * sizeof(__half);
+    }
+    // Limbus edge planes (LSP-08b): per full-attention layer, the sink + moving ring as exact BF16 (K rows +
+    // transposed V). kv_planes is the canonical geometry; sk/sv are sized from the fixed sink+ring window.
+    if (I.kv.fmt == KvFormat::Limbus) {
+        const KvPlanes pl = kv_planes(KvFormat::Limbus, I.n_ctx, 256, c.n_head_kv, c.hd);
+        z.edge = pl.sk + pl.sv;
     }
     return z;
 }
@@ -73,7 +103,19 @@ Gpu::Impl::State::~State() {
 }
 
 bool Gpu::Impl::state_ready() {
-    if (!st.slots.empty()) return true;
+    if (!st.slots.empty()) {
+        // A pool change (set_pool / set_kv_format) freed the ring and re-allocated it (alloc_kv ->
+        // alloc_swa_ring) with a fresh overlay; slot 0's ring planes went with it. Re-carve them into
+        // slot 0's blob, which survived (it holds the S/hist/qsa state, not the pool).
+        if (n_swa_layers > 0 && ring_ov && st.slots[0].rk.empty()) {
+            const Sizes z = sizes_of(*this);
+            if (!z.swa_ring_layer.empty()) {
+                uint8_t* at = nullptr;
+                carve_slot_ring(st.slots[0], at, st.slots[0].bytes, z.swa_ring_layer, L.size());
+            }
+        }
+        return true;
+    }
     if (S.empty()) return false;
     state_sizes();
     st.slots.resize(1);
@@ -84,14 +126,46 @@ bool Gpu::Impl::state_ready() {
         return false;
     }
     cudaMemsetAsync(st.slots[0].d_pt, 0xff, size_t(n_chunks() + 1) * sizeof(int32_t), stream);  // -1 = no page
+    // The live slot's SWA ring (LSP-09): slot 0 has no blob (its S/hist are the Impl members), so its
+    // ring + stash planes are carved from a dedicated allocation. set_slots(1) would not carve anything
+    // (the slot already exists), so this is the only place slot 0 ever gets a ring. Failure is not
+    // fatal: the slot runs without a ring, and the attention path falls back to the paged K/V.
+    if (n_swa_layers > 0 && ring_ov) {
+        const Sizes z = sizes_of(*this);
+        uint64_t need = 0;
+        for (uint64_t b : z.swa_ring_layer) need += up(b);
+        for (uint64_t b : z.swa_stash_layer) need += up(b);
+        const uint64_t ring_b = need;
+        void* blob = nullptr;
+        if (cudaMalloc(&blob, ring_b) == cudaSuccess) {
+            st.slots[0].blob = blob;
+            st.slots[0].bytes = ring_b;
+            uint8_t* at = static_cast<uint8_t*>(blob);
+            cudaMemsetAsync(blob, 0, ring_b, stream);
+            carve_slot_ring(st.slots[0], at, ring_b, z.swa_ring_layer, L.size());
+            // The write heads of slot 0 start at 0 (alloc_swa_ring left them there).
+        } else {
+            cudaGetLastError();
+        }
+    }
     return true;
 }
 
 void Gpu::Impl::state_sizes() {
     const Sizes z = sizes_of(*this);
+    // The SWA ring planes are per-slot carve, not per-checkpoint state: a snapshot is the recurrent
+    // state (S, conv history, PLE chain, indexer ring), never the ring. Keeping them out of
+    // snap_bytes keeps snapshot_bytes() honest for the checkpoint path; the ring is accounted in
+    // slot_bytes only, as the per-slot carve it is.
     st.snap_bytes = uint64_t(z.n_gdn) * (up(z.S) + up(z.hist)) + up(z.phist) + uint64_t(z.n_full) * up(z.qring);
-    // the recurrent state, the indexer's pooled keys and the page table
-    st.slot_bytes = st.snap_bytes + uint64_t(z.n_full) * up(z.qpool) + uint64_t(n_chunks() + 1) * sizeof(int32_t);
+    // the recurrent state, the indexer's pooled keys, the SWA ring + stash planes and the page table
+    uint64_t swa_blob = 0;
+    for (uint64_t b : z.swa_ring_layer) swa_blob += up(b);
+    for (uint64_t b : z.swa_stash_layer) swa_blob += up(b);
+    // the Limbus edge planes are a per-slot carve too (one K + transposed V per full-attention layer)
+    const uint64_t edge_blob = z.edge ? uint64_t(z.n_full) * up(z.edge) : 0;
+    st.slot_bytes = st.snap_bytes + uint64_t(z.n_full) * up(z.qpool) + swa_blob + edge_blob
+                    + uint64_t(n_chunks() + 1) * sizeof(int32_t);
 }
 
 // ---- snapshots ----------------------------------------------------------------------------------------
@@ -243,7 +317,9 @@ int Gpu::set_slots(int want, uint64_t keep_free_bytes) {
     if (z.qring && !I.ensure_qsa()) return int(I.st.slots.size());  // slot 0's keys are made while it is the only one
     if (want > 1 && !I.q4e && !I.ensure_rows()) cudaGetLastError();  // the batched pass's workspace; without it rows take turns
     while (int(I.st.slots.size()) < want) {
-        if (!room_for(I.st.slot_bytes + (I.df ? I.df->ring_bytes() : 0) + (I.mtp.ready ? 16ull << 20 : 0), keep_free_bytes)) break;
+        // The MTP K/V arena is a fixed carve taken up front by mtp_load (mtp_pool_ensure), not per slot; an extra slot costs
+        // only its recurrent state and the drafter's context cache. (The old flat 16 MiB/slot term double-counted the K/V.)
+        if (!room_for(I.st.slot_bytes + (I.df ? I.df->ring_bytes() : 0), keep_free_bytes)) break;
         Impl::Slot h;
         if (cudaMalloc(&h.blob, blob_b) != cudaSuccess) {
             cudaGetLastError();
@@ -283,6 +359,13 @@ int Gpu::set_slots(int want, uint64_t keep_free_bytes) {
                 at += up(z.qpool);
             }
         }
+        // SWA ring + stash planes (LSP-09): carved from the blob after the qpool section by
+        // carve_slot_ring (gpu_kv.cu), which guards the blob's room and leaves the slot without a
+        // ring when it ran out. The widths are the file's per-layer KV geometry.
+        I.carve_slot_ring(h, at, blob_b, z.swa_ring_layer, n);
+        // Limbus edge planes (LSP-08b): carved from the blob after the ring+stash, one K + transposed V
+        // per full-attention layer. A no-op when the format is not Limbus.
+        I.carve_slot_edges(h, at, blob_b, n);
         if (I.q4e) h.tok_hist.assign(size_t(I.n_ctx), int32_t(-1));
         if (I.df && !I.df->ensure_slot(int(I.st.slots.size()))) {  // the slot's context cache beside its state
             cudaGetLastError();
@@ -291,7 +374,10 @@ int Gpu::set_slots(int want, uint64_t keep_free_bytes) {
             break;
         }
         I.st.slots.push_back(std::move(h));
-        I.mtp_slot_kv();
+        // Zero-on-attach: the new slot's MTP K/V slab is zeroed once here. The pool is fixed (never freed on detach), so a
+        // slot re-created after a detach would otherwise inherit the K/V of its previous life. select() does not zero (it runs
+        // on every switch and would drop a paused conversation's K/V when slots alternate).
+        I.mtp_pool_zero_slot(int(I.st.slots.size()) - 1);
     }
     return int(I.st.slots.size());
 }
@@ -302,10 +388,10 @@ bool Gpu::Impl::select(int h) {
     Impl& I = *this;
     if (!I.state_ready() || h < 0 || h >= int(I.st.slots.size())) return false;
     if (h == I.st.cur) return true;
-    if (!I.mtp.per.empty()) {
-        const auto& kv = I.mtp.per[size_t(h) < I.mtp.per.size() ? size_t(h) : 0];
-        I.mtp.kc = kv.first, I.mtp.vc = kv.second;
-    }
+    // Point the MTP block's K/V at the arriving slot's slab. No zeroing here (select runs on every switch and would drop a
+    // paused conversation's K/V when slots alternate); set_slots zeroes a slot's slab once when it creates it. The pool base is
+    // stable, so the MTP graphs stay global (see mtp_pool_select).
+    if (I.mtp.pool) I.mtp_pool_select(h);
     Impl::Slot& a = I.st.slots[size_t(I.st.cur)];
     Impl::Slot& b = I.st.slots[size_t(h)];
     a.qring.swap(I.qsa.ring), I.qsa.ring.swap(b.qring);
@@ -313,6 +399,27 @@ bool Gpu::Impl::select(int h) {
     // The live members go into the leaving slot, the arriving slot's into the live members.
     a.S.swap(I.S), I.S.swap(b.S);
     a.hist.swap(I.hist), I.hist.swap(b.hist);
+    // Limbus edge planes travel with the slot (LSP-08b), exactly like S/hist.
+    a.lek.swap(I.lek), I.lek.swap(b.lek);
+    a.lev.swap(I.lev), I.lev.swap(b.lev);
+    // The arriving slot's sealed watermark becomes the live device watermark: the next Limbus pass pushes it
+    // again, but loading it here keeps a replayed captured graph on the right ring / sealed-interior split.
+    if (I.kv.fmt == KvFormat::Limbus && !I.seal_w.empty()) I.seal_w_push(I.seal_w[h], I.stream);
+    // SWA ring planes travel with the slot (LSP-09). The stash planes stay with the Impl for now
+    // (they are per-slot, but the swap logic is complex; TODO: implement per-slot stash swap).
+    if (I.ring_ov) {
+        a.rk.swap(I.rk);
+        a.rv.swap(I.rv);
+        // Write heads: save the outgoing slot's row, load the incoming slot's.
+        const int n_sl = I.ring_ov->config().n_swa_layers;
+        const int cur = I.st.cur;
+        a.ring_write_pos.resize(n_sl, 0);
+        for (int ri = 0; ri < n_sl; ++ri)
+            a.ring_write_pos[ri] = I.ring_ov->write_pos(cur, ri);
+        b.ring_write_pos.resize(n_sl, 0);
+        for (int ri = 0; ri < n_sl; ++ri)
+            I.ring_ov->set_write_pos(cur, ri, b.ring_write_pos[ri]);
+    }
     // the PLE chain's state travels with the slot like S and hist do (a model without a PLE has neither)
     std::swap(a.phist, I.q.phist);
     std::swap(I.q.phist, b.phist);
@@ -330,7 +437,10 @@ bool Gpu::Impl::select(int h) {
         b.gexec[v] = nullptr;
         b.warm[v] = 0;
     }
-    for (int g = 0; g < 40; ++g) {
+    // Indices 0..23 are the window (0..15) and commit (16..23) graphs: they bake this slot's state pointers, so they travel
+    // with the slot. Indices 24..39 are the MTP graphs: the K/V arena base is stable (mtp_pool_select), so they bake no
+    // per-slot pointer and stay global — swapping them would recapture per attach for nothing.
+    for (int g = 0; g < 24; ++g) {
         a.rgx[g] = I.rw.gx[g];
         a.rwarm[g] = I.rw.warm[g];
         I.rw.gx[g] = b.rgx[g];

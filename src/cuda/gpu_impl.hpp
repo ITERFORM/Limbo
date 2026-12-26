@@ -20,7 +20,11 @@
 #include "limbo/cuda/gemm.hpp"
 #include "limbo/cuda/gemv.hpp"
 #include "limbo/cuda/gpu.hpp"
+#include "limbo/cuda/tree_spec.hpp"
 #include "limbo/kvpool.hpp"
+#include "limbo/cuda/swa_ring.hpp"
+#include "limbo/downweight_overlap.hpp"
+#include "limbo/l2_cache_policy.hpp"
 
 namespace limbo::cuda {
 
@@ -43,6 +47,10 @@ struct Q4eCtl {
 
 struct Layer {
     bool full = false;
+    bool sliding = false;   // sliding-window attention: ring overlay, not paged (canonical contract, LSP-22)
+    int window = 0;         // ring window size for sliding layers (0 for full/linear)
+    int n_head_kv = 0;      // this layer's KV head count (head_dim_swa models differ from the model-wide value)
+    int hd = 0;             // this layer's head dimension (0: the model-wide c.hd)
     const float* attn_norm = nullptr;
     const float* post_norm = nullptr;
     // gated delta net
@@ -119,6 +127,25 @@ struct Gpu::Impl {
     // Per-layer state of the live slot; null where a layer does not have it. kc / vc are the f16 pool's planes.
     std::vector<float*> S, hist;
     std::vector<__half*> kc, vc;
+    // SWA ring planes (LSP-09): per-sliding-layer circular K/V buffers + stash planes for branch verification.
+    // rk[l]/rv[l] are the ring for sliding layer l (null for full/linear); stash_k/stash_v the stash planes.
+    std::vector<float*> rk, rv;   // ring K / V planes, one per sliding layer (indexed by L-position)
+    float* stash_k = nullptr;     // stash planes for branch verification (one per sliding layer)
+    float* stash_v = nullptr;
+    float* ring_k_base = nullptr; // base of the full K ring allocation (all slots, all sliding layers)
+    float* ring_v_base = nullptr; // base of the full V ring allocation
+    std::unique_ptr<cuda::SwaRingOverlay> ring_ov;  // layout contract, write heads, stash state machine
+    int n_swa_layers = 0;         // how many sliding layers the ring covers
+    std::vector<int> swa_layer_idx;  // L-position -> ring-layer-index (for kernels that iterate sliding layers)
+    std::vector<int64_t> ring_plane_floats;  // per ring-layer plane size [ring_size][n_head_kv][hd] floats
+    // Per-slot stash layout: one stash allocation per slot ([n_swa_layers][kSwaRingStashRows][n_head_kv][hd]),
+    // carved from the slot's state blob (set_slots) exactly like the ring planes. Slot 0's is the one
+    // alloc_swa_ring made; the ring_ov's stash offsets address it by slot.
+    std::vector<int64_t> stash_plane_floats;  // per ring-layer stash plane size [kSwaRingStashRows][n_head_kv][hd] floats
+    std::vector<int64_t> slot_stash_k_base;   // per slot: float offset of the slot's stash K base (slot 0: the allocation itself)
+    std::vector<int64_t> slot_stash_v_base;   // per slot: float offset of the slot's stash V base
+    void alloc_swa_ring();        // allocate ring planes + stash (called from alloc_kv)
+    void free_swa_ring();         // free ring planes + stash (called from free_kv)
     std::vector<void*> owned;  // every cudaMalloc other than the arena and the scratch
     uint64_t owned_bytes = 0;
 
@@ -335,6 +362,12 @@ struct Gpu::Impl {
         std::atomic<bool> fill_stop{false};
         std::thread filler;
         cudaStream_t cstream = nullptr;          // promotions and the prompt pass's stage
+        // LSP-16: the rebalance's down-plane fills overlap the up fills on a low-priority stream of their own.
+        DownWeightOverlap fill_ov;
+        cudaStream_t fill_stream = nullptr;
+        bool fill_ov_ok = false;                 // fill_ov took the streams at cache-open time
+        // LSP-20: persisting access-policy window on the slot map, the routing metadata every decode reads.
+        L2CachePolicyManager l2_pol;
         // The PCIe share of a decode layer's misses (docs/donors/strata.md, "PCIe share"): with dma_min or more misses,
         // one RAM-held expert is copied to the device on its own stream and computed there while the lane takes the rest.
         cudaStream_t dma_stream = nullptr;
@@ -603,6 +636,10 @@ struct Gpu::Impl {
         for (cudaEvent_t& e : pt_ev)
             if (e) cudaEventDestroy(e);
         if (pt_pin) cudaFreeHost(pt_pin);
+        if (d_seal_w) cudaFree(d_seal_w);
+        if (seal_w_pin) cudaFreeHost(seal_w_pin);
+        if (d_pf_pos0) cudaFree(d_pf_pos0);
+        if (pf_pos0_pin) cudaFreeHost(pf_pos0_pin);
         for (void* p : owned) cudaFree(p);
         if (scratch) cudaFree(scratch);
         if (q.scratch) cudaFree(q.scratch);
@@ -678,12 +715,39 @@ struct Gpu::Impl {
         }
     } da;
 
+    // Limbus decode sealing (LSP-08): per full-attention layer a circular staging ring of the last
+    // kSealStagePositions positions -- the normed K (K) and raw V (V) exactly as attn_prep_limbus computes
+    // them -- plus the per-slot committed watermark. seal_w[slot] is the block-grid position up to which the
+    // sealed interior is final; blocks below it were sealed exactly once, at commit time. d_seal_w is the
+    // live value in device memory, pushed before every Limbus pass: the prep and attention kernels read it to
+    // split the moving ring from the sealed interior (graphs bake pointers, not values, so it cannot be a
+    // kernel argument). Defined in gpu_rows.cu.
+    std::vector<float*> kstage, vstage;  // [L.size()][kSealStagePositions][n_head_kv][hd]; null for SWA layers
+    std::vector<int> seal_w;             // [kMaxSlots], kSealSinkTokens while the format is Limbus
+    int32_t* d_seal_w = nullptr;
+    int32_t* seal_w_pin = nullptr;
+    // Per-slot exact BF16 edge planes (LSP-08b): the sink [0, kSealSinkTokens) and the moving ring, as one
+    // K plane (lek, rows) + one transposed V plane (lev) per full-attention layer, the F16 layout. Unlike
+    // the pooled sealed pages these are per-slot (each slot has its own watermark and committed positions),
+    // so select() swaps the live lek/lev with the arriving slot's (st.slots[h].lek/lev), exactly like S/hist.
+    // The live slot's are allocated once (ensure_seal_staging); extra slots' are carved from their blob
+    // (set_slots via carve_slot_edges). Null where a layer is not full-attention or the format is not Limbus.
+    std::vector<__half*> lek, lev;
+    bool ensure_seal_staging();               // allocate the rings + the device watermark (Limbus only)
+    void seal_w_push(int w, cudaStream_t s);  // stage watermark w into d_seal_w on s
+    bool seal_progress(int slot, int pos_hi); // seal the blocks pos_hi has committed (once, at commit)
+    // Prefill Limbus: the chunk's base position as a device int, for attn_prep_limbus (which reads
+    // *pos0_dev + t). Staged per chunk on the prefill stream; defined in gpu_prefill.cu.
+    int32_t* d_pf_pos0 = nullptr;
+    int32_t* pf_pos0_pin = nullptr;
+    void pf_pos0_push(int pos0, cudaStream_t s);
+
     // The T-row pass (gpu_rows.cu): activation buffers for up to dec::kMaxRows rows, the delta-net inputs kept per layer for
     // the commit, and one captured graph per (T, write_back), per commit length n and per MTP pass (slots 0..15, 16..23, 24..39).
     struct Rows {
-        bool ready = false;
-        int pending = 0;  // length of the last write_back = false window, what commit() may take a prefix of
-        int pos0 = 0;     // its first position
+       bool ready = false;
+       int pending = 0;  // length of the last write_back = false window, what commit() may take a prefix of
+       int pos0 = 0;     // its first position
         float *x = nullptr, *xn = nullptr, *o = nullptr, *z = nullptr, *gated = nullptr, *qfull = nullptr, *kbuf = nullptr,
               *vbuf = nullptr, *qbuf = nullptr, *attn = nullptr, *rlog = nullptr, *post = nullptr, *wts = nullptr, *hbuf = nullptr,
               *dn = nullptr, *gs = nullptr, *us = nullptr, *hs = nullptr, *shared = nullptr, *sg = nullptr, *rn = nullptr,
@@ -692,6 +756,16 @@ struct Gpu::Impl {
         int32_t *ids = nullptr, *d_args = nullptr, *d_am = nullptr, *pin = nullptr;  // d_args = {pos0, tokens...}
         void* d_runs = nullptr;                       // ops::RunState, one row of row_cap runs per delta-net layer
         int32_t *d_bpos = nullptr, *bpin = nullptr;   // a batched step: each run's first position, its pinned ring
+        // Tree verification (LSP-05): d_rows_pos[row] is the absolute KV position of row `row`, d_tree is the
+        // attention mask (bit j set: row `row` may attend KV position j within the window's extent), tree_pending
+        // is the number of nodes of the last tree window (for accept_tree), tree_kept is the per-node acceptance
+        // result from the last tree pass. tree_mode is true when the last window was a tree (not a linear chain).
+        int32_t *d_rows_pos = nullptr;  // per-row absolute KV position for tree verification
+        uint64_t *d_tree_attn = nullptr;  // per-row attention mask (ancestors + prefix, no siblings)
+        bool tree_mode = false;
+        int tree_pending = 0;  // nodes of the last tree window
+        int tree_pos0 = 0;     // first position of the last tree window
+        uint8_t *d_tree_kept = nullptr;  // per-node acceptance result (1 = kept, 0 = rejected)
         struct Run {
             int slot, r0, n, pos;  // n consecutive rows of a slot, rows r0.. of the pass, the first at pos
         };
@@ -711,11 +785,16 @@ struct Gpu::Impl {
     } rw;
     // The K/V pool (docs/paged-kv.md): per full-attention layer the planes of `pool_pages` pages, shared by every slot. Q8 / Q4: code
     // and scale planes of K and V (the Q4 planes are bytes of two codes, carried in the same int8_t pointers); F16 uses kc / vc.
+    // Limbus (LSP-08): per 16-token block, per KV head, 4-bit K/V codes plus one BF16 scale and one per-channel
+    // BF16 mean each, carried in kq/vq (codes), ks/vs (per-block BF16 scales) and km/vm (per-channel BF16 means).
+    // The sink (leading kSealSinkTokens) and the recent ring (trailing kSealRingTokens) are not sealed and are kept
+    // as exact rotated-BF16 F16 edge planes in sk / sv (K rows and transposed V, the F16 layout), one set per layer.
     struct Kv {
         KvFormat fmt = KvFormat::F16;
         int resident_pages = 0;  // 0 or == pool_pages: all pages in VRAM (default fast path)
         std::vector<int8_t*> kq, vq;
-        std::vector<uint16_t*> ks, vs;
+        std::vector<uint16_t*> ks, vs, km, vm;
+        std::vector<__half*> sk, sv;  // Limbus only: exact BF16 K / V edge planes (sink + ring)
         // Mapped pinned host tier for page id >= resident_pages (Q8 host-paged KV streaming).
         std::vector<int8_t*> hkq, hvq;
         std::vector<uint16_t*> hks, hvs;
@@ -732,6 +811,7 @@ struct Gpu::Impl {
     void drop_graphs();                    // every captured decode and T-row graph of the live slot (they bake the pointers in)
     uint64_t kv_bytes(KvFormat f) const;   // the pool's bytes in format f at pool_pages
     uint64_t page_bytes(KvFormat f) const; // one page, every full-attention layer
+    uint64_t pool_bytes(KvFormat f, int pages) const;  // the whole pool of `pages` pages in format f (Limbus-aware)
     // Pages: the live slot's table is device memory (st.slots[st.cur].d_pt) that every attention launch reads. pages_for takes the
     // pages the positions [lo, hi) need (copying a shared one first), then uploads the table if it changed; all on the stream.
     bool pages_for(int lo, int hi);
@@ -750,7 +830,10 @@ struct Gpu::Impl {
     bool commit_rows_runs(const int* keep);
     bool launch_commit(int n);
     bool launch_mtp(int T, bool h_from_mtp, int h_row = 0);  // h from rows h_row.. of the rows workspace
-    void mtp_slot_kv();
+    bool mtp_pool_ensure();               // allocate the fixed-slab K/V arena (kMaxSlots slabs), zeroed
+    void mtp_pool_select(int slot);       // point kc / vc at slot's slab (no zeroing: select runs on every switch)
+    void mtp_pool_zero_slot(int slot);    // zero one slab, once, when set_slots creates the slot (zero-on-attach)
+    uint64_t mtp_pool_bytes() const { return mtp.pool ? uint64_t(mtp.pool_slots) * mtp.slab_bytes : 0; }
     bool rows_exec(int slot, int T, bool flag, int mode);  // mode 0: the window, 1: the commit, 2: the MTP pass
 
     // The model's own next-token head (the MTP block, blk.<mtp_layer>.nextn.*): uploaded by mtp_load(), with its own K/V cache.
@@ -766,7 +849,14 @@ struct Gpu::Impl {
         // position differences only), with its own V pitch.
         int cap = 0, vpitch = 0;
         __half *kc = nullptr, *vc = nullptr;
-        std::vector<std::pair<__half*, __half*>> per;  // each slot's K/V; select() points kc / vc at one
+        // A fixed-slab arena owns every slot's K/V: one contiguous carve, per-slot offset = slot_idx * slab_bytes. The base is
+        // stable for the block's life, so a graph captured for slot i bakes base + i*slab_bytes and stays valid whenever slot i
+        // is live: the MTP graphs are global, not swapped per slot. select() points kc / vc at the arriving slot's slab; a slot
+        // is zeroed once when set_slots creates it (mtp_pool_zero_slot), so a re-attached slot never reuses stale K/V. Freed
+        // with `owned` in ~Impl.
+        __half* pool = nullptr;   // the arena; null until mtp_pool_ensure()
+        int pool_slots = 0;       // slabs the arena holds (kMaxSlots)
+        size_t slab_bytes = 0;    // bytes of one slot's K + V (kv_n + v_n, 256-aligned)
         float *x = nullptr, *cat = nullptr, *xn = nullptr, *qfull = nullptr, *kbuf = nullptr, *vbuf = nullptr, *qbuf = nullptr,
               *attn = nullptr, *rlog = nullptr, *post = nullptr, *wts = nullptr, *hbuf = nullptr, *dn = nullptr, *gs = nullptr,
               *us = nullptr, *hs = nullptr, *shared = nullptr, *sg = nullptr, *rn = nullptr, *logits = nullptr, *hout = nullptr;
@@ -797,6 +887,19 @@ struct Gpu::Impl {
     // slot keeps its own graphs. The table's host side is st.pool's, indexed by slot.
     struct Slot {
         std::vector<float*> S, hist;
+        // SWA ring plane pointers for this slot (LSP-09): one per sliding layer, null for full/linear.
+        // Swapped with the live rk/rv on select_slot, exactly like S and hist.
+        std::vector<float*> rk, rv;
+        // Limbus edge planes for this slot (LSP-08b): one K (lek) + transposed V (lev) plane per
+        // full-attention layer (exact BF16 sink + moving ring). Swapped with the live lek/lev on
+        // select_slot, exactly like S and hist. Slot 0 keeps its edges in the live Impl members until it
+        // is selected away from; extra slots' are carved from the blob (set_slots via carve_slot_edges).
+        std::vector<__half*> lek, lev;
+        // This slot's ring write heads (logical positions), swapped with ring_ov's on select.
+        std::vector<int> ring_write_pos;
+        // This slot's stash planes (LSP-09): one K+V plane per sliding layer, carved from the slot's
+        // blob after the ring planes. Swapped with the live stash_k/stash_v on select_slot.
+        std::vector<float*> stash_k, stash_v;
         // qwen4exp's PLE chain is recurrent state as much as S and hist are: the conv history the next token's window
         // reads, and the token window the PLE rows are looked up with. phist points into this slot's own blob (the
         // section after the layers), tok_hist is the host side of it. Both are null/empty for a model without a PLE.
@@ -814,6 +917,14 @@ struct Gpu::Impl {
         void* blob = nullptr;     // the cudaMalloc behind an extra slot's state (null for slot 0: `owned` holds it)
         uint64_t bytes = 0;
     };
+    // Carve one slot's ring + stash planes out of its state blob (set_slots / state_ready). `at` is
+    // bumped by the bytes carved; returns false when the blob ran out of room (the slot keeps no ring).
+    bool carve_slot_ring(Slot& h, uint8_t*& at, uint64_t blob_b, const std::vector<uint64_t>& swa_ring_layer, size_t n_layers);
+    // Carve one slot's Limbus edge planes (lek/lev, one K + transposed V per full-attention layer) out of
+    // its state blob, after the sections carved before (S/hist/phist/qring/qpool, then the SWA ring+stash).
+    // `at` is bumped by what is carved; `blob_b` the blob's size. Returns false (leaving the slot without
+    // edges) when the blob ran out of room. Limbus only; a no-op otherwise. Defined in gpu_kv.cu.
+    bool carve_slot_edges(Slot& h, uint8_t*& at, uint64_t blob_b, size_t n_layers);
     struct State {
         uint64_t snap_bytes = 0, slot_bytes = 0;
         std::vector<void*> snap;        // one block per checkpoint slot
@@ -827,8 +938,32 @@ struct Gpu::Impl {
         ~State();
     } st;
     bool select(int slot);  // Gpu::select_slot
-    bool state_ready();  // sizes st (first call): snapshot bytes, slot 0
-    void state_sizes();  // st.snap_bytes and st.slot_bytes
+   bool state_ready();  // sizes st (first call): snapshot bytes, slot 0
+   void state_sizes();  // st.snap_bytes and st.slot_bytes
+
+    // ---- tree verification (LSP-05): the verify side of tree speculation ----
+    // The draft side (DFlash2::draft_tree_start/wait) produces a TreeSpec; these three consume it. The caller owns the
+    // TreeSpec and passes it to each call, so nothing is cached here. The cycle is: step_tree(ts, false) verifies the
+    // tree in one eager pass (target hidden states, no state advance), the target's per-row argmax is copied back,
+    // accept_tree walks ts against that argmax to the accepted path, and commit_tree writes that path back (state, conv
+    // history and KV advance by exactly the kept tokens).
+    //
+    // step_tree: run ts's ts.num_nodes rows through launch_rows with per-row KV positions (ts.pos) and per-row
+    // attention masks (ts.attn_mask) instead of the linear causal window. write_back is false for verification (the
+    // normal case) and true only for commit_tree's write-back of an accepted path. Exact for a linear tree; for a
+    // branching tree the mask is node-indexed while the KV write is position-indexed, so siblings sharing a KV
+    // position alias -- the staged fix (a distinct storage slot per node, the logical position kept for rope) lands
+    // with LSP-05's row widening.
+    bool step_tree(const TreeSpec& ts, bool write_back);
+    // accept_tree: after the target verifies ts, compute the accepted path. argmax[t] = the target's greedy token for
+    // row t (the prediction for the token after node t's context). The root (the anchor) is always kept; a child is
+    // kept when its token equals its parent's argmax. out receives the accepted node indices, root-first. Host-side
+    // and node-based (tree_accept_path), so it is exact for any tree shape. False on a bad argument.
+    bool accept_tree(const TreeSpec& ts, const int32_t* argmax, TreeCommit* out);
+    // commit_tree: write the accepted path c of ts back. c.path holds node indices into ts (root-first), c.count how
+    // many are live. Re-expresses the path as a linear window and runs it with write-back, so the delta-net state,
+    // conv history and KV cache advance by exactly the kept tokens -- the way commit() does for a linear window.
+    bool commit_tree(const TreeSpec& ts, const TreeCommit& c);
 };
 
 }  // namespace limbo::cuda

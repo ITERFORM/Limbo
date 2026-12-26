@@ -14,6 +14,7 @@
 
 #include "../src/cuda/ink_draft.hpp"
 #include "../src/cuda/ink_gpu.hpp"
+#include "limbo/cuda/backends.hpp"
 #include "limbo/model.hpp"
 
 namespace limbo::cuda {
@@ -75,6 +76,9 @@ std::unique_ptr<InkBackend> InkBackend::open(const std::vector<std::string>& sha
         if (err) *err = e;
         return nullptr;
     }
+    // the pipeline's hardware seams (L2 windows, async fills + events, pinned GPU-tier memory) go real here,
+    // before the device arena opens.
+    (void)register_pipeline_backends();
     std::unique_ptr<InkGpu> gpu = InkGpu::open(*m, n_ctx, min_free_bytes, &e, reserve_bytes, kv_q8);
     if (!gpu) {
         if (err) *err = e;
@@ -146,8 +150,11 @@ int32_t InkBackend::forward_greedy(int32_t token, int pos) {
 void InkBackend::prefill(const int32_t* tokens, int n, int pos0) {
     for (int i = 0; i < n;) {
         const int T = std::min(InkGpu::kPiece, n - i);
-        if (!st_->gpu->prefill_rows(tokens + i, T, pos0 + i, false))
-            throw std::runtime_error("inkling2 device prefill failed");
+        if (!st_->gpu->prefill_rows(tokens + i, T, pos0 + i, false)) {
+            const std::string& err = st_->gpu->last_error();
+            throw std::runtime_error(err.empty() ? "inkling2 device prefill failed"
+                                                  : "inkling2 device prefill failed: " + err);
+        }
         st_->inject(T, pos0 + i);
         i += T;
     }

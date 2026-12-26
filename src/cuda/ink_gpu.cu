@@ -751,6 +751,10 @@ struct InkGpu::St {
     bool visit(int il, int ip, int pos, const float* msgs_, int& nb);
     bool step(int32_t token, int pos, bool head);
     void reset();
+
+    // Why the last prefill_rows()/step() returned false. Empty when nothing failed, or when the
+    // failure was a precondition rather than a device error.
+    std::string last_err;
 };
 
 // One visit of the layer graph (src/step.cpp ink_visit): the depth mixes, the loop controller, the
@@ -1500,7 +1504,11 @@ void InkGpu::St::profile_save() {
 // weights come down, inkhost::HostMoe computes (the stream is idle for exactly this long), and the result goes up to `out`. T rows.
 bool InkGpu::St::host_experts(int phys, const float* mixed, const int32_t* ids, const float* w, int T, float* out) {
     const HostLayer& H = host[static_cast<size_t>(phys)];
-    if (!H.on || !host_moe || T < 1 || T > InkGpu::kPiece) return false;
+    if (!H.on || !host_moe || T < 1 || T > InkGpu::kPiece) {
+        last_err = "host_experts precondition failed: layer=" + std::to_string(phys) + ", on=" + (H.on ? "true" : "false") +
+                   ", host_moe=" + (host_moe ? "set" : "null") + ", T=" + std::to_string(T);
+        return false;
+    }
     const size_t es = size_t(n_embd), nu = size_t(n_expert_used), t = size_t(T);
     bool ok = cudaMemcpyAsync(hx, mixed, t * es * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
               cudaMemcpyAsync(hids, ids, t * nu * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
@@ -1513,7 +1521,11 @@ bool InkGpu::St::host_experts(int phys, const float* mixed, const int32_t* ids, 
     ok = ok && cudaStreamSynchronize(stream) == cudaSuccess;
     std::string herr;
     const inkhost::Shape sh{n_embd, n_ff_exp, n_expert, n_expert_used, situ_beta, situ_lin_beta};
-    ok = ok && host_moe->run(sh, H.ex, hx, n_embd, hids, hw, T, hout, &herr);
+    const bool ran = host_moe->run(sh, H.ex, hx, n_embd, hids, hw, T, hout, &herr);
+    if (!ran || !herr.empty()) {
+        last_err = "host experts of layer " + std::to_string(phys) + ": " + (herr.empty() ? "HostMoe::run failed" : herr);
+    }
+    ok = ok && ran;
     if (!herr.empty()) std::fprintf(stderr, "InkGpu: the host experts of layer %d: %s\n", phys, herr.c_str());
     // hout is read by this copy; the next hand-off writes it only after its own stream synchronise, which waits for this one.
     return ok && cudaMemcpyAsync(out, hout, t * es * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess;
@@ -2609,7 +2621,11 @@ bool InkGpu::St::visit_piece(int il, int ip, int T, bool msgs_, int& nb) {
 }
 
 bool InkGpu::St::prefill_rows(const int32_t* tokens, int T, int pos0, bool head) {
-    if (T < 1 || T > InkGpu::kPiece || pos0 != next_pos || pos0 < 0 || pos0 + T > n_ctx) return false;
+    if (T < 1 || T > InkGpu::kPiece || pos0 != next_pos || pos0 < 0 || pos0 + T > n_ctx) {
+        last_err = "prefill_rows precondition failed: T=" + std::to_string(T) + ", pos0=" + std::to_string(pos0) +
+                   ", next_pos=" + std::to_string(next_pos) + ", n_ctx=" + std::to_string(n_ctx);
+        return false;
+    }
     const size_t es = size_t(n_embd), bs = size_t(max_blocks + 1) * es;
     const auto cpy = [&](float* dst, const float* src, size_t n) {
         return cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
@@ -2679,6 +2695,10 @@ bool InkGpu::St::prefill_rows(const int32_t* tokens, int T, int pos0, bool head)
         head_ran = true;
     }
     next_pos = pos0 + T;
+    if (!ok && last_err.empty()) {
+        // A device-side failure somewhere in the pass; capture the last CUDA error for diagnosis.
+        last_err = std::string("prefill_rows failed: ") + cudaGetErrorString(cudaGetLastError());
+    }
     return ok;
 }
 
@@ -2843,5 +2863,6 @@ bool InkGpu::read_l_out(int slot, float* out) {
 
 void InkGpu::sync() { cudaStreamSynchronize(st_->stream); }
 void InkGpu::reset() { st_->reset(); }
+const std::string& InkGpu::last_error() const { return st_->last_err; }
 
 }  // namespace limbo::cuda

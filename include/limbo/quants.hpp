@@ -45,6 +45,16 @@
 //                    bytes of packed 4-bit E2M1: v = ue4m3(d[s]) * fp4[nibble]. The scale is stored
 //                    HALVED because the codebook holds the DOUBLED E2M1 magnitudes, and 0x00/0x7F
 //                    decode to zero -- both are ggml's behaviour, quirks included.
+//   TQ2_T  128/34    { f16 d; u8 qs[32]; }    trellis-coded (gyro spec): K=8, 32 steps of 4 weights;
+//                    state = (qs[(t+31)%32] << 8) | qs[t]; two codebook pairs per step via
+//                    tq2t_hyb_index into the 4096-entry TQ2_T table; v = d * lut
+//   TQK6   128/26    { f16 d; u8 qs[24]; }    pair trellis (agentionai fork): 32 steps, each a 16-bit
+//                    state read from a circular 4*6-bit stream; state s yields two codebook pairs
+//                    via tq2t_hyb_index into the 4096-entry TQ2_T table; v = d * lut
+//   TQK7   128/30    as TQK6 with a 4*7-bit stream
+//   TQP5   128/42    { f16 d; u8 qs[40]; }    pair trellis, 64 steps of 2 weights, circular 8*5-bit stream
+//   TQP6   128/50    as TQP5 with an 8*6-bit stream
+//   TQP7   128/58    as TQP5 with an 8*7-bit stream
 //
 // dequant_row decodes `n` elements from a block-aligned source. It returns false for a type it does
 // not implement, rather than returning numbers nobody should trust.

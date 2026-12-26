@@ -12,6 +12,15 @@
 #   make clean
 #
 # Tests never touch /tmp: LIMBO_TEST_TMP (default build/tmp) is the scratch root.
+#
+# gtest: tests that use it link against deps/gtest-install (built by `make gtest`); if that prefix
+# is absent the system gtest is used instead. Not every test uses gtest — the link flags are inert
+# for the plain-assert suites.
+GTEST_PREFIX ?= $(CURDIR)/deps/gtest-install
+ifneq ($(wildcard $(GTEST_PREFIX)/include/gtest/gtest.h),)
+# Only libgtest, never libgtest_main: suites that use gtest bring their own main() (InitGoogleTest).
+GTESTFLAGS := -I$(GTEST_PREFIX)/include -L$(GTEST_PREFIX)/lib -lgtest -pthread
+endif
 
 CXX      ?= g++
 AR       ?= ar
@@ -32,7 +41,18 @@ OBJS  := $(patsubst src/%.cpp,$(OBJ)/%.o,$(SRCS))
 DEPS  := $(OBJS:.o=.d)
 LIB   := $(BUILD)/liblimbo.a
 
+# tests/tq_parity_test.cpp is built only when its normative reference is present: it links agention-gyro's
+# tq_ref.c (Apache-2.0) directly, and that file is not vendored here -- `include "tq_ref.h"` fails to resolve,
+# so an unconditional glob would break `make test`. Put the reference under deps/tq-ref/ (with its header) and
+# the suite joins the gate; until then the TQ decoders are held by tests/cuda_tq_parity_test.cu (device decode8
+# against src/quants.cpp, bit for bit) and tests/quants_test.cpp.
+TQ_REF_DIR := $(CURDIR)/deps/tq-ref
+ifneq ($(wildcard $(TQ_REF_DIR)/tq_ref.h),)
 TEST_SRCS := $(wildcard tests/*_test.cpp)
+GTESTFLAGS := $(GTESTFLAGS) -I$(TQ_REF_DIR)
+else
+TEST_SRCS := $(filter-out tests/tq_parity_test.cpp,$(wildcard tests/*_test.cpp))
+endif
 TEST_BINS := $(patsubst tests/%.cpp,$(BIN)/tests/%,$(TEST_SRCS))
 TOOL_SRCS := $(wildcard tools/*.cpp)
 TOOL_BINS := $(patsubst tools/%.cpp,$(BIN)/tools/%,$(TOOL_SRCS))
@@ -88,7 +108,12 @@ $(LIB): $(OBJS)
 
 $(BIN)/tests/%: tests/%.cpp $(LIB)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LIB) -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LIB) $(GTESTFLAGS) -o $@
+
+# Its own rule: the TQ parity suite links the vendored reference next to liblimbo, which the generic rule does not.
+$(BIN)/tests/tq_parity_test: tests/tq_parity_test.cpp $(TQ_REF_DIR)/tq_ref.c $(LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(TQ_REF_DIR) $< $(TQ_REF_DIR)/tq_ref.c $(LIB) -o $@
 
 $(BIN)/tools/%: tools/%.cpp $(LIB)
 	@mkdir -p $(dir $@)
@@ -117,6 +142,16 @@ test: $(TEST_BINS)
 lane-test: $(BIN)/tests/cpu_lane_test
 	@mkdir -p $(TESTTMP)/cpu_lane_test
 	LIMBO_TEST_TMP=$(TESTTMP)/cpu_lane_test $(BIN)/tests/cpu_lane_test
+
+# deps/googletest pinned to a release tag, built into deps/gtest-install (gitignored). Idempotent.
+.PHONY: gtest
+gtest:
+	@mkdir -p deps
+	@test -d deps/googletest || git clone --depth 1 --branch v1.17.0 https://github.com/google/googletest deps/googletest
+	cmake -S deps/googletest -B deps/gtest-build -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX=$(CURDIR)/deps/gtest-install -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_GMOCK=OFF
+	cmake --build deps/gtest-build -j$$(nproc)
+	cmake --install deps/gtest-build
 
 clean:
 	rm -rf $(BUILD)

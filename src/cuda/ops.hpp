@@ -220,4 +220,12 @@ void ple_conv_silu_rows(const float* nrm, float* hist, const float* taps, float*
 // st[i] += a[i] + b[i]: the PLE block's write into the residual stack.
 void add_into(float* st, const float* a, const float* b, int n, cudaStream_t s);
 
+// Limbus (LSP-08) device codec entry points: encode the sealed interior of one layer from f16 K/V and
+// decode a block back to floats (used by the GPU round-trip test; the attention kernel decodes on the fly).
+namespace limbo::cuda::dec {
+bool seal_encode_blocks(const float* kbuf, const float* vbuf, uint8_t* kq, uint16_t* ks, uint16_t* km,
+                        uint8_t* vq, uint16_t* vs, uint16_t* vm, int n_ctx, int n_head_kv, int hd,
+                        int n_blocks, int first_block, int count, int stage_mask, const int* pt, cudaStream_t s);
+}  // namespace limbo::cuda::dec
+
 }  // namespace limbo::cuda::ops

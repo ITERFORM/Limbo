@@ -64,11 +64,16 @@ int Gpu::df_len() const { return p_->df ? p_->df->slot_len(p_->st.cur) : 0; }
 void Gpu::df_prefill_from(int pos) { p_->df_from = std::max(0, pos); }
 
 bool Gpu::df_draft_start(int32_t anchor, int pos) {
+   Impl& I = *p_;
+   return I.df && I.df->draft_start(I.st.cur, anchor, pos);
+}
+bool Gpu::df_draft_wait(int32_t* out7, float* conf7) { return p_->df && p_->df->draft_wait(out7, conf7); }
+bool Gpu::df_draft_tree_start(int32_t anchor, int pos, int max_nodes, int max_depth, int branching_factor) {
     Impl& I = *p_;
-    return I.df && I.df->draft_start(I.st.cur, anchor, pos);
+    return I.df && I.df->draft_tree_start(I.st.cur, anchor, pos, max_nodes, max_depth, branching_factor);
 }
 
-bool Gpu::df_draft_wait(int32_t* out7, float* conf7) { return p_->df && p_->df->draft_wait(out7, conf7); }
+bool Gpu::df_draft_tree_wait(TreeSpec* tree) { return p_->df && p_->df->draft_tree_wait(tree); }
 
 uint64_t Gpu::df_estimate(const std::string& dir, int slots, int chunk, int quant) { return Dflash::estimate(dir, slots, std::min(chunk, 2048), quant); }
 
