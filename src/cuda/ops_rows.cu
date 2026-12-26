@@ -19,17 +19,17 @@ namespace {
 
 // ---- batched kernels (prefill) ----------------------------------------------------------------------
 __global__ void rmsnorm_rows_kernel(const float* x, const float* w, float* y, int n, float eps) {
-    __shared__ double sm[32];
+    __shared__ float sm[32];
     const float* xr = x + static_cast<int64_t>(blockIdx.x) * n;
     float* yr = y + static_cast<int64_t>(blockIdx.x) * n;
-    double ss = 0;
+    float ss = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const double v = xr[i];
-        ss += v * v;
+        const float v = xr[i];
+        ss = fmaf(v, v, ss);
     }
     ss = block_sum(ss, sm);
     __shared__ float s_inv;
-    if (threadIdx.x == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / n + static_cast<double>(eps)));
+    if (threadIdx.x == 0) s_inv = rsqrtf(ss / static_cast<float>(n) + eps);
     __syncthreads();
     const float inv = s_inv;
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * inv * w[i];
@@ -280,7 +280,7 @@ __global__ void attn_prep_rows_kernel(const float* qfull, const float* kbuf, con
                                       const float* kn, float* q_out, __half* kc, __half* vc, int8_t* kq, uint16_t* ks, int8_t* vq,
                                       uint16_t* vs, const float* cs, int pos0, const int* pt, int vpg, int vst, double eps, int rope_dim,
                                       int n_head, int n_head_kv, int hd) {
-    __shared__ double sm[32];
+    __shared__ float sm[32];
     __shared__ float sv[256];
     __shared__ float s_rot[256];
     const int b = blockIdx.x, d = threadIdx.x, t = blockIdx.y;  // blockDim.x == hd == 256
@@ -289,26 +289,26 @@ __global__ void attn_prep_rows_kernel(const float* qfull, const float* kbuf, con
     const int64_t qw = static_cast<int64_t>(n_head) * hd;
     if (b < n_head) {
         const float* src = qfull + static_cast<int64_t>(t) * 2 * qw + static_cast<int64_t>(b) * 2 * hd;
-        const double v = src[d];
-        const double ss = block_sum(v * v, sm);
+        const float v = src[d];
+        const float ss = block_sum(v * v, sm);
         __shared__ float s_inv;
-        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = src[d] * inv * qn[d];
+        sv[d] = v * inv * qn[d];
         __syncthreads();
         const float qr = rope_elem_tab(sv, d, cs + static_cast<int64_t>(t) * rope_dim, rope_dim);
         q_out[static_cast<int64_t>(t) * qw + static_cast<int64_t>(b) * hd + d] = F == 2 ? kv_rotate256(qr, s_rot) : qr;
     } else if (b < n_head + n_head_kv) {
         const int kh = b - n_head;
         const float* src = kbuf + static_cast<int64_t>(t) * kvw + static_cast<int64_t>(kh) * hd;
-        const double v = src[d];
-        const double ss = block_sum(v * v, sm);
+        const float v = src[d];
+        const float ss = block_sum(v * v, sm);
         __shared__ float s_inv;
-        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = src[d] * (inv * kn[d]);
+        sv[d] = v * (inv * kn[d]);
         __syncthreads();
         const float kr = rope_elem_tab(sv, d, cs + static_cast<int64_t>(t) * rope_dim, rope_dim);
         if constexpr (F == 2) {
