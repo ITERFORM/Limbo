@@ -83,17 +83,7 @@ __device__ __forceinline__ int page_of(const int* pt, int pos) { return pt ? pt[
 __device__ __forceinline__ int64_t page_pos(const int* pt, int pos) { return static_cast<int64_t>(page_of(pt, pos)) * kCH + pos % kCH; }
 
 // ---- preparation: the same arithmetic as ops::attn_prep, for T rows ---------------------------------------
-__device__ __forceinline__ float rope_elem_d(const float* sv, int d, int pos, double base, int rope_dim) {
-    const int pairs = rope_dim / 2;
-    if (d >= rope_dim) return sv[d];
-    const int i = d < pairs ? d : d - pairs;
-    const double theta = static_cast<double>(pos) / pow(base, 2.0 * i / static_cast<double>(rope_dim));
-    const float c = static_cast<float>(cos(theta)), sn = static_cast<float>(sin(theta));
-    const float a = sv[i], b = sv[i + pairs];
-    return d < pairs ? __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, sn)) : __fadd_rn(__fmul_rn(a, sn), __fmul_rn(b, c));
-}
-
-// The same rotation with M-RoPE's three positions: pair i takes its position from lane i % 3 (docs/vision.md
+// The rotation with M-RoPE's three positions: pair i takes its position from lane i % 3 (docs/vision.md
 // §5; qwen4exp declares sections [11,11,10] = exactly how many pairs each lane gets). Equal positions make it
 // rope_elem_d bit for bit, so the plain path never changes under it.
 __device__ __forceinline__ float rope_elem_m(const float* sv, int d, int p0, int p1, int p2, double base, int rope_dim) {
@@ -112,12 +102,12 @@ __device__ __forceinline__ float rope_elem_m(const float* sv, int d, int p0, int
 __global__ void attn_prep_kernel(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn,
                                  float* q_out, __half* kc, __half* vc, const int* pos0_dev, const int* pt, int vpg, int vst,
                                  double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd,
-                                 const int* rope3, int rope_shift) {
+                                 const int* rope3, int rope_shift, const int32_t* rows_pos) {
     __shared__ float sm[32];
     __shared__ float sv[256];
     __shared__ float s_inv;
     const int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;  // blockDim.x == hd == 256
-    const int pos = *pos0_dev + t;
+    const int pos = rows_pos ? rows_pos[t] : *pos0_dev + t;
     int rp0, rp1, rp2;
     if (rope3) {
         rp0 = rope3[3 * t];
@@ -396,12 +386,13 @@ __global__ void attn_prep_q8_kernel(const float* qfull, const float* kbuf, const
                                     float* q_out, int8_t* kq, uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0_dev, const int* pt,
                                     double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd,
                                     const int* rope3, int rope_shift,
-                                    int res_pages, int8_t* hkq, uint16_t* hks, int8_t* hvq, uint16_t* hvs) {
+                                    int res_pages, int8_t* hkq, uint16_t* hks, int8_t* hvq, uint16_t* hvs,
+                                    const int32_t* rows_pos) {
     __shared__ float sm[32];
     __shared__ float sv[256];
     __shared__ float s_inv;
     const int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
-    const int pos = *pos0_dev + t;
+    const int pos = rows_pos ? rows_pos[t] : *pos0_dev + t;
     int rp0, rp1, rp2;
     if (rope3) {
         rp0 = rope3[3 * t];
@@ -463,17 +454,18 @@ __device__ __forceinline__ void unpack8_i8(const uint2& r, float* f) {
 // grid (n_chunks_max, n_head_kv, T), block 256. Scores: a warp scores 4 positions per pass (a lane owns 8 dimensions of a K row,
 // the scale of its block of 32 multiplies the lane's partial dot); numerators: warp w owns dimensions 32w..32w+31 and walks the
 // chunk's positions, one int8 per lane per position, so the partial numerators need no cross-lane reduction.
-template <int G, int GR = G>  // head slots per KV head: 8 (rung 1) or 12 (qwen4exp); GR of them real (6 for the 27Bs)
+template <int G, int GR = G, bool Tree = false>  // head slots per KV head: 8 (rung 1) or 12 (qwen4exp); GR of them real (6 for the 27Bs)
 __global__ void __launch_bounds__(256, 2)
     attn_part_q8_kernel(const float* __restrict__ q, const int8_t* __restrict__ kq, const uint16_t* __restrict__ ks,
                         const int8_t* __restrict__ vq, const uint16_t* __restrict__ vs, float* po, float* pml, const int* pos0_dev,
                         int n_chunks_max, const int* pt, float scale, int n_head, int n_head_kv,
                         int res_pages, const int8_t* __restrict__ hkq, const uint16_t* __restrict__ hks,
-                        const int8_t* __restrict__ hvq, const uint16_t* __restrict__ hvs) {
+                        const int8_t* __restrict__ hvq, const uint16_t* __restrict__ hvs,
+                        const int32_t* __restrict__ rows_pos, const uint64_t* __restrict__ attn_mask) {
     __shared__ __align__(16) float s_pt[kCH][G];  // scores, then probabilities: [position][head]
     const int t = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;   // rows fastest: a chunk's rows run together and share it in L2
     const int grp = n_head / n_head_kv;  // query heads per KV head (<= G; the slots past it are zero and not written)
-    const int pos = *pos0_dev + t;
+    const int pos = Tree ? rows_pos[t] : *pos0_dev + t;
     const int start = c * kCH;
     if (start > pos) return;
     const int len = min(kCH, pos + 1 - start);
@@ -483,6 +475,8 @@ __global__ void __launch_bounds__(256, 2)
     const int pbase = (on_host ? (pg - res_pages) : pg) * kCH;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t nbl = kHD / kKvBlock;  // scales per row
+    const int tree_pos0 = Tree ? rows_pos[0] : 0;   // first position of the tree window
+    const uint64_t mask = Tree ? attn_mask[t] : 0;  // this row's attention mask (window-relative bits)
 
     {
         float qr[G][8];
@@ -544,11 +538,23 @@ __global__ void __launch_bounds__(256, 2)
 
     for (int hh = warp; hh < G; hh += 8) {
         float m = -FLT_MAX;
-        for (int p = lane; p < len; p += 32) m = fmaxf(m, s_pt[p][hh]);
+        for (int p = lane; p < len; p += 32) {
+            float sc = s_pt[p][hh];
+            if constexpr (Tree) {
+                const int rel = start + p - tree_pos0;
+                if (!(rel < 0 || (rel < 64 && ((mask >> rel) & 1)))) sc = -FLT_MAX;
+            }
+            m = fmaxf(m, sc);
+        }
         m = warp_max_d(m);
         float l = 0.f;
         for (int p = lane; p < kCH; p += 32) {
-            const float e = p < len ? expf(s_pt[p][hh] - m) : 0.f;
+            bool keep = p < len;
+            if constexpr (Tree) {
+                const int rel = start + p - tree_pos0;
+                keep = keep && (rel < 0 || (rel < 64 && ((mask >> rel) & 1)));
+            }
+            const float e = keep ? expf(s_pt[p][hh] - m) : 0.f;
             s_pt[p][hh] = e;
             l += e;
         }
@@ -598,13 +604,13 @@ __global__ void __launch_bounds__(256, 2)
 __global__ void attn_prep_q4_kernel(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn,
                                     float* q_out, uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs, const int* pos0_dev, const int* pt,
                                     double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd,
-                                    const int* rope3, int rope_shift) {
+                                    const int* rope3, int rope_shift, const int32_t* rows_pos) {
     __shared__ float sm[32];
     __shared__ float sv[256];
     __shared__ float s_rot[256];
     __shared__ float s_inv;
     const int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
-    const int pos = *pos0_dev + t;
+    const int pos = rows_pos ? rows_pos[t] : *pos0_dev + t;
     int rp0, rp1, rp2;
     if (rope3) {
         rp0 = rope3[3 * t];
@@ -647,11 +653,12 @@ __global__ void attn_prep_q4_kernel(const float* qfull, const float* kbuf, const
 
 // attn_part_q8_kernel over 4-bit codes: a lane's 8 key dimensions are one 32-bit word of the 128-byte row, a warp's 32 value
 // dimensions 16 bytes of it.
-template <int G, int GR = G>  // head slots per KV head (8); GR of them real (6 for the 27Bs)
+template <int G, int GR = G, bool Tree = false>  // head slots per KV head (8); GR of them real (6 for the 27Bs)
 __global__ void __launch_bounds__(256, 2)
     attn_part_q4_kernel(const float* __restrict__ q, const uint8_t* __restrict__ kq, const uint16_t* __restrict__ ks,
                         const uint8_t* __restrict__ vq, const uint16_t* __restrict__ vs, float* po, float* pml, const int* pos0_dev,
-                        int n_chunks_max, const int* pt, float scale, int n_head, int n_head_kv) {
+                        int n_chunks_max, const int* pt, float scale, int n_head, int n_head_kv,
+                        const int32_t* __restrict__ rows_pos, const uint64_t* __restrict__ attn_mask) {
     __shared__ __align__(16) float s_pt[kCH][G];  // scores, then probabilities: [position][head]
     constexpr int kRB = kHD / 2;                    // bytes per row
     // the chunk's V, copied in while the scores run (the value loop held few loads in flight)
@@ -659,7 +666,7 @@ __global__ void __launch_bounds__(256, 2)
     __shared__ __align__(16) uint16_t s_vs[kCH * (kHD / kKvBlock)];
     const int t = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;   // rows fastest: a chunk's rows run together and share it in L2
     const int grp = n_head / n_head_kv;  // query heads per KV head (<= G; the slots past it are zero and not written)
-    const int pos = *pos0_dev + t;
+    const int pos = Tree ? rows_pos[t] : *pos0_dev + t;
     const int start = c * kCH;
     if (start > pos) return;
     const int len = min(kCH, pos + 1 - start);
@@ -667,6 +674,8 @@ __global__ void __launch_bounds__(256, 2)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t nbl = kHD / kKvBlock;
     const int64_t kstride = static_cast<int64_t>(n_head_kv);
+    const int tree_pos0 = Tree ? rows_pos[0] : 0;   // first position of the tree window
+    const uint64_t mask = Tree ? attn_mask[t] : 0;  // this row's attention mask (window-relative bits)
     for (int u = threadIdx.x; u < len * (kRB / 16 + 1); u += blockDim.x) {   // 8 chunks of codes and 1 of scales per row
         const int p = u / (kRB / 16 + 1), k = u % (kRB / 16 + 1);
         const int64_t row = static_cast<int64_t>(pbase + p) * kstride + kh;
@@ -731,11 +740,23 @@ __global__ void __launch_bounds__(256, 2)
 
     {
         float m = -FLT_MAX;
-        for (int p = lane; p < len; p += 32) m = fmaxf(m, s_pt[p][warp]);
+        for (int p = lane; p < len; p += 32) {
+            float sc = s_pt[p][warp];
+            if constexpr (Tree) {
+                const int rel = start + p - tree_pos0;
+                if (!(rel < 0 || (rel < 64 && ((mask >> rel) & 1)))) sc = -FLT_MAX;
+            }
+            m = fmaxf(m, sc);
+        }
         m = warp_max_d(m);
         float l = 0.f;
         for (int p = lane; p < kCH; p += 32) {
-            const float e = p < len ? expf(s_pt[p][warp] - m) : 0.f;
+            bool keep = p < len;
+            if constexpr (Tree) {
+                const int rel = start + p - tree_pos0;
+                keep = keep && (rel < 0 || (rel < 64 && ((mask >> rel) & 1)));
+            }
+            const float e = keep ? expf(s_pt[p][warp] - m) : 0.f;
             s_pt[p][warp] = e;
             l += e;
         }
@@ -1060,19 +1081,239 @@ bool tc_on() {
     return on;
 }
 
-}  // namespace
 
-// The f16 V layout a launch uses: paged (pt set) a page is [kv head][256 dims][256 positions], contiguous a chunk's columns
-// start c*256 into rows vpitch apart.
+
+// ---- tree verification (LSP-05): attention with per-row positions and explicit masks ------------------------------
+// The tree-verification path replaces the implicit pos = *pos0_dev + t with an explicit per-row position array
+// (rows_pos[t] = absolute KV position of row t) and applies an attention mask (attn_mask[t] = bitmask of which
+// rows in the window row t may attend, bit j set = row j). This is the same split flash-decode as attention(),
+// but with the causal mask replaced by the tree's attention extent. rows_pos and attn_mask are device arrays of
+// length T (the number of rows in the window). The KV write still uses the per-row position from rows_pos.
+// T may be up to kMaxTreeNodes (64) for tree mode; the scratch must be sized accordingly.
+
+// grid (n_chunks_max, n_head_kv, T), block 256. Same as attn_part_kernel but with per-row positions and masks.
+template <int G, int GR = G>
+__global__ void __launch_bounds__(256, 2)
+    attn_part_tree_kernel(const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc, float* po,
+                     float* pml, const int32_t* __restrict__ rows_pos, const uint64_t* __restrict__ attn_mask,
+                     int n_chunks_max, const int* pt, int vpg, int vst, float scale, int n_head, int n_head_kv, int T) {
+    __shared__ __align__(16) float s_p[8][kCH];
+    const int t = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;
+    const int grp = n_head / n_head_kv;
+    const int pos = rows_pos[t];
+    const int tree_pos0 = rows_pos[0];  // first position of the tree window: masks are relative to it
+   const int start = c * kCH;
+   if (start > pos) return;
+   const int len = min(kCH, pos + 1 - start);
+   const int pg = pt ? pt[c] : c, pbase = pg * kCH;
+   const int64_t kvw = static_cast<int64_t>(n_head_kv) * kHD;
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+
+    // Load query dims
+    float qr[G][8];
+    {
+        const float* qb = q + (static_cast<int64_t>(t) * n_head + kh * grp) * kHD + lane * 8;
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float4 a = (h < grp ? *reinterpret_cast<const float4*>(qb + h * kHD) : make_float4(0.f, 0.f, 0.f, 0.f)),
+                         b = (h < grp ? *reinterpret_cast<const float4*>(qb + h * kHD + 4) : make_float4(0.f, 0.f, 0.f, 0.f));
+            qr[h][0] = a.x; qr[h][1] = a.y; qr[h][2] = a.z; qr[h][3] = a.w;
+            qr[h][4] = b.x; qr[h][5] = b.y; qr[h][6] = b.z; qr[h][7] = b.w;
+        }
+    }
+    for (int h0 = 0; h0 < G; h0 += 8) {
+    // ---- scores ----
+    {
+        const __half* kbase = kc + static_cast<int64_t>(kh) * kHD + lane * 8;
+        uint4 kn[4];
+        auto load_quad = [&](int qd, uint4 (&dst)[4]) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int pl = warp * 32 + qd * 4 + i;
+                dst[i] = pl < len ? __ldg(reinterpret_cast<const uint4*>(kbase + (pbase + pl) * kvw)) : make_uint4(0, 0, 0, 0);
+            }
+        };
+        load_quad(0, kn);
+#pragma unroll 1
+        for (int qd = 0; qd < 8; ++qd) {
+            uint4 kr[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) kr[i] = kn[i];
+            if (qd + 1 < 8) load_quad(qd + 1, kn);
+            float v[32];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float kf[8];
+                unpack8(kr[i], kf);
+#pragma unroll
+                for (int h = 0; h < 8; ++h) {
+                    float acc = 0.f;
+                    if (h0 + h < GR) {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc = fmaf(qr[h0 + h][j], kf[j], acc);
+                    }
+                    v[i * 8 + h] = acc;
+                }
+            }
+            const float sum = reduce_scatter32(v, lane);
+            s_p[lane & 7][warp * 32 + qd * 4 + (lane >> 3)] = sum * scale;
+        }
+    }
+    __syncthreads();
+
+    // ---- softmax over the chunk: apply tree mask ----
+    {
+        const uint64_t mask = attn_mask[t];
+        float m = -FLT_MAX;
+        for (int p = lane; p < len; p += 32) {
+            const int abs_pos = start + p;
+            // The mask bit is the position relative to the window's first position; everything before the
+            // window is the prefix and always visible.
+            const int rel = abs_pos - tree_pos0;
+            bool visible = (rel < 0) || (rel < 64 && ((mask >> rel) & 1) != 0);
+            if (visible) m = fmaxf(m, s_p[warp][p]);
+        }
+        m = warp_max_d(m);
+        float l = 0.f;
+        for (int p = lane; p < kCH; p += 32) {
+            const int abs_pos = start + p;
+            const int rel = abs_pos - tree_pos0;
+            const bool visible = (rel < 0) || (rel < 64 && ((mask >> rel) & 1) != 0);
+            const float e = (p < len && visible) ? expf(s_p[warp][p] - m) : 0.f;
+            s_p[warp][p] = e;
+            l += e;
+        }
+        l = warp_sum_d(l);
+        if (lane == 0 && h0 + warp < grp) {
+            float* o = pml + ((static_cast<int64_t>(t) * n_head + kh * grp + h0 + warp) * n_chunks_max + c) * 2;
+            o[0] = m;
+            o[1] = l;
+        }
+    }
+    __syncthreads();
+
+    // ---- numerators ----
+    {
+        float pr[8][8];
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            const float4 a = *reinterpret_cast<const float4*>(&s_p[h][lane * 8]),
+                       b = *reinterpret_cast<const float4*>(&s_p[h][lane * 8 + 4]);
+            pr[h][0] = a.x; pr[h][1] = a.y; pr[h][2] = a.z; pr[h][3] = a.w;
+            pr[h][4] = b.x; pr[h][5] = b.y; pr[h][6] = b.z; pr[h][7] = b.w;
+        }
+        const bool live = lane * 8 < len;
+        const __half* vbase = vc + static_cast<int64_t>(pg) * vpg + (static_cast<int64_t>(kh) * kHD) * vst + lane * 8;
+        uint4 vn[4];
+        auto load_quad = [&](int qd, uint4 (&dst)[4]) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d = warp * 32 + qd * 4 + i;
+                dst[i] = live ? __ldg(reinterpret_cast<const uint4*>(vbase + static_cast<int64_t>(d) * vst)) : make_uint4(0, 0, 0, 0);
+            }
+        };
+        load_quad(0, vn);
+#pragma unroll 1
+        for (int qd = 0; qd < 8; ++qd) {
+            uint4 vr[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) vr[i] = vn[i];
+            if (qd + 1 < 8) load_quad(qd + 1, vn);
+            float v[32];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float vf[8];
+                unpack8(vr[i], vf);
+#pragma unroll
+                for (int h = 0; h < 8; ++h) {
+                    float acc = 0.f;
+                    if (h0 + h < GR) {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc = fmaf(pr[h][j], vf[j], acc);
+                    }
+                    v[i * 8 + h] = acc;
+                }
+            }
+            const float sum = reduce_scatter32(v, lane);
+            const int d = warp * 32 + qd * 4 + (lane >> 3), h = lane & 7;
+            if (h0 + h < grp) po[((static_cast<int64_t>(t) * n_head + kh * grp + h0 + h) * n_chunks_max + c) * kHD + d] = sum;
+        }
+    }
+    __syncthreads();
+    }
+}
+
+// grid (n_head, T), block 256. Same as attn_combine_kernel but with per-row positions.
+__global__ void __launch_bounds__(256)
+    attn_combine_tree_kernel(const float* __restrict__ po, const float* __restrict__ pml, const float* __restrict__ qfull,
+                        float* out, const int32_t* __restrict__ rows_pos, int n_chunks_max, int n_head, bool unrot = false, int span = kCH) {
+    extern __shared__ float s_w[];
+    __shared__ float s_red[32];
+    __shared__ float s_rot[256];
+    const int head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const int pos = rows_pos[t];
+    const int nc = pos / span + 1;
+    const int64_t row = static_cast<int64_t>(t) * n_head + head;
+    const float* ml = pml + row * n_chunks_max * 2;
+    float m = -FLT_MAX;
+    for (int c = d; c < nc; c += blockDim.x) m = fmaxf(m, ml[2 * c]);
+    m = warp_max_d(m);
+    if ((d & 31) == 0) s_red[d >> 5] = m;
+    __syncthreads();
+    float M = -FLT_MAX;
+    for (int i = 0; i < static_cast<int>(blockDim.x >> 5); ++i) M = fmaxf(M, s_red[i]);
+    for (int c = d; c < nc; c += blockDim.x) s_w[c] = expf(ml[2 * c] - M);
+    __syncthreads();
+    float L = 0.f, O = 0.f;
+    const float* ob = po + row * n_chunks_max * kHD + d;
+    for (int c = 0; c < nc; ++c) {
+        const float w = s_w[c];
+        L = fmaf(w, ml[2 * c + 1], L);
+        O = fmaf(w, ob[static_cast<int64_t>(c) * kHD], O);
+    }
+    const float inv = L > 0.f ? 1.0f / L : 0.0f;
+    const float g = sigmoid_d(qfull[row * 2 * kHD + kHD + d]);
+    out[row * kHD + d] = (unrot ? kv_unrotate256(O * inv, s_rot) : O * inv) * g;
+}
+
 static int v_page_elems(const int* pt, int n_head_kv, int hd) { return pt ? n_head_kv * hd * kCH : kCH; }
 static int v_row_stride(const int* pt, int vpitch) { return pt ? kCH : vpitch; }
 
+}  // namespace
+
+bool attention_tree(const float* q, const __half* kcache, const __half* vcache, const float* qfull, float* out, float* scratch,
+               const int32_t* rows_pos, const uint64_t* attn_mask, int T, int max_ctx, int vpitch, int n_head, int n_head_kv, int hd,
+               float scale, cudaStream_t s, const int* pt) {
+    const int grp = n_head / n_head_kv;
+    if (hd != kHD || n_head_kv <= 0 || n_head % n_head_kv != 0 || grp > kGMax || T < 1 || T > kMaxTreeNodes) return false;
+    const int nc = (max_ctx + kCH - 1) / kCH;
+    float* po = scratch;
+    float* pml = scratch + static_cast<size_t>(T) * n_head * nc * kHD;
+    const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(nc));
+    if (grp == 6)
+        attn_part_tree_kernel<8, 6><<<grid, 256, 0, s>>>(q, kcache, vcache, po, pml, rows_pos, attn_mask, nc, pt,
+                                                 v_page_elems(pt, n_head_kv, hd), v_row_stride(pt, vpitch), scale, n_head, n_head_kv, T);
+    else if (grp <= 8)
+        attn_part_tree_kernel<8><<<grid, 256, 0, s>>>(q, kcache, vcache, po, pml, rows_pos, attn_mask, nc, pt,
+                                                 v_page_elems(pt, n_head_kv, hd), v_row_stride(pt, vpitch), scale, n_head, n_head_kv, T);
+    else
+        attn_part_tree_kernel<12><<<grid, 256, 0, s>>>(q, kcache, vcache, po, pml, rows_pos, attn_mask, nc, pt,
+                                                  v_page_elems(pt, n_head_kv, hd), v_row_stride(pt, vpitch), scale, n_head, n_head_kv, T);
+    attn_combine_tree_kernel<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 256, static_cast<size_t>(nc) * sizeof(float), s>>>(
+        po, pml, qfull, out, rows_pos, nc, n_head);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// The f16 V layout a launch uses: paged (pt set) a page is [kv head][256 dims][256 positions], contiguous a chunk's columns
+// start c*256 into rows vpitch apart.
 void attn_prep(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out,
                __half* kcache, __half* vcache, const int* pos0, int T, int vpitch, double eps, double rope_base,
-               int rope_dim, int n_head, int n_head_kv, int hd, cudaStream_t s, const int* pt, const int* rope3, int rope_shift) {
+               int rope_dim, int n_head, int n_head_kv, int hd, cudaStream_t s, const int* pt, const int* rope3, int rope_shift,
+               const int32_t* rows_pos) {
     const dim3 grid(static_cast<unsigned>(n_head + 2 * n_head_kv), static_cast<unsigned>(T));
     attn_prep_kernel<<<grid, hd, 0, s>>>(qfull, kbuf, vbuf, qn, kn, q_out, kcache, vcache, pos0, pt, v_page_elems(pt, n_head_kv, hd),
-                                         v_row_stride(pt, vpitch), eps, rope_base, rope_dim, n_head, n_head_kv, hd, rope3, rope_shift);
+                                         v_row_stride(pt, vpitch), eps, rope_base, rope_dim, n_head, n_head_kv, hd, rope3, rope_shift, rows_pos);
 }
 
 size_t attn_scratch_floats(int max_ctx, int max_rows, int n_head) {
@@ -1106,10 +1347,11 @@ bool attention(const float* q, const __half* kcache, const __half* vcache, const
 void attn_prep_q8(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out, int8_t* kq,
                   uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0, int T, double eps, double rope_base, int rope_dim, int n_head,
                   int n_head_kv, int hd, cudaStream_t s, const int* pt, const int* rope3, int rope_shift,
-                  int res_pages, int8_t* hkq, uint16_t* hks, int8_t* hvq, uint16_t* hvs) {
+                  int res_pages, int8_t* hkq, uint16_t* hks, int8_t* hvq, uint16_t* hvs,
+                  const int32_t* rows_pos) {
     const dim3 grid(static_cast<unsigned>(n_head + 2 * n_head_kv), static_cast<unsigned>(T));
     attn_prep_q8_kernel<<<grid, hd, 0, s>>>(qfull, kbuf, vbuf, qn, kn, q_out, kq, ks, vq, vs, pos0, pt, eps, rope_base, rope_dim, n_head,
-                                           n_head_kv, hd, rope3, rope_shift, res_pages, hkq, hks, hvq, hvs);
+                                           n_head_kv, hd, rope3, rope_shift, res_pages, hkq, hks, hvq, hvs, rows_pos);
 }
 
 // Tensor-core split flash-decode over a Q8 / Q4 pool: partials per span of kTcSpan keys, merged by the combine kernel.
@@ -1142,22 +1384,136 @@ bool attention_q8(const float* q, const int8_t* kq, const uint16_t* ks, const in
     float* pml = scratch + static_cast<size_t>(T) * n_head * nc * kHD;
     const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(nc));
     if (grp == 6)
-        attn_part_q8_kernel<8, 6><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv, res_pages, hkq, hks, hvq, hvs);
+        attn_part_q8_kernel<8, 6><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv, res_pages, hkq, hks, hvq, hvs, nullptr, nullptr);
     else if (grp <= 8)
-        attn_part_q8_kernel<8><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv, res_pages, hkq, hks, hvq, hvs);
+        attn_part_q8_kernel<8><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv, res_pages, hkq, hks, hvq, hvs, nullptr, nullptr);
     else
-        attn_part_q8_kernel<12><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv, res_pages, hkq, hks, hvq, hvs);
+        attn_part_q8_kernel<12><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv, res_pages, hkq, hks, hvq, hvs, nullptr, nullptr);
     attn_combine_kernel<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 256, static_cast<size_t>(nc) * sizeof(float), s>>>(
         po, pml, qfull, out, pos0, nc, n_head);
     return cudaGetLastError() == cudaSuccess;
 }
 
+// Tree verification over a Q8 cache: the same split flash-decode, but each row reads its position from rows_pos and
+// attends only the window rows its mask selects (plus the prefix). The tensor-core path is linear-only; the tree takes
+// the scalar split path.
+bool attention_tree_q8(const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, const float* qfull,
+                       float* out, float* scratch, const int32_t* rows_pos, const uint64_t* attn_mask, int T, int max_ctx, int n_head,
+                       int n_head_kv, int hd, float scale, cudaStream_t s, const int* pt) {
+    const int grp = n_head / n_head_kv;
+    if (hd != kHD || n_head_kv <= 0 || n_head % n_head_kv != 0 || grp > kGMax || T < 1 || T > kMaxTreeNodes) return false;
+    const int nc = (max_ctx + kCH - 1) / kCH;
+    float* po = scratch;
+    float* pml = scratch + static_cast<size_t>(T) * n_head * nc * kHD;
+    const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(nc));
+    if (grp == 6)
+        attn_part_q8_kernel<8, 6, true><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, nullptr, nc, pt, scale, n_head, n_head_kv, 0, nullptr, nullptr, nullptr, nullptr, rows_pos, attn_mask);
+    else if (grp <= 8)
+        attn_part_q8_kernel<8, 8, true><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, nullptr, nc, pt, scale, n_head, n_head_kv, 0, nullptr, nullptr, nullptr, nullptr, rows_pos, attn_mask);
+    else
+        attn_part_q8_kernel<12, 12, true><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, nullptr, nc, pt, scale, n_head, n_head_kv, 0, nullptr, nullptr, nullptr, nullptr, rows_pos, attn_mask);
+    attn_combine_tree_kernel<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 256, static_cast<size_t>(nc) * sizeof(float), s>>>(
+        po, pml, qfull, out, rows_pos, nc, n_head);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 void attn_prep_q4(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out, int8_t* kq,
                   uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0, int T, double eps, double rope_base, int rope_dim, int n_head,
-                  int n_head_kv, int hd, cudaStream_t s, const int* pt, const int* rope3, int rope_shift) {
+                  int n_head_kv, int hd, cudaStream_t s, const int* pt, const int* rope3, int rope_shift,
+                  const int32_t* rows_pos) {
     const dim3 grid(static_cast<unsigned>(n_head + 2 * n_head_kv), static_cast<unsigned>(T));
     attn_prep_q4_kernel<<<grid, hd, 0, s>>>(qfull, kbuf, vbuf, qn, kn, q_out, reinterpret_cast<uint8_t*>(kq), ks, reinterpret_cast<uint8_t*>(vq),
-                                           vs, pos0, pt, eps, rope_base, rope_dim, n_head, n_head_kv, hd, rope3, rope_shift);
+                                           vs, pos0, pt, eps, rope_base, rope_dim, n_head, n_head_kv, hd, rope3, rope_shift, rows_pos);
+}
+
+// Limbus preparation: write the rope+RMS-normed query and the unrotated normed K / V of the T positions into the
+// sink / ring edge planes. Limbus does not rotate (the scorer plain-dots the normed-rope query against the edge
+// values, and the sealed codec stores unrotated normed K/V), so K is stored exactly as the F16 prep stores it but
+// as BF16 and only for positions in the sink [0, kSealSinkTokens) or the ring [n_ctx - kSealRingTokens, n_ctx).
+// The edge planes are paged-free and position-indexed: K is [edge][kv head][hd] half, V is transposed
+// [kv head][hd][epitch] half with edge = position minus the region base (the sink base is 0, the ring base is
+// n_ctx - kSealRingTokens) — the same addressing attn_part_limbus_kernel uses to read them back. Sealed-interior
+// positions are not written here (they are sealed by seal_encode_blocks).
+__global__ void attn_prep_limbus_kernel(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn,
+                                        float* q_out, __half* sk, __half* sv, const int* pos0_dev, const int* pt, int epitch,
+                                        double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd, int n_ctx,
+                                        const int* rope3, int rope_shift, const int32_t* rows_pos,
+                                        float* kstage, float* vstage, const int* seal_w) {
+    __shared__ double sm[32];
+    __shared__ float sv_sh[256];
+    __shared__ float s_inv;
+    const int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;  // blockDim.x == hd == 256
+    const int pos = rows_pos ? rows_pos[t] : *pos0_dev + t;
+    // The moving ring's lower bound: the committed watermark pushed before the pass (device memory, so a
+    // captured graph sees the current value). Null: the static trailing ring, the pre-watermark behaviour.
+    const int ring_lo = seal_w ? *seal_w : n_ctx - kSealRingTokens;
+    int rp0, rp1, rp2;
+    if (rope3) {
+        rp0 = rope3[3 * t];
+        rp1 = rope3[3 * t + 1];
+        rp2 = rope3[3 * t + 2];
+    } else {
+        rp0 = rp1 = rp2 = pos + rope_shift;
+    }
+    const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
+    if (b < n_head) {
+        const float* src = qfull + (static_cast<int64_t>(t) * n_head + b) * 2 * hd;
+        const double v = src[d];
+        const double ss = block_sum_d(v * v, sm);
+        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        __syncthreads();
+        const float inv = s_inv;
+        sv_sh[d] = src[d] * inv * qn[d];
+        __syncthreads();
+        q_out[(static_cast<int64_t>(t) * n_head + b) * hd + d] = rope_elem_m(sv_sh, d, rp0, rp1, rp2, base, rope_dim);
+    } else if (b < n_head + n_head_kv) {
+        const int kh = b - n_head;
+        const float* src = kbuf + t * kvw + static_cast<int64_t>(kh) * hd;
+        const double v = src[d];
+        const double ss = block_sum_d(v * v, sm);
+        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        __syncthreads();
+        const float inv = s_inv;
+        sv_sh[d] = src[d] * (inv * kn[d]);
+        __syncthreads();
+        const float kv = rope_elem_m(sv_sh, d, rp0, rp1, rp2, base, rope_dim);
+        // Stage this layer's copy of the value for the seal encoder (the same value the edge plane gets):
+        // the encoder reads whole blocks from the per-layer staging ring at (pos & (kSealStagePositions-1))
+        // once the block is committed.
+        if (kstage && pos >= 0 && pos < n_ctx)
+            kstage[static_cast<int64_t>(pos & (kSealStagePositions - 1)) * kvw + static_cast<int64_t>(kh) * hd + d] = kv;
+        // sink: positions [0, kSealSinkTokens); ring: everything at or after the watermark. The ring edge is
+        // (pos - static ring base) mod kSealRingTokens + kSealSinkTokens: a fixed congruence per position,
+        // so a value staged by an earlier pass is still found under a later watermark, and it cannot alias
+        // the sink edges.
+        const bool in_sink = pos < kSealSinkTokens;
+        const bool in_ring = !in_sink && pos >= ring_lo;
+        if (in_sink || in_ring) {
+            const int edge = in_sink ? pos : kSealSinkTokens + ((pos - (n_ctx - kSealRingTokens)) & (kSealRingTokens - 1));
+            sk[static_cast<int64_t>(edge) * kvw + static_cast<int64_t>(kh) * hd + d] = __float2half_rn(kv);
+        }
+    } else {
+        const int vh = b - n_head - n_head_kv;
+        const float vv = vbuf[t * kvw + static_cast<int64_t>(vh) * hd + d];
+        if (vstage && pos >= 0 && pos < n_ctx)
+            vstage[static_cast<int64_t>(pos & (kSealStagePositions - 1)) * kvw + static_cast<int64_t>(vh) * hd + d] = vv;
+        const bool in_sink = pos < kSealSinkTokens;
+        const bool in_ring = !in_sink && pos >= ring_lo;
+        if (in_sink || in_ring) {
+            const int edge = in_sink ? pos : kSealSinkTokens + ((pos - (n_ctx - kSealRingTokens)) & (kSealRingTokens - 1));
+            sv[static_cast<int64_t>(vh) * hd * epitch + static_cast<int64_t>(d) * epitch + edge] = __float2half_rn(vv);
+        }
+    }
+}
+
+void attn_prep_limbus(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out,
+                     __half* sk, __half* sv, const int* pos0, int T, int n_ctx, double eps, double rope_base, int rope_dim, int n_head,
+                     int n_head_kv, int hd, cudaStream_t s, const int* rope3, int rope_shift, const int32_t* rows_pos,
+                     float* kstage, float* vstage, const int* seal_w) {
+    const int epitch = (kSealSinkTokens + kSealRingTokens + 63) / 64 * 64;
+    const dim3 grid(static_cast<unsigned>(n_head + 2 * n_head_kv), static_cast<unsigned>(T));
+    attn_prep_limbus_kernel<<<grid, hd, 0, s>>>(qfull, kbuf, vbuf, qn, kn, q_out, sk, sv, pos0, nullptr, epitch, eps, rope_base, rope_dim,
+                                               n_head, n_head_kv, hd, n_ctx, rope3, rope_shift, rows_pos, kstage, vstage, seal_w);
 }
 
 bool attention_q4(const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, const float* qfull, float* out,
@@ -1172,13 +1528,561 @@ bool attention_q4(const float* q, const int8_t* kq, const uint16_t* ks, const in
     float* pml = scratch + static_cast<size_t>(T) * n_head * nc * kHD;
     const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(nc));
     if (grp == 6)
-        attn_part_q4_kernel<8, 6><<<grid, 256, 0, s>>>(q, reinterpret_cast<const uint8_t*>(kq), ks, reinterpret_cast<const uint8_t*>(vq), vs,
-                                                       po, pml, pos0, nc, pt, scale, n_head, n_head_kv);
+        attn_part_q4_kernel<8, 6, false><<<grid, 256, 0, s>>>(q, reinterpret_cast<const uint8_t*>(kq), ks, reinterpret_cast<const uint8_t*>(vq), vs,
+                                                       po, pml, pos0, nc, pt, scale, n_head, n_head_kv, nullptr, nullptr);
     else
-        attn_part_q4_kernel<8><<<grid, 256, 0, s>>>(q, reinterpret_cast<const uint8_t*>(kq), ks, reinterpret_cast<const uint8_t*>(vq), vs,
-                                                    po, pml, pos0, nc, pt, scale, n_head, n_head_kv);
+        attn_part_q4_kernel<8, 8, false><<<grid, 256, 0, s>>>(q, reinterpret_cast<const uint8_t*>(kq), ks, reinterpret_cast<const uint8_t*>(vq), vs,
+                                                    po, pml, pos0, nc, pt, scale, n_head, n_head_kv, nullptr, nullptr);
     attn_combine_kernel<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 256, static_cast<size_t>(nc) * sizeof(float), s>>>(
         po, pml, qfull, out, pos0, nc, n_head, true);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Tree verification over a Q4 cache: as attention_tree_q8, with the rotated-KV scorer and the un-rotate combine.
+bool attention_tree_q4(const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, const float* qfull,
+                       float* out, float* scratch, const int32_t* rows_pos, const uint64_t* attn_mask, int T, int max_ctx, int n_head,
+                       int n_head_kv, int hd, float scale, cudaStream_t s, const int* pt) {
+    const int grp = n_head / n_head_kv;
+    // the Q8/Q4 scorers keep the 8-head reduce-scatter layout: groups beyond 8 take the f16 path
+    if (hd != kHD || n_head_kv <= 0 || n_head % n_head_kv != 0 || grp > 8 || T < 1 || T > kMaxTreeNodes) return false;
+    const int nc = (max_ctx + kCH - 1) / kCH;
+    float* po = scratch;
+    float* pml = scratch + static_cast<size_t>(T) * n_head * nc * kHD;
+    const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(nc));
+    if (grp == 6)
+        attn_part_q4_kernel<8, 6, true><<<grid, 256, 0, s>>>(q, reinterpret_cast<const uint8_t*>(kq), ks, reinterpret_cast<const uint8_t*>(vq), vs,
+                                                       po, pml, nullptr, nc, pt, scale, n_head, n_head_kv, rows_pos, attn_mask);
+    else
+        attn_part_q4_kernel<8, 8, true><<<grid, 256, 0, s>>>(q, reinterpret_cast<const uint8_t*>(kq), ks, reinterpret_cast<const uint8_t*>(vq), vs,
+                                                    po, pml, nullptr, nc, pt, scale, n_head, n_head_kv, rows_pos, attn_mask);
+    attn_combine_tree_kernel<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 256, static_cast<size_t>(nc) * sizeof(float), s>>>(
+        po, pml, qfull, out, rows_pos, nc, n_head, true);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// ---- Limbus (LSP-08): block-sealed 4-bit K/V ------------------------------------------------------------
+// Device-only geometry mirrors the host one in kv.hpp (which stays host-only so plain g++ sees it).
+// 16-token blocks: per block per KV head per plane, codes are 8*d bytes, the scale 2, the means 2*d.
+constexpr int kSealBlk = 16;
+constexpr int kSealSink = 128;
+constexpr int kSealRing = 256;
+__device__ __forceinline__ int dseal_blocks(int n_ctx) {
+    const int interior = n_ctx - kSealSink - kSealRing;
+    return interior > 0 ? (interior + kSealBlk - 1) / kSealBlk : 0;
+}
+__device__ __forceinline__ int dseal_ring_lo(int n_ctx) { return n_ctx - kSealRing; }
+__device__ __forceinline__ uint64_t dseal_codes_bytes(int d) { return static_cast<uint64_t>(8 * d); }
+__device__ __forceinline__ uint64_t dseal_means_bytes(int d) { return static_cast<uint64_t>(2 * d); }
+// Paged sealed offsets (LSP-08b): the codec planes are [n_pages][n_head_kv][16 slots][per-block], page-major,
+// so one physical page is a contiguous span (page_copy = one memcpy per plane). Sealed block b covers
+// positions 128 + 16b, i.e. logical page (b + 8)/16, slot (b + 8)%16; pt maps that logical page to its
+// physical page (null pt: the identity table). Mirrors kv.hpp seal_*_offset_p exactly so the host allocator
+// and these kernels agree on the layout. b is the sealed-interior block index (block 0 = positions 128..143).
+__device__ __forceinline__ uint64_t dseal_paged_base(const int* pt, int n_head_kv, int kh, int b) {
+    const int lp = (b + kSealSink / kSealBlk) / (kCH / kSealBlk);
+    const int slot = (b + kSealSink / kSealBlk) % (kCH / kSealBlk);
+    const int phys = pt ? pt[lp] : lp;
+    return (static_cast<uint64_t>(phys) * static_cast<uint64_t>(n_head_kv) + static_cast<uint64_t>(kh)) * 16 +
+           static_cast<uint64_t>(slot);
+}
+__device__ __forceinline__ uint64_t dseal_codes_offset(const int* pt, int n_head_kv, int d, int kh, int b) {
+    return dseal_paged_base(pt, n_head_kv, kh, b) * dseal_codes_bytes(d);
+}
+__device__ __forceinline__ uint64_t dseal_scale_offset(const int* pt, int n_head_kv, int kh, int b) {
+    return dseal_paged_base(pt, n_head_kv, kh, b);
+}
+__device__ __forceinline__ uint64_t dseal_means_offset(const int* pt, int n_head_kv, int d, int kh, int b) {
+    return dseal_paged_base(pt, n_head_kv, kh, b) * static_cast<uint64_t>(d);
+}
+
+// Decode one K or V value from a sealed block. `base` is the start of this block's codes in one codes
+// plane (K or V), `scale` and `means` are the block's scale and per-channel means (BF16). `p` is the
+// position within the block (0..15), `c` the channel (0..hd). Returns the reconstructed float.
+__device__ __forceinline__ float seal_read_val(const uint8_t* base, uint16_t scale_bf16, const uint16_t* means,
+                                               int d, int p, int c) {
+    const uint8_t byte = base[p * (d / 2) + (c >> 1)];
+    const int code = (c & 1) ? (byte >> 4) : (byte & 15);
+    const float m = seal_bf16_bits_to_float(means[c]);
+    const float scale = seal_bf16_bits_to_float(scale_bf16);
+    return m + (static_cast<float>(code) - 8.0f) * scale;
+}
+
+// Absolute position -> sealed block and position within the block. Returns false when the position is
+// not in a sealed block (it lives in the sink or the recent ring instead).
+__device__ __forceinline__ bool seal_loc(int pos, int n_ctx, int& b, int& p) {
+    if (pos < kSealSink || pos >= dseal_ring_lo(n_ctx)) return false;
+    b = (pos - kSealSink) / kSealBlk;
+    p = (pos - kSealSink) % kSealBlk;
+    return true;
+}
+
+// Encode one complete 16-token block (K and V) for one KV head. Grid: (count, n_head_kv), block 256;
+// the block encoded is first_block + blockIdx.x. `kbuf`/`vbuf` hold K/V as [position][kvw] floats (one
+// value per channel): a full-context buffer when stage_mask is 0, or a per-layer circular staging ring
+// of kSealStagePositions positions addressed at (pos & stage_mask) otherwise; the kernel reads the
+// block's 16 positions and writes codes, scale and means to the Limbus planes.
+__global__ void seal_encode_block_kernel(const float* __restrict__ kbuf, const float* __restrict__ vbuf,
+                                         uint8_t* kq, uint16_t* ks, uint16_t* km,
+                                         uint8_t* vq, uint16_t* vs, uint16_t* vm,
+                                         int n_ctx, int n_head_kv, int hd, int n_blocks, int first_block, int stage_mask,
+                                         const int* pt) {
+    const int b = first_block + static_cast<int>(blockIdx.x), kh = static_cast<int>(blockIdx.y), d = static_cast<int>(threadIdx.x);
+    if (b >= n_blocks || kh >= n_head_kv || d >= hd) return;
+    const int lo = kSealSink + b * kSealBlk;
+    // gather the 16 positions' K and V for this channel into shared memory (one value per thread)
+    __shared__ float ksm[kSealBlockTokens][256];   // [pos][channel] K
+    __shared__ float vsm[kSealBlockTokens][256];   // [pos][channel] V
+    __shared__ uint8_t kpc[kSealBlockTokens][256];  // staged per-channel K codes (0..15)
+    __shared__ uint8_t vpc[kSealBlockTokens][256];  // staged per-channel V codes (0..15)
+    __shared__ float skmax[256];                    // per-channel max |residual| K
+    __shared__ float svmax[256];                    // per-channel max |residual| V
+    __shared__ float bscale_k, bscale_v;            // block-level scales (max over all channels)
+    for (int p = 0; p < kSealBlk; ++p) {
+        const int pos = lo + p;
+        const int sidx = stage_mask ? (pos & stage_mask) : pos;  // staging-ring index vs. absolute position
+        if (pos < n_ctx) {
+            ksm[p][d] = kbuf[static_cast<int64_t>(sidx) * n_head_kv * hd + static_cast<int64_t>(kh) * hd + d];
+            vsm[p][d] = vbuf[static_cast<int64_t>(sidx) * n_head_kv * hd + static_cast<int64_t>(kh) * hd + d];
+        } else {
+            ksm[p][d] = 0.f;
+            vsm[p][d] = 0.f;
+        }
+    }
+    __syncthreads();
+
+    // Per-channel mean (stored per channel) and per-channel max residual. The format uses a SINGLE
+    // block-level scale (max residual over ALL channels and tokens, matching the host codec), so the
+    // per-channel maxima are reduced below and every channel is quantized with that one scale. Writing
+    // the scale from all threads previously raced (each channel's scale overwritten into the single
+    // slot) and quantized with a per-channel scale the host does not use.
+    double ksum = 0.0, vsum = 0.0;
+    for (int p = 0; p < kSealBlockTokens; ++p) {
+        ksum += ksm[p][d];
+        vsum += vsm[p][d];
+    }
+    const float kmean = static_cast<float>(ksum / static_cast<double>(kSealBlockTokens));
+    const float vmean = static_cast<float>(vsum / static_cast<double>(kSealBlockTokens));
+
+    float kmaxr = 0.f, vmaxr = 0.f;
+    for (int p = 0; p < kSealBlockTokens; ++p) {
+        const float kr = ksm[p][d] - kmean;
+        const float vr = vsm[p][d] - vmean;
+        if (kr < 0.f) { const float a = -kr; if (a > kmaxr) kmaxr = a; } else if (kr > kmaxr) kmaxr = kr;
+        if (vr < 0.f) { const float a = -vr; if (a > vmaxr) vmaxr = a; } else if (vr > vmaxr) vmaxr = vr;
+    }
+    skmax[d] = kmaxr;
+    svmax[d] = vmaxr;
+    const uint64_t coff = dseal_codes_offset(pt, n_head_kv, hd, kh, b);
+    const uint64_t scoff = dseal_scale_offset(pt, n_head_kv, kh, b);
+    const uint64_t moff = dseal_means_offset(pt, n_head_kv, hd, kh, b);
+    km[moff + d] = seal_f2bf16_bits(kmean);
+    vm[moff + d] = seal_f2bf16_bits(vmean);
+    __syncthreads();
+
+    // Block-level scale (thread 0 reduces per-channel maxima), written once — no race.
+    if (d == 0) {
+        float bk = 0.f, bv = 0.f;
+        for (int c = 0; c < hd; ++c) { if (skmax[c] > bk) bk = skmax[c]; if (svmax[c] > bv) bv = svmax[c]; }
+        bscale_k = bk / 7.0f;
+        bscale_v = bv / 7.0f;
+        ks[scoff] = seal_f2bf16_bits(bscale_k);
+        vs[scoff] = seal_f2bf16_bits(bscale_v);
+    }
+    __syncthreads();
+    const float kid = bscale_k > 0.f ? 1.0f / bscale_k : 0.f;
+    const float vid = bscale_v > 0.f ? 1.0f / bscale_v : 0.f;
+    // Stage per-channel codes with the block scale, then pack bytes (even thread single writer).
+    for (int p = 0; p < kSealBlockTokens; ++p) {
+        const int kc = static_cast<int>(roundf((ksm[p][d] - kmean) * kid)) + 8;
+        const int vc = static_cast<int>(roundf((vsm[p][d] - vmean) * vid)) + 8;
+        kpc[p][d] = static_cast<uint8_t>(kc < 0 ? 0 : (kc > 15 ? 15 : kc));
+        vpc[p][d] = static_cast<uint8_t>(vc < 0 ? 0 : (vc > 15 ? 15 : vc));
+    }
+    __syncthreads();
+    if ((d & 1) == 0) {
+        const int t = d >> 1;
+        for (int p = 0; p < kSealBlockTokens; ++p) {
+            const uint64_t boff = coff + static_cast<uint64_t>(p) * (hd / 2);
+            kq[boff + t] = static_cast<uint8_t>((kpc[p][2 * t + 1] << 4) | kpc[p][2 * t]);
+            vq[boff + t] = static_cast<uint8_t>((vpc[p][2 * t + 1] << 4) | vpc[p][2 * t]);
+        }
+    }
+}
+
+// Launch the per-block encoder over the blocks [first_block, first_block + count) of one layer. The
+// planes are sized n_blocks*n_head_kv by the same geometry the host codec uses (seal_blocks / kv_planes).
+// kbuf/vbuf hold the staged values of the block's positions: a full-context buffer when stage_mask is 0,
+// a per-layer circular staging ring addressed at (pos & stage_mask) otherwise. Returns false on launch
+// error; count == 0 is a no-op success.
+bool seal_encode_blocks(const float* kbuf, const float* vbuf, uint8_t* kq, uint16_t* ks, uint16_t* km,
+                        uint8_t* vq, uint16_t* vs, uint16_t* vm, int n_ctx, int n_head_kv, int hd,
+                        int n_blocks, int first_block, int count, int stage_mask, const int* pt, cudaStream_t s) {
+    if (hd <= 0 || hd > 256 || n_blocks < 0 || n_head_kv < 0 || first_block < 0 || count < 0 || first_block + count > n_blocks)
+        return false;
+    if (count == 0) return true;
+    seal_encode_block_kernel<<<dim3(static_cast<unsigned>(count), static_cast<unsigned>(n_head_kv)), static_cast<unsigned>(hd), 0, s>>>(
+        kbuf, vbuf, kq, ks, km, vq, vs, vm, n_ctx, n_head_kv, hd, n_blocks, first_block, stage_mask, pt);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Split flash-decode scorer over a Limbus cache: each row reads its K/V by decoding sealed blocks on the
+// fly (positions in the sink/ring are not sealed and are expected to be handled by a fallback; this
+// kernel only scores positions that are sealed). Tree mask semantics mirror attn_part_q8_kernel.
+template <int G, int GR = G, bool Tree = false>
+__global__ void __launch_bounds__(256, 2)
+    attn_part_limbus_kernel(const float* __restrict__ q, const uint8_t* __restrict__ kq, const uint16_t* __restrict__ ks,
+                           const uint16_t* __restrict__ km, const uint8_t* __restrict__ vq, const uint16_t* __restrict__ vs,
+                           const uint16_t* __restrict__ vm, float* po, float* pml, const int* pos0_dev,
+                           int n_chunks_max, const int* pt, float scale, int n_head, int n_head_kv,
+                           const __half* __restrict__ sk, const __half* __restrict__ sv, int epitch,
+                          int hd, int n_ctx, const int32_t* __restrict__ rows_pos,
+                          const uint64_t* __restrict__ attn_mask, const int* __restrict__ seal_w) {
+    __shared__ __align__(16) float s_pt[kCH][G];
+    const int t = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;
+    const int grp = n_head / n_head_kv;
+    const int pos = Tree ? rows_pos[t] : *pos0_dev + t;
+    const int start = c * kCH;
+    if (start > pos) return;
+    const int len = min(kCH, pos + 1 - start);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int tree_pos0 = Tree ? rows_pos[0] : 0;
+    const uint64_t mask = Tree ? attn_mask[t] : 0;
+    // The moving ring's lower bound: the committed watermark pushed before the pass (device memory, so a
+    // captured graph sees the current value). Null: the static trailing ring, the pre-watermark behaviour.
+    const int ring_lo = seal_w ? *seal_w : n_ctx - kSealRing;
+
+    float qr[G][8];
+    const float* qb = q + (static_cast<int64_t>(t) * n_head + kh * grp) * hd + lane * 8;
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const float4 a = (h < grp ? *reinterpret_cast<const float4*>(qb + h * hd) : make_float4(0.f, 0.f, 0.f, 0.f)), b = (h < grp ? *reinterpret_cast<const float4*>(qb + h * hd + 4) : make_float4(0.f, 0.f, 0.f, 0.f));
+        qr[h][0] = a.x; qr[h][1] = a.y; qr[h][2] = a.z; qr[h][3] = a.w;
+        qr[h][4] = b.x; qr[h][5] = b.y; qr[h][6] = b.z; qr[h][7] = b.w;
+    }
+    for (int h0 = 0; h0 < G; h0 += 8) {
+        for (int qd = 0; qd < 8; ++qd) {
+            float v[32];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float kf[8];
+                const int pl = warp * 32 + qd * 4 + i;
+                uint16_t kscale = static_cast<uint16_t>(0);
+                if (pl < len) {
+                    // Logical position: the sealed codec and the edge planes are both addressed by the
+                    // logical position (the page table pt maps the logical chunk to the physical page
+                    // inside the paged offsets), so classification and block index use start + pl.
+                    const int abs_pos = start + pl;
+                    int b = 0, p_in = 0;
+                    // Ring first: everything at or after the moving watermark is exact BF16 in the edge
+                    // planes; below it, the sealed codec. (seal_loc's static upper bound no longer applies:
+                    // near a full context the watermark can sit inside the static ring region.) The edge row
+                    // of a ring position is the fixed congruence sink + ((pos - static base) & (ring - 1)),
+                    // so values staged by earlier passes are still found and the sink edges never alias.
+                    const int sink = kSealSinkTokens;
+                    const bool in_sink = abs_pos < sink;
+                    const bool in_ring = !in_sink && abs_pos >= ring_lo;
+                    const bool sealed = !in_sink && !in_ring && abs_pos >= sink;
+                    if (sealed) { b = (abs_pos - sink) / kSealBlk; p_in = (abs_pos - sink) % kSealBlk; }
+                    if (in_sink || in_ring) {
+                        const int edge = in_sink ? abs_pos : sink + ((abs_pos - (n_ctx - kSealRingTokens)) & (kSealRingTokens - 1));
+                        const __half* krow = sk + (static_cast<int64_t>(edge) * n_head_kv + kh) * hd;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int d = lane * 8 + j;
+                            kf[j] = d < hd ? __half2float(krow[d]) : 0.f;
+                        }
+                    } else if (sealed) {
+                        kscale = ks[dseal_scale_offset(pt, n_head_kv, kh, b)];
+                        const uint64_t coff = dseal_codes_offset(pt, n_head_kv, hd, kh, b);
+                        const uint8_t* kbase = kq + coff;
+                        const uint16_t* kmeans = km + dseal_means_offset(pt, n_head_kv, hd, kh, b);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int d = lane * 8 + j;
+                            kf[j] = d < hd ? seal_read_val(kbase, kscale, kmeans, hd, p_in, d) : 0.f;
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) kf[j] = 0.f;  // neither sealed nor in an edge window: score zero
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) kf[j] = 0.f;
+                }
+                const float sc = __half2float(__ushort_as_half(kscale));
+#pragma unroll
+                for (int h = 0; h < 8; ++h) {
+                    float acc = 0.f;
+                    if (h0 + h < GR) {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc = fmaf(qr[h0 + h][j], kf[j], acc);
+                    }
+                    v[i * 8 + h] = acc * sc;
+                }
+            }
+            const float sum = reduce_scatter32(v, lane);
+            if (h0 + (lane & 7) < G)
+                s_pt[warp * 32 + qd * 4 + (lane >> 3)][h0 + (lane & 7)] = sum * scale;
+        }
+    }
+    __syncthreads();
+
+    for (int hh = warp; hh < G; hh += 8) {
+        float m = -FLT_MAX;
+        for (int p = lane; p < len; p += 32) {
+            float sc = s_pt[p][hh];
+            if constexpr (Tree) {
+                const int rel = start + p - tree_pos0;
+                if (!(rel < 0 || (rel < 64 && ((mask >> rel) & 1)))) sc = -FLT_MAX;
+            }
+            m = fmaxf(m, sc);
+        }
+        m = warp_max_d(m);
+        float l = 0.f;
+        for (int p = lane; p < kCH; p += 32) {
+            bool keep = p < len;
+            if constexpr (Tree) {
+                const int rel = start + p - tree_pos0;
+                keep = keep && (rel < 0 || (rel < 64 && ((mask >> rel) & 1)));
+            }
+            const float e = keep ? expf(s_pt[p][hh] - m) : 0.f;
+            s_pt[p][hh] = e;
+            l += e;
+        }
+        l = warp_sum_d(l);
+        if (lane == 0 && hh < grp) {
+            float* o = pml + ((static_cast<int64_t>(t) * n_head + kh * grp + hh) * n_chunks_max + c) * 2;
+            o[0] = m;
+            o[1] = l;
+        }
+    }
+    __syncthreads();
+
+    {
+        float acc[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] = 0.f;
+#pragma unroll 4
+        for (int p = 0; p < len; ++p) {
+            const int abs_pos = start + p;  // logical position (see the K loop above)
+            int b = 0, p_in = 0;
+            // Ring first, exactly as in the K loop above (moving watermark, fixed-congruence edge rows).
+            const int sink = kSealSinkTokens;
+            const bool in_sink = abs_pos < sink;
+            const bool in_ring = !in_sink && abs_pos >= ring_lo;
+            const bool sealed = !in_sink && !in_ring && abs_pos >= sink;
+            if (sealed) { b = (abs_pos - sink) / kSealBlk; p_in = (abs_pos - sink) % kSealBlk; }
+            const float4 a = *reinterpret_cast<const float4*>(&s_pt[p][0]);
+            const int d = warp * 32 + lane;
+            float vv;
+            if (in_sink || in_ring) {
+                // transposed F16 edge V: [kv head][hd][edge pitch]
+                const int edge = in_sink ? abs_pos : sink + ((abs_pos - (n_ctx - kSealRingTokens)) & (kSealRingTokens - 1));
+                const __half* vrow = sv + (static_cast<int64_t>(kh) * hd + d) * epitch + edge;
+                vv = d < hd ? __half2float(*vrow) : 0.f;
+            } else if (sealed) {
+                const uint64_t coff = dseal_codes_offset(pt, n_head_kv, hd, kh, b);
+                const uint8_t* vbase = vq + coff;
+                const uint16_t vscale = vs[dseal_scale_offset(pt, n_head_kv, kh, b)];
+                const uint16_t* vmeans = vm + dseal_means_offset(pt, n_head_kv, hd, kh,b);
+                vv = d < hd ? seal_read_val(vbase, vscale, vmeans, hd, p_in, d) : 0.f;
+            } else {
+                continue;  // neither sealed nor in an edge window: contributes nothing
+            }
+            acc[0] = fmaf(a.x, vv, acc[0]);
+            acc[1] = fmaf(a.y, vv, acc[1]);
+            acc[2] = fmaf(a.z, vv, acc[2]);
+            acc[3] = fmaf(a.w, vv, acc[3]);
+            if constexpr (GR > 4) {
+                const float4 b = *reinterpret_cast<const float4*>(&s_pt[p][4]);
+                acc[4] = fmaf(b.x, vv, acc[4]);
+                acc[5] = fmaf(b.y, vv, acc[5]);
+                acc[6] = fmaf(b.z, vv, acc[6]);
+                acc[7] = fmaf(b.w, vv, acc[7]);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h)
+            if (h < grp) po[((static_cast<int64_t>(t) * n_head + kh * grp + h) * n_chunks_max + c) * hd + warp * 32 + lane] = acc[h];
+    }
+}
+
+bool attention_limbus(const float* q, const uint8_t* kq, const uint16_t* ks, const uint16_t* km,
+                     const uint8_t* vq, const uint16_t* vs, const uint16_t* vm, const __half* sk, const __half* sv,
+                     const float* qfull, float* out, float* scratch, const int* pos0, int T, int n_ctx, int n_head,
+                     int n_head_kv, int hd, float scale, cudaStream_t s, const int* pt, const int* seal_w) {
+    const int grp = n_head / n_head_kv;
+    if (hd != kHD || n_head_kv <= 0 || n_head % n_head_kv != 0 || grp > 8 || T < 1 || T > kMaxTreeNodes)
+        return false;
+    // The edge window (sink + ring) is a fixed 384 positions; the transposed V edge plane uses a pitch rounded
+    // up to 64, matching kv_planes' edge sizing so the scorer and the writer agree on the layout.
+    const int epitch = (kSealSinkTokens + kSealRingTokens + 63) / 64 * 64;
+    const int nc = (n_ctx + kCH - 1) / kCH;
+    float* po = scratch;
+    float* pml = scratch + static_cast<size_t>(T) * n_head * nc * hd;
+    const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(nc));
+    attn_part_limbus_kernel<8, 8, false><<<grid, 256, 0, s>>>(q, kq, ks, km, vq, vs, vm, po, pml, pos0,
+                                                            nc, pt, scale, n_head, n_head_kv, sk, sv, epitch,
+                                                            hd, n_ctx, nullptr, nullptr, seal_w);
+    attn_combine_kernel<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 256, static_cast<size_t>(nc) * sizeof(float), s>>>(
+        po, pml, qfull, out, pos0, nc, n_head);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Tree verification over a Limbus cache: as attention_limbus, but the rows carry per-row KV positions and an
+// explicit window-relative attention mask (rows_pos / attn_mask) instead of the implicit pos = *pos0 + t causal
+// window, and the combine is the tree variant. The sealed interior and the sink / ring edge planes are scored
+// exactly as in the linear path; only the mask differs.
+bool attention_limbus_tree(const float* q, const uint8_t* kq, const uint16_t* ks, const uint16_t* km, const uint8_t* vq,
+                          const uint16_t* vs, const uint16_t* vm, const __half* sk, const __half* sv, const float* qfull, float* out,
+                          float* scratch, const int32_t* rows_pos, const uint64_t* attn_mask, int T, int n_ctx, int n_head, int n_head_kv,
+                          int hd, float scale, cudaStream_t s, const int* pt, const int* seal_w) {
+    const int grp = n_head / n_head_kv;
+    if (hd != kHD || n_head_kv <= 0 || n_head % n_head_kv != 0 || grp > 8 || T < 1 || T > kMaxTreeNodes) return false;
+    const int epitch = (kSealSinkTokens + kSealRingTokens + 63) / 64 * 64;
+    const int nc = (n_ctx + kCH - 1) / kCH;
+    float* po = scratch;
+    float* pml = scratch + static_cast<size_t>(T) * n_head * nc * hd;
+    const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(nc));
+    attn_part_limbus_kernel<8, 8, true><<<grid, 256, 0, s>>>(q, kq, ks, km, vq, vs, vm, po, pml, nullptr, nc, pt, scale, n_head, n_head_kv,
+                                                            sk, sv, epitch, hd, n_ctx, rows_pos, attn_mask, seal_w);
+    attn_combine_tree_kernel<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 256, static_cast<size_t>(nc) * sizeof(float), s>>>(
+        po, pml, qfull, out, rows_pos, nc, n_head);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Limbus window expander: decode a cache window [k0, k0 + n_rows) into contiguous f16 K/V windows for the
+// windowed prefill attention. Sink (pos < kSealSinkTokens) and ring (pos >= wm) positions are read as exact
+// BF16 from the edge planes; sealed positions go through the 4-bit codec (mean + (code - 8) * scale), the
+// same region logic and addressing as attn_part_limbus_kernel and exactly the layout seal_encode_blocks
+// writes. The cache is contiguous (no page table): the codec planes and the edge planes are indexed by
+// absolute position. K window [row][kv head][hd]; V transposed [kv head][hd][wp], wp the window pitch.
+__global__ void kv_expand_limbus_kernel(const uint8_t* kq, const uint16_t* ks, const uint16_t* km, const uint8_t* vq,
+                                        const uint16_t* vs, const uint16_t* vm, const __half* sk, const __half* sv, __half* kw,
+                                        __half* vw, int k0, int valid_end, int wm, int n_ctx, int epitch, int n_head_kv,
+                                        int hd, int wp, const int* pt) {
+    const int d = threadIdx.x, kh = blockIdx.y, p0 = blockIdx.x * 32;
+    const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
+    __half h[32];
+#pragma unroll
+    for (int p = 0; p < 32; ++p) {
+        const int pos = k0 + p0 + p;
+        float kv = 0.f, vv = 0.f;
+        if (pos < valid_end) {
+            const bool in_sink = pos < kSealSinkTokens;
+            const bool in_ring = !in_sink && pos >= wm;
+            if (in_sink || in_ring) {
+                const int edge = in_sink ? pos : kSealSinkTokens + ((pos - (n_ctx - kSealRingTokens)) & (kSealRingTokens - 1));
+                kv = __half2float(sk[static_cast<int64_t>(edge) * kvw + static_cast<int64_t>(kh) * hd + d]);
+                vv = __half2float(sv[static_cast<int64_t>(kh) * hd * epitch + static_cast<int64_t>(d) * epitch + edge]);
+            } else {
+                const int b = (pos - kSealSinkTokens) / kSealBlockTokens;
+                const int p_in = (pos - kSealSinkTokens) % kSealBlockTokens;
+                const uint64_t coff = dseal_codes_offset(pt, n_head_kv, hd, kh, b);
+                const uint64_t moff = dseal_means_offset(pt, n_head_kv, hd, kh, b);
+                const uint16_t ksc = ks[dseal_scale_offset(pt, n_head_kv, kh, b)];
+                const uint8_t kb = kq[coff + static_cast<uint64_t>(p_in) * (hd / 2) + (d >> 1)];
+                const int kc = (d & 1) ? (kb >> 4) : (kb & 15);
+                kv = seal_bf16_bits_to_float(km[moff + d]) + (static_cast<float>(kc) - 8.f) * seal_bf16_bits_to_float(ksc);
+                const uint16_t vsc = vs[dseal_scale_offset(pt, n_head_kv, kh, b)];
+                const uint8_t vb = vq[coff + static_cast<uint64_t>(p_in) * (hd / 2) + (d >> 1)];
+                const int vc = (d & 1) ? (vb >> 4) : (vb & 15);
+                vv = seal_bf16_bits_to_float(vm[moff + d]) + (static_cast<float>(vc) - 8.f) * seal_bf16_bits_to_float(vsc);
+            }
+        }
+        kw[(static_cast<int64_t>(p0 + p) * n_head_kv + kh) * hd + d] = __float2half_rn(kv);
+        h[p] = __float2half_rn(vv);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(vw + (static_cast<int64_t>(kh) * hd + d) * wp + p0);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[i] = *reinterpret_cast<const uint4*>(h + 8 * i);
+}
+
+void kv_expand_limbus(const uint8_t* kq, const uint16_t* ks, const uint16_t* km, const uint8_t* vq, const uint16_t* vs,
+                      const uint16_t* vm, const __half* sk, const __half* sv, __half* kw, __half* vw, int k0, int n_rows,
+                      int valid_end, int wm, int n_ctx, int n_head_kv, int hd, int wp, const int* pt, cudaStream_t s) {
+    const int epitch = (kSealSinkTokens + kSealRingTokens + 63) / 64 * 64;
+    kv_expand_limbus_kernel<<<dim3(static_cast<unsigned>(n_rows / 32), static_cast<unsigned>(n_head_kv)), 256, 0, s>>>(
+        kq, ks, km, vq, vs, vm, sk, sv, kw, vw, k0, valid_end, wm, n_ctx, epitch, n_head_kv, hd, wp, pt);
+}
+
+// Re-stage the exact BF16 of positions [lo, hi) (a block boundary range inside the sealed interior) from the
+// paged Limbus codec into a slot's BF16 edge planes. Used when a prefix is cut or adopted and the watermark
+// rolls back: those positions stop being sealed, so the attention path reads them as edges again and their
+// values have to come back from the codes. The edge row is the same fixed congruence attn_prep_limbus writes
+// and attn_part_limbus_kernel reads, so a re-staged value is found under any later watermark.
+__global__ void seal_restage_edges_kernel(const uint8_t* __restrict__ kq, const uint16_t* __restrict__ ks,
+                                          const uint16_t* __restrict__ km, const uint8_t* __restrict__ vq,
+                                          const uint16_t* __restrict__ vs, const uint16_t* __restrict__ vm, __half* lek,
+                                          __half* lev, const int* pt, int n_ctx, int n_head_kv, int hd, int epitch, int lo,
+                                          int hi) {
+    const int kh = blockIdx.x, d = threadIdx.x;
+    if (kh >= n_head_kv || d >= hd) return;
+    const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
+    for (int p = lo; p < hi; ++p) {
+        const int b = (p - kSealSinkTokens) / kSealBlockTokens;
+        const int p_in = (p - kSealSinkTokens) % kSealBlockTokens;
+        const uint64_t coff = dseal_codes_offset(pt, n_head_kv, hd, kh, b);
+        const uint64_t moff = dseal_means_offset(pt, n_head_kv, hd, kh, b);
+        const float ksc = seal_bf16_bits_to_float(ks[dseal_scale_offset(pt, n_head_kv, kh, b)]);
+        const float vsc = seal_bf16_bits_to_float(vs[dseal_scale_offset(pt, n_head_kv, kh, b)]);
+        const uint8_t kb = kq[coff + static_cast<uint64_t>(p_in) * (hd / 2) + (d >> 1)];
+        const int kc = (d & 1) ? (kb >> 4) : (kb & 15);
+        const uint8_t vb = vq[coff + static_cast<uint64_t>(p_in) * (hd / 2) + (d >> 1)];
+        const int vc = (d & 1) ? (vb >> 4) : (vb & 15);
+        const int edge = p < kSealSinkTokens
+                             ? p
+                             : kSealSinkTokens + ((p - (n_ctx - kSealRingTokens)) & (kSealRingTokens - 1));
+        lek[static_cast<int64_t>(edge) * kvw + static_cast<int64_t>(kh) * hd + d] =
+            __float2half_rn(seal_bf16_bits_to_float(km[moff + d]) + (static_cast<float>(kc) - 8.f) * ksc);
+        lev[static_cast<int64_t>(kh) * hd * epitch + static_cast<int64_t>(d) * epitch + edge] =
+            __float2half_rn(seal_bf16_bits_to_float(vm[moff + d]) + (static_cast<float>(vc) - 8.f) * vsc);
+    }
+}
+
+bool seal_restage_edges(const uint8_t* kq, const uint16_t* ks, const uint16_t* km, const uint8_t* vq, const uint16_t* vs,
+                        const uint16_t* vm, __half* lek, __half* lev, const int* pt, int n_ctx, int n_head_kv,
+                        int hd, int lo, int hi, cudaStream_t s) {
+    if (kq == nullptr || ks == nullptr || km == nullptr || vq == nullptr || vs == nullptr || vm == nullptr || lek == nullptr ||
+        lev == nullptr)
+        return false;
+    if (lo % kSealBlk != 0 || lo < kSealSinkTokens || hi < lo || hi > n_ctx) return false;
+    if (hi == lo) return true;
+    const int epitch = (kSealSinkTokens + kSealRingTokens + 63) / 64 * 64;
+    seal_restage_edges_kernel<<<dim3(static_cast<unsigned>(n_head_kv)), static_cast<unsigned>(hd), 0, s>>>(
+        kq, ks, km, vq, vs, vm, lek, lev, pt, n_ctx, n_head_kv, hd, epitch, lo, hi);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// edges -> staging rings (the inverse of seal_restage_edges' pages -> edges). The sealing encoder reads
+// whole blocks from the per-layer staging ring at (pos & (kSealStagePositions-1)); after a share or a
+// cut, the positions below the slot's write head were never staged by it, so those rows must be
+// rebuilt from the edge planes before the watermark's blocks re-encode.
+__global__ void seal_restage_stage_kernel(const __half* __restrict__ lek, const __half* __restrict__ lev,
+                                          float* __restrict__ kstage, float* __restrict__ vstage, int n_ctx,
+                                          int n_head_kv, int hd, int epitch, int lo, int hi) {
+    const int kh = blockIdx.x, d = threadIdx.x;
+    if (kh >= n_head_kv || d >= hd) return;
+    const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
+    for (int p = lo; p < hi; ++p) {
+        const int edge = p < kSealSinkTokens
+                             ? p
+                             : kSealSinkTokens + ((p - (n_ctx - kSealRingTokens)) & (kSealRingTokens - 1));
+        const int64_t row =
+            static_cast<int64_t>(p & (kSealStagePositions - 1)) * kvw + static_cast<int64_t>(kh) * hd + d;
+        kstage[row] = __half2float(lek[static_cast<int64_t>(edge) * kvw + static_cast<int64_t>(kh) * hd + d]);
+        vstage[row] = __half2float(lev[static_cast<int64_t>(kh) * hd * epitch + static_cast<int64_t>(d) * epitch + edge]);
+    }
+}
+
+bool seal_restage_stage(const __half* lek, const __half* lev, float* kstage, float* vstage, int n_ctx,
+                        int n_head_kv, int hd, int lo, int hi, cudaStream_t s) {
+    if (lek == nullptr || lev == nullptr || kstage == nullptr || vstage == nullptr) return false;
+    if (lo < 0 || hi < lo || hi > n_ctx) return false;
+    if (hi == lo) return true;
+    const int epitch = (kSealSinkTokens + kSealRingTokens + 63) / 64 * 64;
+    seal_restage_stage_kernel<<<dim3(static_cast<unsigned>(n_head_kv)), static_cast<unsigned>(hd), 0, s>>>(
+        lek, lev, kstage, vstage, n_ctx, n_head_kv, hd, epitch, lo, hi);
     return cudaGetLastError() == cudaSuccess;
 }
 

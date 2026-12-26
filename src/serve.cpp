@@ -2,6 +2,7 @@
 // src/serve.cpp — the OpenAI-compatible service (see include/limbo/serve.hpp).
 #include "limbo/serve.hpp"
 #include "limbo/hf.hpp"
+#include "limbo/profile.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -12,15 +13,20 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <system_error>
 #include <cstring>
 #include <strings.h>
 #include <ctime>
 #include <deque>
+#include <filesystem>
+#include <memory>
+#include <unistd.h>
 #include <optional>
 #include <random>
 #include <thread>
 
 #include "limbo/gguf.hpp"
+#include "limbo/suffix.hpp"
 #include "limbo/vision.hpp"
 #include "limbo/vlog.hpp"
 #include "limbo/vocab.hpp"
@@ -33,6 +39,194 @@ namespace {
 
 double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// The repo root, found from this executable's own path: the server lives at <root>/build/bin/tools/,
+// so the root is three levels up. Empty when the path cannot be resolved (a relocated binary), which
+// makes the introlevel path degrade to the safe-defaults settle instead of guessing.
+std::string repo_root() {
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return {};
+    buf[n] = '\0';
+    std::filesystem::path p(buf);
+    // <root>/build/bin/tools/<exe> -> the exe's dir is <root>/build/bin/tools, so up 4 = <root>
+    for (int i = 0; i < 4 && p.has_parent_path(); ++i) p = p.parent_path();
+    return p.string();
+}
+
+// POSIX single-quote escaping for shell commands.
+std::string shell_quote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+// Run the fitting sweep (bench/specbench/specbench.py) in managed mode against the resolved model and
+// install the winner as a settled profile (--full-sweep --emit-profile --install-profile). Returns true
+// when the sweep ran to completion (the caller then reloads whatever it installed). Every failure (no
+// python3, no specbench, no gguf_info, GPU busy, a sweep that produced no correct winner) returns false
+// so the caller settles safe defaults instead — the introlevel path must never be the reason a boot
+// fails. A skip is never silent: the operator (or the next boot) must be able to see WHY the sweep did
+// not run, or a missing piece rots unseen (gguf_info did exactly that until 2026-12-25).
+bool introlevel_settle(const std::string& root, const std::string& model, const std::string& prog,
+                       const std::string& corpus) {
+    if (root.empty()) {
+        std::fprintf(stderr, "%s: cannot locate the repo root from the executable (a relocated binary?); skipping the fitting sweep\n", prog.c_str());
+        return false;
+    }
+    const std::filesystem::path specbench = std::filesystem::path(root) / "bench" / "specbench" / "specbench.py";
+    const std::filesystem::path gguf_info = std::filesystem::path(root) / "build" / "bin" / "tools" / "gguf_info";
+    if (!std::filesystem::exists(specbench)) {
+        std::fprintf(stderr, "%s: the fitting sweep needs %s, which is missing; skipping it\n", prog.c_str(), specbench.c_str());
+        return false;
+    }
+    if (!std::filesystem::exists(gguf_info)) {
+        std::fprintf(stderr, "%s: the fitting sweep needs build/bin/tools/gguf_info (make tools), which is missing; skipping it\n", prog.c_str());
+        return false;
+    }
+    if (model.empty() || !model.ends_with(".gguf")) {
+        // specbench keys the profile off the GGUF; without the file there is nothing to measure against.
+        std::fprintf(stderr, "%s: the fitting sweep keys the profile off the model file, and this boot resolved no .gguf; skipping it\n", prog.c_str());
+        return false;
+    }
+    // A free port for the sweep's server (the serve itself is not up yet, so 8090 is free in practice;
+    // specbench kills a stale listener on the port before it boots).
+    std::string cmd = "python3 " + shell_quote(specbench.string()) +
+        " --launch --model " + shell_quote(model) +
+        " --server " + shell_quote((std::filesystem::path(root) / "build" / "bin" / "tools" / prog).string()) +
+        " --full-sweep --emit-profile --install-profile --profile tools --port 8090";
+    // A corpus found (or formed) beside the model is measured with, not after: specbench then sweeps the
+    // wide tape's horizon too, and the winner's profile records the corpus it was measured with.
+    if (!corpus.empty()) cmd += " --corpus " + shell_quote(corpus);
+    std::printf("%s: no profile matched — running the introlevel fitting sweep (this measures the card; it may take a few minutes) ...\n", prog.c_str());
+    std::fflush(stdout);
+    const int rc = std::system(cmd.c_str());
+    if (rc != 0) {
+        std::fprintf(stderr, "%s: the fitting sweep failed (exit %d); settling safe defaults instead\n", prog.c_str(), rc);
+        return false;
+    }
+    return true;
+}
+
+// ---- first-install corpus provisioning ----------------------------------------
+// The wide speculation tape needs a token corpus. A flagless `limbo -hf <model>` owes the operator a
+// decision, not a flag list: 1. a corpus beside the resolved model file — load it; 2. source text beside
+// the model (LIMBO_CORPUS_SRC, or a *-corpus-src* entry next to the model) — form one there and now with
+// the model's own tokenizer; 3. neither — say it once and boot without the tape. Provisioning never fails
+// a boot: it decides, then flies. The corpus lives beside the LLM file and nowhere else: no hardcoded
+// model directory, no search path — the resolved file's directory is the one and only home.
+
+// The corpus belongs to this model iff it is fully valid AND provably built for its tokenizer: a v2
+// corpus must carry the model's fingerprint exactly; a v1 corpus predates fingerprints and is held to
+// the range check alone (every token id legal for this model's vocab). Sets *why to the reason it does
+// not belong, for the log. This is the one gate every path passes — discovery, formation, flag, profile.
+bool corpus_matches(const std::string& path, uint64_t fp, int64_t n_vocab, std::string* why,
+                    int* out_version = nullptr) {
+    std::string cerr;
+    std::unique_ptr<limbo::suffix::Corpus> cor(limbo::suffix::Corpus::open(path, &cerr));
+    if (!cor) { *why = cerr; return false; }
+    if (cor->meta().version >= 2) {
+        if (fp == 0) { *why = path + ": the model's tokenizer could not be read, so a v2 corpus cannot be verified"; return false; }
+        if (cor->meta().tok_fp != fp) { *why = path + ": built for a different tokenizer"; return false; }
+    }
+    std::string rerr;
+    if (!cor->in_vocab(n_vocab, &rerr)) { *why = rerr; return false; }
+    if (out_version) *out_version = (int)cor->meta().version;
+    return true;
+}
+
+// 1. Discovery: any corpus file beside the resolved model whose name says corpus and which provably
+// belongs to this model (corpus_matches). Within the directory the scan is lexicographic, so the choice
+// is deterministic. A candidate that does not belong is skipped with one line — never silently.
+std::string corpus_find(const std::string& model_path, uint64_t fp, int64_t n_vocab, const std::string& prog) {
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::path(model_path).parent_path();
+    if (dir.empty() || !std::filesystem::is_directory(dir, ec)) return {};
+    std::vector<std::filesystem::path> cands;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        if (!e.is_regular_file()) continue;
+        std::string low = e.path().filename().string();
+        for (auto& c : low) c = (char)std::tolower((unsigned char)c);
+        if (low.ends_with(".bin") && low.find("corpus") != std::string::npos) cands.push_back(e.path());
+    }
+    std::sort(cands.begin(), cands.end());
+    for (const auto& c : cands) {
+        std::string why;
+        if (corpus_matches(c.string(), fp, n_vocab, &why)) return c.string();
+        std::fprintf(stderr, "%s: the corpus %s is not this model's (%s); not using it\n",
+                     prog.c_str(), c.string().c_str(), why.c_str());
+    }
+    return {};
+}
+
+// 2. Formation: build the model's corpus from source text, beside the model, now. The output name follows
+// the same rule discovery uses, so the next boot finds it without any recipe: create once, load forever.
+std::string corpus_form(const std::string& root, const std::string& model_path, const std::string& prog,
+                        uint64_t fp, int64_t n_vocab) {
+    if (root.empty()) {
+        std::fprintf(stderr, "%s: no corpus and no repo root to locate the corpus builder; wide speculation off\n",
+                     prog.c_str());
+        return {};
+    }
+    const std::filesystem::path builder = std::filesystem::path(root) / "build" / "bin" / "tools" / "limbo_suffix_build";
+    if (!std::filesystem::exists(builder)) {
+        std::fprintf(stderr, "%s: no corpus beside the model; forming one needs build/bin/tools/limbo_suffix_build (make tools) — wide speculation off\n",
+                     prog.c_str());
+        return {};
+    }
+    if (!model_path.ends_with(".gguf")) return {};  // the builder tokenizes with the model's own tokenizer
+    const std::filesystem::path dir = std::filesystem::path(model_path).parent_path();
+    if (dir.empty()) return {};
+    // Idempotent: the sweep's probes provision too (they run the same boot path), so the corpus may
+    // already exist by the time the serve gets here. There and provably this model's? Use it, do not rebuild.
+    const std::string out = (dir / (std::filesystem::path(model_path).stem().string() + "-limbo-corpus.bin")).string();
+    if (std::filesystem::exists(out)) {
+        std::string why;
+        if (corpus_matches(out, fp, n_vocab, &why)) {
+            std::fprintf(stderr, "%s: corpus already beside the model: %s (wide speculation on)\n",
+                         prog.c_str(), out.c_str());
+            return out;
+        }
+        std::fprintf(stderr, "%s: the corpus %s beside the model is not this model's (%s); rebuilding it\n",
+                     prog.c_str(), out.c_str(), why.c_str());
+    }
+    // Source text: an explicit override wins; else anything beside the model that names itself the source.
+    std::string src;
+    std::error_code ec;
+    if (const char* e = std::getenv("LIMBO_CORPUS_SRC"); e && *e) src = e;
+    if (src.empty()) {
+        std::vector<std::filesystem::path> cands;
+        for (const auto& x : std::filesystem::directory_iterator(dir, ec)) {
+            std::string low = x.path().filename().string();
+            for (auto& c : low) c = (char)std::tolower((unsigned char)c);
+            if (low.find("corpus-src") != std::string::npos) cands.push_back(x.path());
+        }
+        std::sort(cands.begin(), cands.end());
+        if (!cands.empty()) src = cands.front().string();
+    }
+    if (src.empty()) {
+        std::fprintf(stderr, "%s: no corpus beside the model and no source text for one (set LIMBO_CORPUS_SRC, or put a *-corpus-src* file or dir beside the model); wide speculation off\n",
+                     prog.c_str());
+        return {};
+    }
+    const std::string cmd = shell_quote(builder.string()) + " --model " + shell_quote(model_path) +
+        " --depth 16 --out " + shell_quote(out) + " " + shell_quote(src);
+    std::printf("%s: Please stand by while forming the corpus %s from %s (depth 16) ...\n",
+                prog.c_str(), out.c_str(), src.c_str());
+    std::fflush(stdout);
+    const int rc = std::system(cmd.c_str());
+    if (rc != 0) {
+        std::fprintf(stderr, "%s: the corpus build failed (exit %d); wide speculation off\n", prog.c_str(), rc);
+        return {};
+    }
+    std::printf("%s: corpus formed. Fasten your seatbelts — dream on!\n", prog.c_str());
+    std::fflush(stdout);
+    return out;
 }
 
 uint64_t splitmix(uint64_t& x) {
@@ -432,24 +626,31 @@ Service::Service(Backend& backend, const tok::Tokenizer& tok, const chat::Render
     // placeholder is in the vocabulary -- otherwise every media part is stripped with an honest marker.
     if (!cfg_.mmproj.empty()) {
         std::string verr;
-        pj_ = vision::Projector::open(cfg_.mmproj, &verr);
-        if (!pj_) {
+        // The tower (LSP-23) owns the Projector and the encode seam; the activation budget is the worst case the
+        // configured image-token cap can produce (cap tokens x n_embd floats, plus the patch-embed scratch behind
+        // it -- the tower clamps what it reports to this).
+        vtower_ = VisionTower::open(cfg_.mmproj,
+                                    uint64_t(std::max(8, cfg_.vision_max_tokens)) * uint64_t(std::max(1, be_.n_embd())) * 4u,
+                                    &verr);
+        if (!vtower_) {
             std::fprintf(stderr, "serve: --mmproj %s did not open: %s -- image parts will be stripped\n", cfg_.mmproj.c_str(),
                          verr.c_str());
-        } else if (be_.n_embd() > 0 && pj_->hp().out_dim != be_.n_embd()) {
+        } else if (be_.n_embd() > 0 && vtower_->projector().hp().out_dim != be_.n_embd()) {
             // The rows below stride the projection by the model's width: a projector that ends in another width
             // cannot feed them. Refuse it here, with the two numbers, instead of per request.
             std::fprintf(stderr, "serve: --mmproj %s projects to %d floats a token, the model wants %d -- image parts will be stripped\n",
-                         cfg_.mmproj.c_str(), pj_->hp().out_dim, be_.n_embd());
-            pj_.reset();
+                         cfg_.mmproj.c_str(), vtower_->projector().hp().out_dim, be_.n_embd());
+            vtower_.reset();
         } else {
-            vstore_ = std::make_unique<vision::Store>(pj_->hp(), vision::Limits{});
+            vtower_->set_threads(cfg_.vision_threads > 0 ? cfg_.vision_threads
+                                                         : std::max(1u, std::thread::hardware_concurrency()));
+            vstore_ = std::make_unique<vision::Store>(vtower_->projector().hp(), vision::Limits{});
             vstore_->set_max_tokens(std::max(8, cfg_.vision_max_tokens));
             image_pad_id_ = v.id("<|image_pad|>");
             vision_ready_ = be_.supports_image_rows() && image_pad_id_ >= 0;
             vline("vision",
                   vlog::fmt("%s: projector open (%.0f MiB), cap %d image tokens, placeholder id %d -- %s", cfg_.mmproj.c_str(),
-                            double(pj_->weight_bytes()) / 1048576.0, cfg_.vision_max_tokens, image_pad_id_,
+                            double(vtower_->projector().weight_bytes()) / 1048576.0, cfg_.vision_max_tokens, image_pad_id_,
                             vision_ready_ ? "image parts are kept" : "backend has no rows recipe or the template lacks <|image_pad|>: parts are stripped"));
         }
     }
@@ -1261,7 +1462,6 @@ bool Service::expand_images(const jinja::Value& messages, Prompt* out, std::stri
         return false;
     }
     const int e = be_.n_embd();
-    const int threads = cfg_.vision_threads > 0 ? cfg_.vision_threads : std::max(1u, std::thread::hardware_concurrency());
     struct Img {
         std::shared_ptr<const std::vector<float>> embd;
         std::vector<int32_t> ids;
@@ -1278,7 +1478,7 @@ bool Service::expand_images(const jinja::Value& messages, Prompt* out, std::stri
         auto emb = vstore_->embeddings(prep->key);
         if (!emb) {
             std::vector<float> e_out;
-            if (!vision::encode_ref(*pj_, *prep, threads, &e_out, &perr)) {
+            if (!vtower_->process_prepared(prep, &e_out, &perr)) {
                 *err = "image " + std::to_string(k) + ": the projector failed: " + perr;
                 return false;
             }
@@ -2425,7 +2625,7 @@ void usage(const MainSpec& spec) {
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
                  "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap N (0: automatic)] [--preserve-thinking on|off]\n"
                  "                   [--slots auto|N (requests served side by side, as many as fit up to 8; aliases --parallel -np --sessions)] [--vram-reserve-mib 256]%s\n",
-                 spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4] [--kv-resident N (Q8 VRAM positions; 0: all)] [--prefill-planes 2] [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K] [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)] [--max-ctx N (the context cap the geometry check allows; default 262144)]" : "");
+                 spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4|limbus] [--kv-resident N (Q8 VRAM positions; 0: all)] [--prefill-planes 2] [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K] [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)] [--max-ctx N (the context cap the geometry check allows; default 262144)] [--suffix-corpus FILE (the read-only token corpus for speculation; limbo_suffix_build)] [--wide-horizon N (the wide suffix cycle's initial horizon in tokens, 8..127; default 16)] [--ext-gate RATE (the tail-extension rate gate; default 1.015; negative: off)] [--ext-max N (the longest suffix tail, 0..4; default 4)] [--bypass-min N (the in-tape match that overrides the price model, 0..64; default 7, 8: off)]" : "");
 }
 
 }  // namespace
@@ -2455,6 +2655,8 @@ std::pair<std::string, std::string> zoo_drafter_plan(std::string_view arch, std:
 int run_main(int argc, char** argv, const MainSpec& spec) {
     MainOptions o;
     bool have_model = false, checkpoints_set = false, slots_set = false, spec_set = false, draft_quant_set = false;
+    // The MainOptions fields an explicit --flag set: the settled profile never overrides these (the flag won).
+    std::set<std::string> set_fields;
     std::optional<double> temperature, top_k, top_p, min_p, presence_penalty;  // flags: they beat the model file
     for (int i = 1; i < argc; ++i) {
         auto is = [&](const char* a) { return std::strcmp(argv[i], a) == 0; };
@@ -2470,42 +2672,50 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
             have_model = true;
         } else if (is("--host") && (v = val())) o.host = v;
         else if (is("--port") && (v = val())) o.port = std::atoi(v);
-        else if (is("--ctx") && (v = val())) o.ctx = std::string(v) == "max" ? 0 : std::string(v) == "auto" ? -1 : std::max(1, std::atoi(v));
+        else if (is("--ctx") && (v = val())) { o.ctx = std::string(v) == "max" ? 0 : std::string(v) == "auto" ? -1 : std::max(1, std::atoi(v)); set_fields.insert("ctx"); }
         else if ((is("-t") || is("--threads")) && (v = val())) o.threads = std::atoi(v);
         else if (is("--model-name") && (v = val())) o.name = v;
-        else if (is("--max-tokens") && (v = val())) o.cfg.default_max_tokens = std::atoi(v);
+        else if (is("--max-tokens") && (v = val())) { o.cfg.default_max_tokens = std::atoi(v); set_fields.insert("cfg.default_max_tokens"); }
         else if (is("--temperature") && (v = val())) temperature = std::atof(v);
         else if (is("--top-k") && (v = val())) top_k = std::atoi(v);
         else if (is("--top-p") && (v = val())) top_p = std::atof(v);
         else if (is("--min-p") && (v = val())) min_p = std::atof(v);
         else if (is("--presence-penalty") && (v = val())) presence_penalty = std::clamp(std::atof(v), -2.0, 2.0);
-        else if (spec.gpu && is("--min-free-gb") && (v = val())) o.min_free_gb = std::atof(v);
-        else if (spec.gpu && is("--kv") && (v = val())) o.kv = v;
-        else if (spec.gpu && is("--kv-resident") && (v = val())) o.kv_resident = std::atoi(v);
-        else if (spec.gpu && is("--max-ctx") && (v = val())) o.max_ctx = std::atoi(v);  // 0: use LIMBO_MAX_CTX / the 262144 default
-        else if (spec.gpu && is("--prefill-planes") && (v = val())) o.prefill_planes = std::atoi(v);
-        else if (spec.gpu && is("--spec") && (v = val())) { o.spec = v; spec_set = true; }
-        else if (spec.gpu && is("--ngram-n") && (v = val())) o.ngram_n = std::atoi(v);
-        else if (spec.gpu && is("--ngram-max") && (v = val())) o.ngram_max = std::atoi(v);
-        else if (is("--preserve-thinking") && (v = val())) o.cfg.preserve_thinking = std::string(v) != "off";
+        else if (spec.gpu && is("--min-free-gb") && (v = val())) { o.min_free_gb = std::atof(v); set_fields.insert("min_free_gb"); }
+        else if (spec.gpu && is("--kv") && (v = val())) { o.kv = std::string(v) == "seal4" ? "limbus" : v; set_fields.insert("kv"); }  // "seal4" is the deprecated alias for "limbus"; canonicalize at the door
+        else if (spec.gpu && is("--kv-resident") && (v = val())) { o.kv_resident = std::atoi(v); set_fields.insert("kv_resident"); }
+        else if (spec.gpu && is("--max-ctx") && (v = val())) { o.max_ctx = std::atoi(v); set_fields.insert("max_ctx"); }  // 0: use LIMBO_MAX_CTX / the 262144 default
+        else if (spec.gpu && is("--prefill-planes") && (v = val())) { o.prefill_planes = std::atoi(v); set_fields.insert("prefill_planes"); }
+        else if (spec.gpu && is("--spec") && (v = val())) { o.spec = v; spec_set = true; set_fields.insert("spec"); }
+        else if (spec.gpu && is("--ngram-n") && (v = val())) { o.ngram_n = std::atoi(v); set_fields.insert("ngram_n"); }
+        else if (spec.gpu && is("--ngram-max") && (v = val())) { o.ngram_max = std::atoi(v); set_fields.insert("ngram_max"); }
+        else if (spec.gpu && is("--suffix-corpus") && (v = val())) { o.suffix_corpus = v; set_fields.insert("suffix_corpus"); }
+        else if (spec.gpu && is("--wide-horizon") && (v = val())) { o.wide_horizon = std::atoi(v); set_fields.insert("wide_horizon"); }
+        else if (spec.gpu && is("--ext-gate") && (v = val())) { o.ext_gate = std::atof(v); set_fields.insert("ext_gate"); }
+        else if (spec.gpu && is("--ext-max") && (v = val())) { o.ext_max = std::atoi(v); set_fields.insert("ext_max"); }
+        else if (spec.gpu && is("--bypass-min") && (v = val())) { o.bypass_min = std::atoi(v); set_fields.insert("bypass_min"); }
+        else if (is("--preserve-thinking") && (v = val())) { o.cfg.preserve_thinking = std::string(v) != "off"; set_fields.insert("cfg.preserve_thinking"); }
 
         else if (spec.gpu && (is("--draft-model") || is("--dflash")) && (v = val())) {
             o.no_draft = std::string(v) == "none";
             o.draft_model = o.no_draft ? std::string() : std::string(v);
+            set_fields.insert("draft_model");
         }
-        else if (spec.gpu && is("--draft-quant") && (v = val())) { o.draft_quant = v; draft_quant_set = true; }
-        else if (spec.gpu && is("--draft-vocab") && (v = val())) o.draft_vocab = std::atoi(v);
-        else if (spec.gpu && is("--draft-k") && (v = val())) o.draft_k = std::atoi(v);
-        else if (spec.gpu && is("--loopcd-omega") && (v = val())) o.loopcd_omega = std::atof(v);
-        else if (spec.gpu && is("--loopcd-ref-iter") && (v = val())) o.loopcd_ref_iter = std::atoi(v);
-        else if (is("--checkpoints") && (v = val())) o.cfg.checkpoints = std::atoi(v), checkpoints_set = true;
-        else if (is("--checkpoint-gap") && (v = val())) o.cfg.checkpoint_gap = std::atoi(v);
-        else if ((is("--slots") || is("--sessions") || is("--parallel") || is("-np")) && (v = val()))
-            o.cfg.slots = std::string(v) == "auto" ? kAutoSlots : std::atoi(v), slots_set = true;
-        else if (is("--vram-reserve-mib") && (v = val())) o.cfg.vram_reserve_mib = std::atoi(v);
-        else if (is("--mmproj") && (v = val())) o.cfg.mmproj = v;
-        else if (is("--vision-max-tokens") && (v = val())) o.cfg.vision_max_tokens = std::atoi(v);
-        else if (is("--vision-threads") && (v = val())) o.cfg.vision_threads = std::atoi(v);
+        else if (spec.gpu && is("--draft-quant") && (v = val())) { o.draft_quant = v; draft_quant_set = true; set_fields.insert("draft_quant"); }
+        else if (spec.gpu && is("--draft-vocab") && (v = val())) { o.draft_vocab = std::atoi(v); set_fields.insert("draft_vocab"); }
+        else if (spec.gpu && is("--draft-k") && (v = val())) { o.draft_k = std::atoi(v); set_fields.insert("draft_k"); }
+        else if (spec.gpu && is("--loopcd-omega") && (v = val())) { o.loopcd_omega = std::atof(v); set_fields.insert("loopcd_omega"); }
+        else if (spec.gpu && is("--loopcd-ref-iter") && (v = val())) { o.loopcd_ref_iter = std::atoi(v); set_fields.insert("loopcd_ref_iter"); }
+        else if (is("--no-introlevel")) { o.no_introlevel = true; }
+        else if (is("--checkpoints") && (v = val())) { o.cfg.checkpoints = std::atoi(v); checkpoints_set = true; set_fields.insert("cfg.checkpoints"); }
+        else if (is("--checkpoint-gap") && (v = val())) { o.cfg.checkpoint_gap = std::atoi(v); set_fields.insert("cfg.checkpoint_gap"); }
+        else if ((is("--slots") || is("--sessions") || is("--parallel") || is("-np")) && (v = val())) {
+            o.cfg.slots = std::string(v) == "auto" ? kAutoSlots : std::atoi(v); slots_set = true; set_fields.insert("cfg.slots");
+        }
+        else if (is("--vram-reserve-mib") && (v = val())) { o.cfg.vram_reserve_mib = std::atoi(v); set_fields.insert("cfg.vram_reserve_mib"); }
+        else if (is("--mmproj") && (v = val())) { o.cfg.mmproj = v; set_fields.insert("cfg.mmproj"); }
+        else if (is("--vision-max-tokens") && (v = val())) { o.cfg.vision_max_tokens = std::atoi(v); set_fields.insert("cfg.vision_max_tokens"); }
+        else if (is("--vision-threads") && (v = val())) { o.cfg.vision_threads = std::atoi(v); set_fields.insert("cfg.vision_threads"); }
         else if (is("--api-key") && (v = val())) {
             if (!*v) {
                 std::fprintf(stderr, "%s: --api-key needs a non-empty key\n", spec.prog);
@@ -2540,7 +2750,14 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     }
     if (!have_model || o.ngram_n < 0 || o.ngram_n == 1 || o.ngram_n > 64 || o.ngram_max < 0 || o.ngram_max > 7 || (o.ctx > 0 && o.ctx < 16) || (o.ctx == 0 && !spec.gpu) || o.threads < 1 || o.port < 0 || o.port > 65535 || o.min_free_gb < 0 || (spec.gpu && (o.max_ctx < 0 || o.kv_resident < 0)) || o.cfg.checkpoints < 0 ||
         o.cfg.checkpoints > 4096 || o.cfg.checkpoint_gap < 0 || o.cfg.slots < 1 || o.cfg.slots > 64 || o.cfg.vram_reserve_mib < 0 || o.draft_k < 0 || o.draft_k > 7 || o.draft_vocab < 0 ||
-        (o.draft_quant != "q8" && o.draft_quant != "bf16" && o.draft_quant != "native" && o.draft_quant != "auto")) {
+        (o.draft_quant != "q8" && o.draft_quant != "bf16" && o.draft_quant != "native" && o.draft_quant != "auto") ||
+        (!o.suffix_corpus.empty() && !spec.gpu) ||
+        (spec.gpu && o.wide_horizon != 0 && (o.wide_horizon < 8 || o.wide_horizon > 127)) ||
+        // LSP-03: the portfolio's knobs. ext_max is 0..4 (negative: off); bypass_min is 0..64 (0 keeps the default 7,
+        // 8 disables the in-tape bypass); ext_gate is 0 (default), any value above it, or exactly -1 (off).
+        (spec.gpu && (o.ext_max < -1 || o.ext_max > 4)) ||
+        (spec.gpu && (o.bypass_min < 0 || o.bypass_min > 64)) ||
+        (spec.gpu && o.ext_gate != 0 && o.ext_gate != -1 && !(o.ext_gate > 0))) {
         usage(spec);
         return 2;
     }
@@ -2557,6 +2774,149 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     if (!gguf) {
         std::fprintf(stderr, "%s: %s\n", spec.prog, err.c_str());
         return 1;
+    }
+    // The model's tokenizer fingerprint: the identity every corpus must carry to belong to this model.
+    const auto* corpus_toks = gguf->get_str_array("tokenizer.ggml.tokens");
+    const uint64_t corpus_fp = corpus_toks ? limbo::suffix::tokenizer_fingerprint(*corpus_toks) : 0;
+    const int64_t corpus_n_vocab = corpus_toks ? int64_t(corpus_toks->size()) : 0;
+    // First-install corpus provisioning, part one: look beside the model for a corpus BEFORE the profile
+    // block, because the fitting sweep inside it measures with the corpus when there is one — that is
+    // what lets the sweep tune the wide tape's horizon instead of skipping it. Discovery decides nothing
+    // yet: a flag or the settled profile still wins; the decision is applied after the profile block.
+    std::string discovered_corpus;
+    if (spec.gpu && o.suffix_corpus.empty()) discovered_corpus = corpus_find(o.model, corpus_fp, corpus_n_vocab, spec.prog);
+    // The settled profile for what this model is (its architecture and geometry, the zoo's key): a
+    // fine-tune of a model the zoo/profiles know inherits the configuration settled for its base. An
+    // explicit --flag already in force wins over the profile (set_fields). `ctx = max` here is the
+    // autofit: the context the backend fitted to the card, resolved after the backend opens below.
+    {
+        const std::string arch(gguf->arch());
+        const int64_t n_embd = gguf->get_int(arch + ".embedding_length").value_or(0);
+        const auto* toks = gguf->get_str_array("tokenizer.ggml.tokens");
+        const int64_t n_vocab = toks ? int64_t(toks->size()) : 0;
+        std::string applied, perr;
+        if (load_profile(arch, n_embd, n_vocab, o, set_fields, &applied, &perr)) {
+            std::fprintf(stderr, "%s: profile %s applied (%s)\n", spec.prog, applied.c_str(),
+                         perr.empty() ? "settled config" : perr.c_str());
+        } else {
+            // No profile matched. --no-introlevel means this is a probe (specbench launches the server
+            // this way): run on the flags it was given, settle nothing, write nothing — a probe must
+            // never recurse into a sweep or leave a profile behind for the next probe to load.
+            if (o.no_introlevel) {
+                // nothing to settle: the caller (specbench) owns the configuration
+            } else if (spec.gpu && set_fields.empty() &&
+                introlevel_settle(repo_root(), o.model, spec.prog, discovered_corpus)) {
+                // The sweep installed a profile for this model: reload it so this boot uses the measured
+                // config instead of the safe defaults. An explicit flag still wins (set_fields is empty
+                // here, so the reload applies cleanly).
+                std::string applied2, perr2;
+                if (load_profile(arch, n_embd, n_vocab, o, set_fields, &applied2, &perr2)) {
+                    std::fprintf(stderr, "%s: introlevel settled a profile; applied %s (%s)\n", spec.prog,
+                                 applied2.c_str(), perr2.empty() ? "measured config" : perr2.c_str());
+                } else {
+                    std::fprintf(stderr, "%s: introlevel ran but its profile did not load (%s); continuing on auto defaults — the next boot will retry the sweep\n",
+                                 spec.prog, perr2.empty() ? "unknown" : perr2.c_str());
+                }
+            } else {
+                // No profile matched and the sweep could not run (no GPU, a flag was in force, or the
+                // sweep produced no winner). Do NOT settle safe defaults: that would block the sweep on
+                // subsequent boots. Boot with auto defaults; the next boot will retry the sweep.
+                std::fprintf(stderr, "%s: no profile matched %s and the fitting sweep could not run; continuing on auto defaults — the next boot will retry the sweep\n",
+                             spec.prog, arch.c_str());
+            }
+        }
+    }
+    // The profile may have set fields the flag validation above never saw (it ran before the model was
+    // open): re-check the ranges a profile can reach, so a bad profile fails here with a clear line
+    // instead of surfacing as a backend error.
+    if (o.ngram_n < 0 || o.ngram_n == 1 || o.ngram_n > 64 || o.ngram_max < 0 || o.ngram_max > 7 ||
+        (o.ctx > 0 && o.ctx < 16) || (o.ctx == 0 && !spec.gpu) ||
+        o.cfg.checkpoints < 0 || o.cfg.checkpoints > 4096 || o.cfg.slots < 1 || o.cfg.slots > 64 ||
+        o.cfg.vram_reserve_mib < 0 ||
+        (o.draft_quant != "q8" && o.draft_quant != "bf16" && o.draft_quant != "native" && o.draft_quant != "auto") ||
+        (!o.suffix_corpus.empty() && !spec.gpu) ||
+        (spec.gpu && o.wide_horizon != 0 && (o.wide_horizon < 8 || o.wide_horizon > 127)) ||
+        (spec.gpu && (o.ext_max < -1 || o.ext_max > 4)) ||
+        (spec.gpu && (o.bypass_min < 0 || o.bypass_min > 64)) ||
+        o.min_free_gb < 0 ||
+        (spec.gpu && o.max_ctx < 0) ||
+        (spec.gpu && (o.prefill_planes < 1 || o.prefill_planes > 3)) ||
+        (spec.gpu && (o.draft_k < 0 || o.draft_k > 7)) ||
+        (spec.gpu && o.draft_vocab < 0) ||
+        (spec.gpu && (o.loopcd_omega < 0.0f || o.loopcd_omega > kLoopcdOmegaMax)) ||
+        (spec.gpu && o.loopcd_ref_iter < 1) ||
+        o.cfg.checkpoint_gap < 0 ||
+        o.cfg.vision_max_tokens < 0 ||
+        o.cfg.vision_threads < 0 ||
+        o.cfg.default_max_tokens < 0 ||
+        (spec.gpu && o.ext_gate != 0 && o.ext_gate != -1 && !(o.ext_gate > 0))) {
+        std::fprintf(stderr, "%s: the profile set an out-of-range value\n", spec.prog);
+        return 2;
+    }
+    // The corpus the profile named is missing at boot: form it now, proactively, so the operator never has to
+    // run a build command by hand. The recipe (corpus_build) is a shell command; {model} and {corpus} are
+    // substituted with this boot's resolved model file and the corpus path, so one recipe serves every boot.
+    // While it forms the operator stands by; when it is done the flight starts. With no recipe there is nothing
+    // to form it from: drop the corpus and continue without the wide tape rather than fail on a missing file.
+    if (!o.suffix_corpus.empty() && !std::filesystem::exists(o.suffix_corpus)) {
+        if (o.corpus_build.empty()) {
+            std::fprintf(stderr, "%s: the corpus %s is missing and no corpus_build recipe is settled; "
+                                 "continuing without it (wide speculation off)\n",
+                         spec.prog, o.suffix_corpus.c_str());
+            o.suffix_corpus.clear();
+        } else {
+            std::string recipe = o.corpus_build;
+            auto subst = [&recipe](const char* ph, const std::string& with) {
+                size_t pos = 0;
+                const size_t n = std::strlen(ph);
+                while ((pos = recipe.find(ph, pos)) != std::string::npos) {
+                    recipe.replace(pos, n, with);
+                    pos += with.size();
+                }
+            };
+            subst("{model}", shell_quote(o.model));
+            subst("{corpus}", shell_quote(o.suffix_corpus));
+            std::printf("%s: Please stand by while forming the corpus %s ...\n", spec.prog,
+                        o.suffix_corpus.c_str());
+            std::fflush(stdout);
+            const int rc = std::system(recipe.c_str());
+            if (rc != 0) {
+                std::fprintf(stderr, "%s: the corpus build failed (exit %d); the recipe was:\n\t%s\n", spec.prog,
+                             rc, recipe.c_str());
+                return 1;
+            }
+            std::printf("%s: corpus formed. Fasten your seatbelts — dream on!\n", spec.prog);
+            std::fflush(stdout);
+        }
+    }
+    // First-install corpus provisioning, part two. The flags and the settled profile both named no corpus:
+    // use the one found beside the model, else form one from source text found beside it, else the wide
+    // tape stays off and one of the lines above already said why. Provisioning never fails a boot: it
+    // decides, then flies.
+    if (spec.gpu && o.suffix_corpus.empty()) {
+        if (!discovered_corpus.empty() && std::filesystem::exists(discovered_corpus)) {
+            o.suffix_corpus = discovered_corpus;
+            std::fprintf(stderr, "%s: corpus beside the model: %s (wide speculation on)\n",
+                         spec.prog, o.suffix_corpus.c_str());
+        } else if (const std::string formed = corpus_form(repo_root(), o.model, spec.prog, corpus_fp, corpus_n_vocab); !formed.empty()) {
+            o.suffix_corpus = formed;
+        }
+    }
+    // The one gate every corpus passes, however it got here — flag, settled profile, or discovery above:
+    // it must be fully valid AND provably this model's (a v2 fingerprint match, or a v1 that predates
+    // fingerprints and passes the vocabulary range check). A corpus that is not never loads: the wide tape
+    // stays off and one line says why.
+    if (spec.gpu && !o.suffix_corpus.empty()) {
+        std::string why;
+        int ver = 0;
+        if (!corpus_matches(o.suffix_corpus, corpus_fp, corpus_n_vocab, &why, &ver)) {
+            std::fprintf(stderr, "%s: the corpus %s is not this model's (%s); wide speculation off\n",
+                         spec.prog, o.suffix_corpus.c_str(), why.c_str());
+            o.suffix_corpus.clear();
+        } else if (ver == 1) {
+            std::fprintf(stderr, "%s: note: the corpus %s predates tokenizer fingerprints (format v1); it passed the vocabulary range check, but rebuild it with limbo_suffix_build for an exact match\n",
+                         spec.prog, o.suffix_corpus.c_str());
+        }
     }
     // --ctx auto: the stack never needs more than ~90K and above 64K is luxury, so 65536 (or the model's own context when it
     // is shorter); the VRAM a longer context would take goes to the drafters, the experts and the K/V precision.

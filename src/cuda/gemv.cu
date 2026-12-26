@@ -15,6 +15,7 @@
 #include <cuda_fp16.h>
 
 #include "limbo/quants.hpp"
+#include "limbo/tq2t_lut.hpp"
 #include "limbo/types.hpp"
 
 namespace limbo::cuda {
@@ -42,6 +43,7 @@ constexpr uint32_t kIQ4_NL = static_cast<uint32_t>(Type::IQ4_NL);
 constexpr uint32_t kQ2_0 = static_cast<uint32_t>(Type::Q2_0);
 constexpr uint32_t kMXFP4 = static_cast<uint32_t>(Type::MXFP4);
 constexpr uint32_t kNVFP4 = static_cast<uint32_t>(Type::NVFP4);
+constexpr uint32_t kTQP6 = static_cast<uint32_t>(Type::TQP6);
 
 // Bytes of one 256-element super-block.
 __host__ __device__ constexpr int sb_bytes(uint32_t t) {
@@ -67,6 +69,7 @@ __host__ __device__ constexpr int sb_bytes(uint32_t t) {
         case kQ2_0: return 4 * 18;    // four 64-element blocks
         case kMXFP4: return 8 * 17;   // eight 32-element blocks
         case kNVFP4: return 4 * 36;   // four 64-element blocks
+        case kTQP6: return 2 * 50;    // two TQP6 blocks (128 elements each: 2 B f16 scale + 48 B stream)
         default: return 0;
     }
 }
@@ -81,6 +84,10 @@ __device__ uint64_t d_iq2xs[512];
 __device__ uint32_t d_iq3xxs[256];
 __device__ uint64_t d_iq1s[2048];
 __device__ uint8_t d_ksigns[128];
+// The TQ2_T codebook as float, filled by init_tables from limbo::kTq2tLutF16 through the reference f16
+// decode so the device table is bit-identical to src/quants.cpp's tq2t_lut_val. Read from global memory
+// (cached) by decode8's TQP6 branch, like the IQ2_XXS / IQ1_S grids above.
+__device__ float d_tq2t_lut[4096];
 __device__ __forceinline__ float ue8m0_half_f(uint8_t e) {
     if (e < 2) return __uint_as_float(e == 0 ? 0x00200000u : 0x00400000u);
     return __uint_as_float(static_cast<uint32_t>(e - 1) << 23);
@@ -413,6 +420,31 @@ __device__ __forceinline__ void decode8(const uint8_t* sb, int lane, float* w, c
             const int mag = e2 ? ((2 + m1) << (e2 - 1)) : m1;
             const float v = __int2float_rn(mag);
             w[i] = d * __uint_as_float(__float_as_uint(v) ^ (nib & 8u ? 0x80000000u : 0u));
+        }
+    } else if constexpr (T == kTQP6) {
+        // Two TQP6 blocks (2 * 50 B) per 256-element super-block; each 128-weight block is 64 trellis
+        // steps of one pair (src/quants.cpp deq_tqp, k = 6): a 16-bit f16 scale, then a 48-byte circular
+        // bit stream. A lane's 8 weights are 4 consecutive steps of one block -- lanes 0..15 decode the
+        // first block, lanes 16..31 the second. Step t's state reads three stream bytes at a fixed offset,
+        // so the decode is a closed form of (format, lane) with no loop-carried state, like every branch
+        // here. The codebook is the float table init_tables filled from limbo::kTq2tLutF16.
+        const int blk = lane >> 4, loc = lane & 15;
+        const uint8_t* bb = sb + blk * 50;
+        const float d = h2f(bb);
+        const uint8_t* qs = bb + 2;
+        const int t0 = loc * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int t = t0 + j;
+            const uint32_t off = uint32_t(63 - t) * 6u;
+            const uint32_t i0 = off >> 3;
+            const uint32_t i1 = (i0 + 1) % 48u;
+            const uint32_t i2 = (i0 + 2) % 48u;
+            const uint32_t stream = uint32_t(qs[i0]) | (uint32_t(qs[i1]) << 8) | (uint32_t(qs[i2]) << 16);
+            const uint32_t state = (stream >> (off & 7)) & 0xffffu;
+            const uint32_t idx = ((state & 0x7fffu) * 0x9e3779b1u) >> 21;  // tq2t_hyb_index(2 * state)
+            w[2 * j] = d * d_tq2t_lut[2 * idx];
+            w[2 * j + 1] = d * d_tq2t_lut[2 * idx + 1];
         }
     }
 }
@@ -1150,6 +1182,7 @@ bool dispatch(uint32_t type, const GemvArgs& a, int n_slots, cudaStream_t s, int
         case kQ2_0: return launch_gemv<kQ2_0>(a, n_slots, n_z, s, ax);
         case kMXFP4: return launch_gemv<kMXFP4>(a, n_slots, n_z, s, ax);
         case kNVFP4: return launch_gemv<kNVFP4>(a, n_slots, n_z, s, ax);
+        case kTQP6: return launch_gemv<kTQP6>(a, n_slots, n_z, s, ax);
         default: return false;
     }
 }
@@ -1190,6 +1223,13 @@ bool init_tables(std::string* err) {
     if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_iq3xxs, quants::kIq3xxsGrid, sizeof(uint32_t) * 256);
     if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_iq1s, quants::kIq1sGrid, sizeof(uint64_t) * 2048);
     if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_ksigns, quants::kSignsIq2xs, 128);
+    if (e == cudaSuccess) {
+        // The TQ codebook as float, converted here with the reference f16 decode so the device table is
+        // bit-identical to src/quants.cpp's tq2t_lut_val (kTq2tLutF16 is f16).
+        static float tq2t_f32[4096];
+        for (int i = 0; i < 4096; ++i) tq2t_f32[i] = quants::f16_to_f32(limbo::kTq2tLutF16[i]);
+        e = cudaMemcpyToSymbol(d_tq2t_lut, tq2t_f32, sizeof(tq2t_f32));
+    }
     if (e != cudaSuccess) {
         if (err) *err = std::string("init_tables: ") + cudaGetErrorString(e);
         return false;
@@ -1450,9 +1490,10 @@ bool embed_row(uint32_t type, const void* W, const int32_t* token, float* out, i
         case kIQ1_M: embed_kernel<kIQ1_M><<<g, 32, 0, s>>>(w, rb, token, out); break;
         case kIQ4_NL: embed_kernel<kIQ4_NL><<<g, 32, 0, s>>>(w, rb, token, out); break;
         case kQ2_0: embed_kernel<kQ2_0><<<g, 32, 0, s>>>(w, rb, token, out); break;
-        case kMXFP4: embed_kernel<kMXFP4><<<g, 32, 0, s>>>(w, rb, token, out); break;
-        case kNVFP4: embed_kernel<kNVFP4><<<g, 32, 0, s>>>(w, rb, token, out); break;
-        default: return false;
+       case kMXFP4: embed_kernel<kMXFP4><<<g, 32, 0, s>>>(w, rb, token, out); break;
+       case kNVFP4: embed_kernel<kNVFP4><<<g, 32, 0, s>>>(w, rb, token, out); break;
+       case kTQP6: embed_kernel<kTQP6><<<g, 32, 0, s>>>(w, rb, token, out); break;
+       default: return false;
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -1482,9 +1523,10 @@ bool embed_rows(uint32_t type, const void* W, const int32_t* tokens, int T, floa
         case kIQ1_M: embed_rows_kernel<kIQ1_M><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
         case kIQ4_NL: embed_rows_kernel<kIQ4_NL><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
         case kQ2_0: embed_rows_kernel<kQ2_0><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
-        case kMXFP4: embed_rows_kernel<kMXFP4><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
-        case kNVFP4: embed_rows_kernel<kNVFP4><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
-        default: return false;
+       case kMXFP4: embed_rows_kernel<kMXFP4><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
+       case kNVFP4: embed_rows_kernel<kNVFP4><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
+       case kTQP6: embed_rows_kernel<kTQP6><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
+       default: return false;
     }
     return cudaGetLastError() == cudaSuccess;
 }

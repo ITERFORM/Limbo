@@ -38,6 +38,10 @@ bool Gpu::Impl::page_copy(int dst, int src) {
             cp(kv.vq[l], kv.hvq[l], pg.v);
             cp(kv.ks[l], kv.hks[l], pg.ks);
             cp(kv.vs[l], kv.hvs[l], pg.vs);
+            if (kv.fmt == KvFormat::Limbus) {
+                cp(kv.km[l], nullptr, pg.km);
+                cp(kv.vm[l], nullptr, pg.vm);
+            }
         }
     }
     return ok;
@@ -89,6 +93,33 @@ void Gpu::slot_cut(int keep) {
     I.pool->cut(I.st.cur, keep);
     I.sync_pt();
     if (I.df) I.df->cut_slot(I.st.cur, keep);
+    // Limbus (LSP-08b): cutting back to `keep` invalidates the sealed watermark above it -- the block
+    // straddling the cut must be re-sealed at commit time, and the positions [w, keep) below it need
+    // valid staging-ring rows before the encoder reads them. Below the edge-ring window the codes
+    // survive in the sealed pages (restage is the lossy int8 round-trip); inside the window the ring
+    // already holds the exact values, so only the part outside it is restored from the pages.
+    if (I.kv.fmt == KvFormat::Limbus && !I.seal_w.empty()) {
+        const int bb = keep >= kSealSinkTokens
+                           ? kSealSinkTokens + ((keep - kSealSinkTokens) / kSealBlockTokens) * kSealBlockTokens
+                           : kSealSinkTokens;
+        int& w = I.seal_w[size_t(I.st.cur)];
+        if (w > bb) {
+            w = bb;
+            I.seal_w_push(w, I.stream);
+            const int hi = std::min(keep, I.n_ctx - kSealRingTokens);
+            for (size_t l = 0; l < I.L.size(); ++l) {
+                if (!I.L[l].full || !I.lek[l] || !I.kstage[l]) continue;
+                if (hi > bb)
+                    dec::seal_restage_edges(reinterpret_cast<const uint8_t*>(I.kv.kq[l]), I.kv.ks[l], I.kv.km[l],
+                                             reinterpret_cast<const uint8_t*>(I.kv.vq[l]), I.kv.vs[l], I.kv.vm[l],
+                                             I.lek[l], I.lev[l], I.pt(), I.n_ctx, I.c.n_head_kv, I.c.hd, bb, hi,
+                                             I.stream);
+                if (keep > bb)
+                    dec::seal_restage_stage(I.lek[l], I.lev[l], I.kstage[l], I.vstage[l], I.n_ctx, I.c.n_head_kv,
+                                            I.c.hd, bb, keep, I.stream);
+            }
+        }
+    }
 }
 
 bool Gpu::slot_reserve(int n) {
@@ -117,7 +148,49 @@ bool Gpu::slot_share(int from, int n) {
     }
     if (I.df && !I.df->share_slot(from, I.st.cur, n)) I.df->reset_slot(I.st.cur);  // the drafter's context follows the pages when it can
     // Transactional: only publish the page table if all copies succeeded.
-    return copy_ok && I.sync_pt();
+    if (!copy_ok) return false;
+    if (!I.sync_pt()) return false;
+    // Limbus (LSP-08b): the borrower continues from `n`. Everything the lender sealed below its
+    // watermark is already in the shared pages and must not be re-encoded: the watermark lands on the
+    // block boundary below `n` (the lender may have sealed past it with a different continuation).
+    // The edge planes move wholesale -- the sink is identical (same prefix) and the lender's ring
+    // holds [n_l-256, n_l), whose lag bound (the watermark never trails the committed end by more
+    // than 207) covers the borrower's unsealed suffix [w, n). When the lender sealed past `n`, the
+    // ring's rows may hold that later window, so [bb, n) is restored from the shared pages instead.
+    // Finally the staging rings receive those rows: the borrower never staged them, and its
+    // commit-time sealing reads whole blocks from the staging ring.
+    if (I.kv.fmt == KvFormat::Limbus && !I.seal_w.empty()) {
+        const int bb = n >= kSealSinkTokens
+                           ? kSealSinkTokens + ((n - kSealSinkTokens) / kSealBlockTokens) * kSealBlockTokens
+                           : kSealSinkTokens;
+        const int wm_l = I.seal_w[size_t(from)];
+        const int w = std::min(wm_l, bb);
+        const KvPlanes pl = kv_planes(KvFormat::Limbus, kSealSinkTokens + kSealRingTokens, 256, I.c.n_head_kv, I.c.hd);
+        for (size_t l = 0; l < I.L.size(); ++l) {
+            if (!I.L[l].full || !I.lek[l] || !I.kstage[l]) continue;
+            // The lender is never the live slot (from != cur is rejected above), so its edges sit in its
+            // Slot's carve, not in the live members -- select() moved them there when it left.
+            __half* s_k = I.st.slots[size_t(from)].lek[l];
+            __half* s_v = I.st.slots[size_t(from)].lev[l];
+            if (!s_k || !s_v) return false;
+            cudaMemcpyAsync(I.lek[l], s_k, pl.sk, cudaMemcpyDeviceToDevice, I.stream);
+            cudaMemcpyAsync(I.lev[l], s_v, pl.sv, cudaMemcpyDeviceToDevice, I.stream);
+            if (wm_l > bb) {
+                const int hi = std::min(n, wm_l);
+                if (hi > bb)
+                    dec::seal_restage_edges(reinterpret_cast<const uint8_t*>(I.kv.kq[l]), I.kv.ks[l], I.kv.km[l],
+                                             reinterpret_cast<const uint8_t*>(I.kv.vq[l]), I.kv.vs[l], I.kv.vm[l],
+                                             I.lek[l], I.lev[l], I.pt(), I.n_ctx, I.c.n_head_kv, I.c.hd, bb, hi,
+                                             I.stream);
+            }
+            if (n > w)
+                dec::seal_restage_stage(I.lek[l], I.lev[l], I.kstage[l], I.vstage[l], I.n_ctx, I.c.n_head_kv,
+                                        I.c.hd, w, n, I.stream);
+        }
+        I.seal_w[size_t(I.st.cur)] = w;
+        I.seal_w_push(w, I.stream);
+    }
+    return true;
 }
 
 int Gpu::slot_room(int at) const {

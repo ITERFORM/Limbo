@@ -36,7 +36,7 @@ namespace {
         if (e_ != cudaSuccess) {                                                                     \
             std::printf("FAIL %s: %s (%s:%d)\n", #call, cudaGetErrorString(e_), __FILE__, __LINE__);  \
             ++limbo::test::failures();                                                               \
-            return;                                                                                  \
+            return 1;                                                                                \
         }                                                                                            \
     } while (0)
 

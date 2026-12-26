@@ -47,8 +47,6 @@ namespace kvpool = limbo::kv;
 // Geometry (rung 1): 2 KV heads, 16 query heads, 256 dim per head.
 constexpr int NH = 16, NKV = 2, HD = 256;
 constexpr int kScaleBlocks = HD / 32;  // 8 scales per row
-constexpr size_t kCodeRow = HD;        // 256 bytes per K/V row (one kv head)
-constexpr size_t kScaleRow = kScaleBlocks * 2;  // 16 bytes of half scales per row
 
 // Page geometry: 256 positions per page.
 constexpr int kPagePos = 256;
@@ -175,7 +173,6 @@ void test_host_tier_write_read() {
     for (auto& v : vbuf) v = frand() * 1.5f;
 
     float *d_qfull, *d_kbuf, *d_vbuf, *d_qn, *d_kn, *d_qout;
-    int8_t *d_kq_dummy = nullptr, *d_vq_dummy = nullptr;
     CUDA_OK(cudaMalloc(&d_qfull, qfull.size() * sizeof(float)));
     CUDA_OK(cudaMalloc(&d_kbuf, kbuf.size() * sizeof(float)));
     CUDA_OK(cudaMalloc(&d_vbuf, vbuf.size() * sizeof(float)));
@@ -378,7 +375,6 @@ void test_host_tier_write_read() {
 // ---- C: PagePool promote_chunk, page_copy, sharing -------------------------------------------------------
 
 void test_promote_chunk() {
-    const char* label = "promote_chunk";
 
     // Create a pool with 8 pages, 4 chunks, 2 slots.
     kvpool::PagePool pool(8, 4, 2);
@@ -530,7 +526,6 @@ void test_page_copy_direction() {
 }
 
 void test_sharing_refcount() {
-    const char* label = "sharing_refcount";
 
     kvpool::PagePool pool(8, 4, 2);
 
@@ -581,7 +576,6 @@ void test_sharing_refcount() {
 }
 
 void test_active_tip_progression() {
-    const char* label = "active_tip_progression";
 
     // Test that writing across multiple chunks sequentially does not lose already-written tokens.
     kvpool::PagePool pool(8, 6, 1);
@@ -778,9 +772,7 @@ void test_qsa_q8_gather_paths() {
     //   sel, pos0, pt, vpitch, T, kp, n_top, n_head, n_kv, scale, stream,
     //   kq, ks, vq, vs, res_pages, hkq, hks, hvq, hvs.
 
-    const int T = 1, kp = 4, n_top = 2, n_head_kv = NKV;
-    const int n_top_cells = n_top * kp;  // 8 cells selected
-    const int total_pos = n_top_cells * kp;  // 32 positions to cover 8 blocks of kp=4
+    const int T = 1, kp = 4, n_top = 2;
 
     // Page table: 2 chunks, page 0 on VRAM, page 1 on host.
     const int res_pages = 1;
@@ -896,7 +888,6 @@ void test_qsa_q8_gather_paths() {
     // Block 64: position 256, chunk = 256/256 = 1, page = pt[1] = 1 (host). pg >= res_pages=1, so offset = pg - res_pages = 0.
     // Both offsets are 0, but they point to different base pointers (dev.kq vs host.hkq).
     int pg_vram = pt[0], pg_host = pt[1];
-    int offset_vram = (pg_vram < res_pages) ? pg_vram : pg_vram - res_pages;
     int offset_host = (pg_host < res_pages) ? pg_host : pg_host - res_pages;
     CHECK(pg_vram < res_pages, "qsa_q8_gather: block 0 is on VRAM page");
     CHECK(pg_host >= res_pages, "qsa_q8_gather: block 64 is on host page");

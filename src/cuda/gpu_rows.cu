@@ -353,9 +353,16 @@ bool Gpu::Impl::ensure_rows() {
     rw.attn = attn; rw.rlog = rlog; rw.post = post; rw.wts = wts; rw.hbuf = hbuf; rw.dn = dn; rw.gs = gs; rw.us = us; rw.hs = hs;
     rw.shared = shared; rw.sg = sg; rw.rn = rn; rw.logits = logits;
     rw.qkv_k = qkv_k; rw.cv_k = cv_k; rw.qkn_k = qkn_k; rw.al_k = al_k; rw.be_k = be_k;
-    rw.ids = ids;
-    rw.d_args = args;
+   rw.ids = ids;
+   rw.d_args = args;
     rw.d_am = am;
+    // Tree verification (LSP-05): per-row position array and attention mask, sized for kMaxTreeNodes rows.
+    rw.d_rows_pos = dalloc<int32_t>(kMaxTreeNodes);
+    rw.d_tree_attn = dalloc<uint64_t>(kMaxTreeNodes);
+    rw.d_tree_kept = dalloc<uint8_t>(kMaxTreeNodes);
+    if (!rw.d_rows_pos || !rw.d_tree_attn || !rw.d_tree_kept) return false;
+    // Limbus: the per-layer staging rings and the device watermark (gpu_impl.hpp, ensure_seal_staging).
+    if (kv.fmt == KvFormat::Limbus && !ensure_seal_staging()) return false;
     if (cudaMallocHost(reinterpret_cast<void**>(&rw.pin), sizeof(int32_t) * kPin * kRing) != cudaSuccess) return false;
     rw.ready = true;
     return true;
@@ -399,6 +406,39 @@ bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
         const int* pt = I.pt();  // the live slot's page table
         float *qfull = rw.qfull + size_t(r0) * 2 * qw, *kbuf = rw.kbuf + size_t(r0) * kvw, *vbuf = rw.vbuf + size_t(r0) * kvw,
               *qbuf = rw.qbuf + size_t(r0) * qw, *attn = rw.attn + size_t(r0) * qw;
+        if (rw.tree_mode) {
+            // Tree verification: per-row KV positions and an explicit attention mask replace the implicit
+            // pos = *pos0 + t causal window. rows_pos[0] anchors the window and the masks are window-relative.
+            const int32_t* rpos = rw.d_rows_pos;
+            const uint64_t* mask = rw.d_tree_attn;
+            if (I.kv.fmt == KvFormat::Q4) {
+                dec::attn_prep_q4(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)],
+                                  I.kv.vs[size_t(l)], at, n, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt,
+                                  nullptr, 0, rpos);
+                ok &= dec::attention_tree_q4(qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)], I.kv.vs[size_t(l)], qfull,
+                                             attn, rw.attn_scr, rpos, mask, n, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
+            } else if (I.kv.fmt == KvFormat::Q8) {
+                dec::attn_prep_q8(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)],
+                                  I.kv.vs[size_t(l)], at, n, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt,
+                                  nullptr, 0, 0, nullptr, nullptr, nullptr, nullptr, rpos);
+                ok &= dec::attention_tree_q8(qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)], I.kv.vs[size_t(l)], qfull,
+                                             attn, rw.attn_scr, rpos, mask, n, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
+            } else if (I.kv.fmt == KvFormat::Limbus) {
+                dec::attn_prep_limbus(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.lek[size_t(l)], I.lev[size_t(l)], at, n, I.n_ctx, c.eps,
+                                     c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, nullptr, 0, rpos,
+                                     I.kstage[size_t(l)], I.vstage[size_t(l)], I.d_seal_w);
+                ok &= dec::attention_limbus_tree(qbuf, reinterpret_cast<const uint8_t*>(I.kv.kq[size_t(l)]), I.kv.ks[size_t(l)],
+                                                I.kv.km[size_t(l)], reinterpret_cast<const uint8_t*>(I.kv.vq[size_t(l)]), I.kv.vs[size_t(l)],
+                                                I.kv.vm[size_t(l)], I.lek[size_t(l)], I.lev[size_t(l)], qfull, attn, rw.attn_scr, rpos, mask,
+                                                n, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt, I.d_seal_w);
+            } else {
+                dec::attn_prep(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.kc[size_t(l)], I.vc[size_t(l)], at, n, 0, c.eps, c.rope_base,
+                               c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt, nullptr, 0, rpos);
+                ok &= dec::attention_tree(qbuf, I.kc[size_t(l)], I.vc[size_t(l)], qfull, attn, rw.attn_scr, rpos, mask, n, I.n_ctx, 0,
+                                          c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
+            }
+            return;
+        }
         if (I.kv.fmt == KvFormat::Q4) {
             dec::attn_prep_q4(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)],
                               I.kv.vs[size_t(l)], at, n, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
@@ -409,6 +449,17 @@ bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
                               I.kv.vs[size_t(l)], at, n, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
             ok &= dec::attention_q8(qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)], I.kv.vs[size_t(l)], qfull, attn,
                                     rw.attn_scr, at, n, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
+        } else if (I.kv.fmt == KvFormat::Limbus) {
+            // The prep kernel stages this layer's normed K / raw V of the window into its per-layer staging
+            // ring at the rows' absolute positions; sealing happens at commit time (seal_progress), never on
+            // speculative rows.
+            dec::attn_prep_limbus(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.lek[size_t(l)], I.lev[size_t(l)], at, n, I.n_ctx, c.eps,
+                                 c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, nullptr, 0, nullptr,
+                                 I.kstage[size_t(l)], I.vstage[size_t(l)], I.d_seal_w);
+            ok &= dec::attention_limbus(qbuf, reinterpret_cast<const uint8_t*>(I.kv.kq[size_t(l)]), I.kv.ks[size_t(l)], I.kv.km[size_t(l)],
+                                       reinterpret_cast<const uint8_t*>(I.kv.vq[size_t(l)]), I.kv.vs[size_t(l)], I.kv.vm[size_t(l)],
+                                       I.lek[size_t(l)], I.lev[size_t(l)], qfull, attn, rw.attn_scr, at, n, I.n_ctx, c.n_head, c.n_head_kv,
+                                       c.hd, attn_scale, s, pt, I.d_seal_w);
         } else {
             dec::attn_prep(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.kc[size_t(l)], I.vc[size_t(l)], at, n, 0, c.eps, c.rope_base,
                            c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
@@ -418,7 +469,8 @@ bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
     };
     for (int l = 0; l < c.n_layer_main; ++l) {
         const Layer& y = I.L[size_t(l)];
-        if (I.df) I.df->capture(l, rw.x, T, 0, s);  // the drafter reads some layers' inputs
+        if (I.df && !rw.tree_mode) I.df->capture(l, rw.x, T, 0, s);  // the drafter reads some layers' inputs; a tree
+                                                                     // verification pass feeds no next draft, so it captures nothing
         ok &= dec::rmsnorm(rw.x, y.attn_norm, rw.xn, E, epsf, T, s);
         if (y.full) {
             ok &= gemv_many(y.q.type, y.q.p, rw.xn, E, rw.qfull, 2 * qw, 2 * qw, E, T, false, s);
@@ -590,6 +642,14 @@ bool Gpu::Impl::step_rows_runs(const int* seq, const int32_t* tokens, const int*
     const int slot = I.ring++ % Impl::kRing;
     if (cudaEventSynchronize(I.pin_ev[slot]) != cudaSuccess) return false;
     int32_t *pin = I.rw.pin + kPin * slot, *bpin = I.rw.bpin + kPin * slot;
+    if (I.kv.fmt == KvFormat::Limbus) {
+        if (!I.ensure_seal_staging()) return false;
+        // Limbus planes are one set over the context: a batched pass is single-slot in practice; the kernels
+        // read the ring from the lowest watermark of the batch.
+        int wmin = I.seal_w[I.rw.runs[0].slot];
+        for (int k = 1; k < n_runs; ++k) wmin = std::min(wmin, I.seal_w[I.rw.runs[k].slot]);
+        I.seal_w_push(wmin, s);
+    }
     pin[0] = pos[0];
     for (int t = 0; t < T; ++t) pin[1 + t] = tokens[t];
     for (int k = 0; k < n_runs; ++k) bpin[k] = pos[k];
@@ -657,6 +717,9 @@ bool Gpu::Impl::commit_rows_runs(const int* keep) {
         ok &= I.select(run.slot);
         if (run.pos >= I.df_from) I.df_ingest(0, run.r0, keep ? keep[k] : 1, run.pos);  // a failure only costs the drafter its context
     }
+    if (I.kv.fmt == KvFormat::Limbus)
+        for (int k = 0; k < n_runs; ++k)
+            ok &= I.seal_progress(I.rw.runs[k].slot, I.rw.runs[k].pos + (keep ? keep[k] : I.rw.runs[k].n));
     I.rw.n_runs = 0;
     return ok && cudaGetLastError() == cudaSuccess;
 }
@@ -680,7 +743,12 @@ bool Gpu::step_rows(const int32_t* tokens, int T, int pos0, bool write_back) {
     if (cudaEventRecord(I.pin_ev[slot], s) != cudaSuccess) return false;
     I.rw.pending = write_back ? 0 : T;
     I.rw.pos0 = pos0;
+    if (I.kv.fmt == KvFormat::Limbus) {
+        if (!I.ensure_seal_staging()) return false;
+        I.seal_w_push(I.seal_w[I.st.cur], s);  // the kernels split the moving ring from the sealed interior by it
+    }
     if (!I.rows_exec((T - 1) * 2 + (write_back ? 1 : 0), T, write_back, 0)) return false;
+    if (I.kv.fmt == KvFormat::Limbus && write_back) I.seal_progress(I.st.cur, pos0 + T);
     if (write_back) I.df_ingest(0, 0, T, pos0);  // a window that is not written back is ingested by commit(n), for the rows it keeps
     return true;
 }
@@ -695,6 +763,7 @@ bool Gpu::commit(int n) {
     }
     if (!I.rows_exec(16 + (n - 1), n, true, 1)) return false;
     I.rw.pending = 0;
+    if (I.kv.fmt == KvFormat::Limbus) I.seal_progress(I.st.cur, I.rw.pos0 + n);
     I.df_ingest(0, 0, n, I.rw.pos0);
     return true;
 }
@@ -734,16 +803,12 @@ bool Gpu::mtp_set_draft_vocab(int n) {
     }
     if (!I.mtp.ready || n < 0 || n > I.c.n_vocab) return false;
     cudaStreamSynchronize(I.stream);
+    // The MTP graphs (24..39) are global now — the K/V arena base is stable, so they bake no per-slot pointer and live only in
+    // rw.gx, never mirrored into a stashed slot's rgx. A draft-vocabulary change invalidates them all at once.
     for (int slot = 24; slot < 40; ++slot) {
         if (I.rw.gx[slot]) cudaGraphExecDestroy(I.rw.gx[slot]);
         I.rw.gx[slot] = nullptr;
         I.rw.warm[slot] = 0;
-        for (size_t i = 0; i < I.st.slots.size(); ++i) {  // the stashed slots' graphs bake the old draft vocabulary in too
-            if (int(i) == I.st.cur) continue;
-            if (I.st.slots[i].rgx[slot]) cudaGraphExecDestroy(I.st.slots[i].rgx[slot]);
-            I.st.slots[i].rgx[slot] = nullptr;
-            I.st.slots[i].rwarm[slot] = 0;
-        }
     }
     I.mtp.nd = n >= I.c.n_vocab ? 0 : n;
     return true;
@@ -831,12 +896,8 @@ bool Gpu::mtp_load(const model::Model& m) {
     // K/V cache of the block (kMtpCap positions of its own) and the activation buffers of up to 8 rows
     M.cap = std::min(I.n_ctx, kMtpCap);
     M.vpitch = (M.cap + 63) / 64 * 64;
-    const size_t kv_n = size_t(M.cap) * c.n_head_kv * c.hd, v_n = size_t(c.n_head_kv) * c.hd * size_t(M.vpitch);
-    M.kc = I.dalloc<__half>(kv_n);
-    M.vc = I.dalloc<__half>(v_n);
-    if (!M.kc || !M.vc) return false;
-    cudaMemset(M.kc, 0, kv_n * sizeof(__half));
-    cudaMemset(M.vc, 0, v_n * sizeof(__half));
+    // The block's K/V is not allocated here: the fixed-slab arena (mtp_pool_ensure, called at the end of this function) owns
+    // every slot's K/V, and mtp_pool_select(st.cur) points M.kc / M.vc at the live slot's zeroed slab.
     const size_t T = dec::kMaxRows, E = size_t(c.n_embd), qw = size_t(c.n_head) * c.hd, kvw = size_t(c.n_head_kv) * c.hd;
     const size_t ffe = std::max(size_t(c.n_used) * size_t(c.n_ff_exp), size_t(c.n_ff));
     const size_t ffs = std::max(size_t(c.n_ff_shexp), size_t(c.n_ff));
@@ -866,28 +927,76 @@ bool Gpu::mtp_load(const model::Model& m) {
     if (cudaMallocHost(reinterpret_cast<void**>(&M.pin), sizeof(int32_t) * 16 * Impl::kRing) != cudaSuccess) return false;
     cudaMemset(M.hout, 0, T * E * sizeof(float));
     M.ready = true;
-    I.mtp_slot_kv();
+    if (!I.mtp_pool_ensure()) return false;
     return true;
 }
 
-// A window of the block's K/V for every slot; one that does not fit shares the first, and only its drafts suffer.
-void Gpu::Impl::mtp_slot_kv() {
+// The fixed-slab K/V arena's size, the single source of truth for both the allocator (mtp_pool_ensure) and the planner
+// (GpuBackend::mtp_bytes_estimate): kMtpSlots slabs, one per conversation slot, each cap positions of K + V for n_head_kv heads
+// at head dim hd, 256-aligned. cap = min(n_ctx, kMtpCap), V padded to a 64-position pitch.
+uint64_t Gpu::mtp_kv_pool_bytes(int n_head_kv, int hd, int n_ctx) {
+    if (n_head_kv <= 0 || hd <= 0) return 0;
+    const int cap = std::min(n_ctx, kMtpCap);
+    if (cap <= 0) return 0;
+    const int vpitch = (cap + 63) / 64 * 64;
+    const uint64_t kv_n = uint64_t(cap) * uint64_t(n_head_kv) * uint64_t(hd);
+    const uint64_t v_n = uint64_t(n_head_kv) * uint64_t(hd) * uint64_t(vpitch);
+    const uint64_t slab = (kv_n + v_n) * 2ull;  // __half
+    return uint64_t(Impl::kMaxSlots) * ((slab + 255ull) / 256ull * 256ull);
+}
+
+// The fixed-slab arena that owns every slot's K/V. One contiguous carve of kMaxSlots slabs, per-slot offset = slot * slab_bytes.
+// The base is stable for the block's life, so the MTP graphs (which bake M.kc / M.vc) are global: a graph captured for slot i
+// stays valid whenever slot i is live, and select() only re-points kc / vc at the arriving slab. Allocated once, zeroed, and
+// freed with `owned` in ~Impl — detach() never touches it, so a re-attached slot starts from a zeroed slab (zero-on-attach in
+// mtp_pool_select), never a stale one.
+bool Gpu::Impl::mtp_pool_ensure() {
     Mtp& M = mtp;
-    if (!M.ready || st.slots.size() < 2) return;
-    if (M.per.empty()) M.per.assign(size_t(st.cur) + 1, {M.kc, M.vc});  // the one there is, the live slot's
-    const size_t kv_n = size_t(M.cap) * c.n_head_kv * c.hd, v_n = size_t(c.n_head_kv) * c.hd * size_t(M.vpitch);
-    const std::pair<__half*, __half*> first = M.per[0];
-    while (M.per.size() < st.slots.size()) {
-        __half *kc = dalloc<__half>(kv_n), *vc = dalloc<__half>(v_n);
-        if (!kc || !vc) {
-            cudaGetLastError();
-            M.per.push_back(first);
-            continue;
-        }
-        cudaMemset(kc, 0, kv_n * sizeof(__half));
-        cudaMemset(vc, 0, v_n * sizeof(__half));
-        M.per.push_back({kc, vc});
+    if (!M.ready || M.pool) return M.pool != nullptr;
+    const uint64_t total = Gpu::mtp_kv_pool_bytes(c.n_head_kv, c.hd, n_ctx);
+    if (total == 0) return false;
+    const size_t slab = size_t(total / uint64_t(kMaxSlots));
+    if (slab == 0) return false;
+    M.slab_bytes = slab;
+    M.pool_slots = kMaxSlots;  // == the planner's estimate (mtp_kv_pool_bytes), so estimate == allocation, no drift
+    M.pool = dalloc<__half>(size_t(M.pool_slots) * slab / sizeof(__half));
+    if (!M.pool) {
+        cudaGetLastError();
+        M.slab_bytes = 0;
+        M.pool_slots = 0;
+        return false;
     }
+    cudaMemset(M.pool, 0, uint64_t(M.pool_slots) * slab);
+    // The live slot's kc / vc are its own slab; the block's standalone kc / vc (allocated in mtp_load before the pool existed)
+    // are no longer used. select() re-points them per slot.
+    mtp_pool_select(st.cur);
+    return true;
+}
+
+// Point kc / vc at slot's slab. No zeroing here: select() runs on every slot switch, and zeroing would drop a paused
+// conversation's K/V when two slots alternate. A freshly created slot's slab is zeroed once by mtp_pool_zero_slot (set_slots),
+// and a read only ever touches rows 0..q0+T-1 that the pass just wrote, so a stale row beyond the extent is never read.
+void Gpu::Impl::mtp_pool_select(int slot) {
+    Mtp& M = mtp;
+    if (!M.pool || M.pool_slots < 1) return;
+    // A slot past the pool (the card could not afford a slab for it) shares the last slab: the old "only its drafts suffer"
+    // degradation, never an out-of-bounds pointer.
+    if (slot < 0) slot = 0;
+    if (slot >= M.pool_slots) slot = M.pool_slots - 1;
+    __half* base = M.pool + size_t(slot) * (M.slab_bytes / sizeof(__half));
+    M.kc = base;
+    M.vc = base + size_t(M.cap) * c.n_head_kv * c.hd;
+}
+
+// Zero one slot's slab. Called by set_slots when a slot is created (and so, re-created after a detach): the slab is never
+// freed (the pool is fixed), so without this a re-added slot would inherit the K/V of its previous life.
+void Gpu::Impl::mtp_pool_zero_slot(int slot) {
+    Mtp& M = mtp;
+    if (!M.pool || M.pool_slots < 1 || slot < 0 || slot >= M.pool_slots) return;
+    const size_t kv_n = size_t(M.cap) * c.n_head_kv * c.hd, v_n = size_t(c.n_head_kv) * c.hd * size_t(M.vpitch);
+    __half* base = M.pool + size_t(slot) * (M.slab_bytes / sizeof(__half));
+    cudaMemset(base, 0, kv_n * sizeof(__half));
+    cudaMemset(base + kv_n, 0, v_n * sizeof(__half));
 }
 
 bool Gpu::Impl::launch_mtp(int T, bool hm, int h_row) {
@@ -1011,4 +1120,208 @@ bool Gpu::mtp_argmax(int32_t* out, int T) {
     return cudaStreamSynchronize(I.stream) == cudaSuccess;
 }
 
+// ---- tree verification (LSP-05): public API implementations ----
+//
+// The cycle (gpu_impl.hpp): step_tree(ts, false) verifies ts in one eager pass; the caller reads the target's per-row
+// argmax (Gpu::argmax_rows); accept_tree walks ts against that argmax to the accepted path; commit_tree writes that
+// path back as a linear window. Nothing is cached between calls -- the caller owns the TreeSpec.
+
+bool Gpu::Impl::step_tree(const TreeSpec& ts, bool write_back) {
+    Impl& I = *this;
+    const int T = ts.num_nodes;
+    if (T < 1 || T > kMaxTreeNodes || !I.ensure_rows()) return false;
+    // The window must fit the KV cache and the rows workspace, exactly like step_rows.
+    int pos_hi = 0;
+    for (int t = 0; t < T; ++t) pos_hi = std::max(pos_hi, ts.pos[t] + 1);
+    if (pos_hi < 1 || pos_hi > I.n_ctx || !I.pages_for(0, pos_hi)) return false;
+    cudaStream_t s = I.stream;
+    const int slot = I.ring++ % Impl::kRing;
+    if (cudaEventSynchronize(I.pin_ev[slot]) != cudaSuccess) return false;
+    int32_t* pin = I.rw.pin + kPin * slot;
+    pin[0] = ts.pos[0];  // the window's first position; the tree path ignores it in favour of d_rows_pos
+    for (int t = 0; t < T; ++t) pin[1 + t] = ts.tokens[t];
+    if (cudaMemcpyAsync(I.rw.d_args, pin, size_t(T + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(I.rw.d_rows_pos, ts.pos, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(I.rw.d_tree_attn, ts.attn_mask, size_t(T) * sizeof(uint64_t), cudaMemcpyHostToDevice, s) != cudaSuccess)
+        return false;
+    if (cudaEventRecord(I.pin_ev[slot], s) != cudaSuccess) return false;
+    // The attend lambda branches on tree_mode: per-row positions + explicit masks replace the linear causal window, and
+    // the drafter capture is skipped (a tree window is not a chain the drafter can ingest).
+    I.rw.tree_mode = true;
+    I.rw.tree_pending = T;
+    I.rw.tree_pos0 = ts.pos[0];
+    I.rw.pending = write_back ? 0 : T;
+    I.rw.pos0 = ts.pos[0];
+    if (I.kv.fmt == KvFormat::Limbus) {
+        if (!I.ensure_seal_staging()) return false;
+        I.seal_w_push(I.seal_w[I.st.cur], s);
+    }
+    // A tree window always runs eagerly, never through the graph cache. Two reasons: a captured graph bakes the window
+    // width, and tree rows can exceed the linear kMaxRows window; and the graph key is (T-1)*2 + write_back, the same
+    // slots a linear window uses, while the captured body branches on rw.tree_mode (the attention path and the DFlash
+    // capture guard). A tree window that captured a slot would have that slot replayed by a later linear window with
+    // the same T -- the tree attention baked in where the causal window belongs, or vice versa. Running eagerly keeps
+    // the graph cache purely linear and the two paths cannot collide. Tree windows are gated and not the hot path.
+    bool ok = I.launch_rows(T, write_back, false);
+    I.rw.tree_mode = false;  // the next linear window must not see the tree masks
+    if (ok && I.kv.fmt == KvFormat::Limbus && write_back) {
+        // The tree path's committed end is the highest position the window covers.
+        int hi = 0;
+        for (int t = 0; t < T; ++t) hi = std::max(hi, ts.pos[t] + 1);
+        ok &= I.seal_progress(I.st.cur, hi);
+    }
+    if (ok && write_back) I.df_ingest(0, 0, T, ts.pos[0]);
+    return ok;
+}
+
+bool Gpu::Impl::accept_tree(const TreeSpec& ts, const int32_t* argmax, TreeCommit* out) {
+    if (!out) return false;
+    *out = TreeCommit{};
+    const int T = ts.num_nodes;
+    if (T < 1 || T > kMaxTreeNodes || !argmax) return false;
+    // The root is the anchor: it is the token the draft was seeded from, already decided, so it is always kept. A
+    // child is kept when the target's greedy token at its parent's row equals the child's proposed token -- the parent
+    // row's logits predict the child. node_to_row maps a node to the row that verified it.
+    char kept[kMaxTreeNodes] = {};
+    int root = -1;
+    for (int i = 0; i < T; ++i)
+        if (ts.parent[i] < 0) {
+            root = i;
+            break;
+        }
+    if (root < 0) return false;  // no root: malformed tree
+    kept[root] = 1;
+    for (int i = 0; i < T; ++i) {
+        if (i == root) continue;
+        const int p = ts.parent[i];
+        if (p < 0 || p >= T) return false;  // malformed parent
+        const int prow = ts.node_to_row[p];
+        if (prow < 0 || prow >= T) return false;  // parent was not verified
+        kept[i] = (argmax[prow] == ts.tokens[i]) ? 1 : 0;
+    }
+    int count = 0;
+    *out = tree_accept_path(ts, kept, &count);
+    return true;
+}
+
+bool Gpu::Impl::commit_tree(const TreeSpec& ts, const TreeCommit& c) {
+    if (c.count < 1 || c.count > kMaxCommitTokens) return false;
+    // Re-express the accepted path as a linear window: the path is root-first and each node's position is ts.pos, so
+    // the committed tokens are ts.tokens[path[0..count)) at their original positions. A linear window over those
+    // tokens with write-back advances state, conv history and KV by exactly the kept tokens.
+    int32_t toks[kMaxCommitTokens];
+    int pos0 = ts.pos[c.path[0]];
+    for (int i = 0; i < c.count; ++i) {
+        const int node = c.path[i];
+        if (node < 0 || node >= ts.num_nodes) return false;
+        toks[i] = ts.tokens[node];
+    }
+    // The path must be contiguous in position for a linear window; if the tree was branching the positions can skip.
+    // make_linear assumes pos0 + i, so verify contiguity and refuse a non-contiguous path (the staged fix for
+    // branching KV aliasing lands with LSP-05's row widening).
+    for (int i = 0; i < c.count; ++i)
+        if (ts.pos[c.path[i]] != pos0 + i) return false;
+    TreeSpec lin = make_linear(toks, c.count, pos0);
+    return step_tree(lin, true);
+}
+
+// ---- the public Gpu wrappers of the tree-verify trio (LSP-06b) ----------------------------------------------------
+// The backend (gpu_backend.cu) drives the tree cycle through these; they delegate to Gpu::Impl exactly as step_rows,
+// argmax_rows and commit do. The cycle: step_tree(ts,false) verifies, argmax_rows reads the target's per-row greedy
+// token, accept_tree walks ts against it, commit_tree writes the accepted path back.
+bool Gpu::step_tree(const TreeSpec& ts, bool write_back) {
+    Impl& I = *p_;
+    return I.step_tree(ts, write_back);
+}
+
+bool Gpu::accept_tree(const TreeSpec& ts, const int32_t* argmax, TreeCommit* out) {
+    Impl& I = *p_;
+    return I.accept_tree(ts, argmax, out);
+}
+
+bool Gpu::commit_tree(const TreeSpec& ts, const TreeCommit& c) {
+    Impl& I = *p_;
+    return I.commit_tree(ts, c);
+}
+
+// ---- Limbus decode sealing ---------------------------------------------------------------------------
+// A block is sealed exactly once, when its last position is committed: the prep kernels stage each layer's
+// normed K / raw V into the per-layer circular rings (kstage/vstage), and seal_progress encodes the blocks
+// that just became committed into the sealed planes. Speculative rows never reach the planes: their values
+// sit only in the staging rings and the BF16 edge ring, and a rejected row's slots are simply overwritten.
+bool Gpu::Impl::ensure_seal_staging() {
+    if (kv.fmt != KvFormat::Limbus) return true;
+    if (!kstage.empty()) return true;
+    kstage.assign(L.size(), nullptr);
+    vstage.assign(L.size(), nullptr);
+    seal_w.assign(kMaxSlots, kSealSinkTokens);
+    const size_t ring_floats = size_t(cuda::kSealStagePositions) * size_t(c.n_head_kv) * size_t(c.hd);
+    for (size_t l = 0; l < L.size(); ++l) {
+        if (!L[l].full) continue;  // only full-attention layers have sealed planes
+        kstage[l] = dalloc<float>(ring_floats);
+        vstage[l] = dalloc<float>(ring_floats);
+        if (!kstage[l] || !vstage[l]) return false;
+    }
+    // The live slot's Limbus edge planes (LSP-08b): the sink [0, kSealSinkTokens) and the moving ring as
+    // exact BF16 (K rows + transposed V), the F16 layout, one per full-attention layer. Allocated once
+    // here; extra slots' are carved from their blobs (carve_slot_edges). select() swaps the live lek/lev
+    // with the arriving slot's, exactly like S/hist. kv_planes sizes them from the fixed sink+ring window.
+    {
+        const KvPlanes pl = kv_planes(KvFormat::Limbus, kSealSinkTokens + kSealRingTokens, 256, c.n_head_kv, c.hd);
+        const uint64_t sk_e = pl.sk / 2, sv_e = pl.sv / 2;  // __half element counts
+        lek.assign(L.size(), nullptr);
+        lev.assign(L.size(), nullptr);
+        for (size_t l = 0; l < L.size(); ++l) {
+            if (!L[l].full) continue;
+            lek[l] = dalloc<__half>(sk_e);
+            lev[l] = dalloc<__half>(sv_e);
+            if (!lek[l] || !lev[l]) return false;
+        }
+    }
+    if (!d_seal_w) {
+        if (cudaMalloc(&d_seal_w, sizeof(int32_t)) != cudaSuccess) return false;
+        if (cudaMallocHost(reinterpret_cast<void**>(&seal_w_pin), sizeof(int32_t)) != cudaSuccess) return false;
+    }
+    if (!d_pf_pos0) {
+        if (cudaMalloc(&d_pf_pos0, sizeof(int32_t)) != cudaSuccess) return false;
+        if (cudaMallocHost(reinterpret_cast<void**>(&pf_pos0_pin), sizeof(int32_t)) != cudaSuccess) return false;
+    }
+    return true;
+}
+
+void Gpu::Impl::seal_w_push(int w, cudaStream_t s) {
+    if (kv.fmt != KvFormat::Limbus || !d_seal_w || !seal_w_pin) return;
+    *seal_w_pin = w;
+    cudaMemcpyAsync(d_seal_w, seal_w_pin, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+}
+
+void Gpu::Impl::pf_pos0_push(int pos0, cudaStream_t s) {
+    if (!d_pf_pos0 || !pf_pos0_pin) return;
+    *pf_pos0_pin = pos0;
+    cudaMemcpyAsync(d_pf_pos0, pf_pos0_pin, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+}
+
+bool Gpu::Impl::seal_progress(int slot, int pos_hi) {
+    if (kv.fmt != KvFormat::Limbus) return true;
+    if (slot < 0 || slot >= (int)seal_w.size() || !d_seal_w) return false;
+    const int w_new = std::max(seal_w[slot], seal_watermark_next(pos_hi, n_ctx));
+    const int b0 = (seal_w[slot] - kSealSinkTokens) / kSealBlockTokens;
+    const int b1 = (w_new - kSealSinkTokens) / kSealBlockTokens;
+    if (b1 <= b0) return true;  // nothing newly committed below the watermark
+    seal_w[slot] = w_new;
+    bool ok = true;
+    const int n_blocks = seal_blocks(n_ctx);
+    // The slot's page table maps the sealed blocks' logical pages onto the physical pages they were allocated
+    // to; a slot with no table yet seals through the identity layout, which the kernels accept (pt null).
+    const int* pt = (slot >= 0 && slot < (int)st.slots.size()) ? st.slots[slot].d_pt : nullptr;
+    for (size_t l = 0; l < L.size(); ++l) {
+        if (!L[l].full || !kstage[l]) continue;
+        ok &= dec::seal_encode_blocks(kstage[l], vstage[l], reinterpret_cast<uint8_t*>(kv.kq[l]), kv.ks[l], kv.km[l],
+                                      reinterpret_cast<uint8_t*>(kv.vq[l]), kv.vs[l], kv.vm[l], n_ctx, c.n_head_kv, c.hd,
+                                      n_blocks, b0, b1 - b0, cuda::kSealStagePositions - 1, pt, stream);
+    }
+    return ok;
+}
+
 }  // namespace limbo::cuda
+

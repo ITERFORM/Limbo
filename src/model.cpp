@@ -466,6 +466,30 @@ bool Model::build(std::string* err) {
         *err = std::to_string(unclaimed_.size()) + " tensor(s) no role claims, first: " + unclaimed_.front();
         return false;
     }
+
+    // The canonical architecture contract (LSP-22 consolidation): one verified per-layer classification,
+    // derived from the role facts asserted above, then cross-checked against the file's own sliding
+    // declarations. A file whose sliding pattern contradicts itself cannot load.
+    {
+        CanonicalInput in;
+        in.n_layer = geo_.n_layer;
+        in.mtp_layer = geo_.mtp_layer;
+        in.swa_pattern = geo_.swa_l;
+        in.sliding_window = geo_.sliding_window;
+        if (!linear_layers_.empty()) {
+            in.linear.assign(size_t(geo_.n_layer), 0);
+            for (int l : linear_layers_) in.linear[size_t(l)] = 1;
+        }
+        if (!CanonicalArchitecture::derive(in, &arch_, err)) return false;
+        for (int l = 0; l < geo_.n_layer; ++l) {
+            if (l == geo_.mtp_layer) continue;
+            if (geo_.is_swa(l) != arch_.is_sliding(l)) {
+                *err = "layer " + std::to_string(l) +
+                       ": sliding classification disagrees between the file's pattern and the canonical contract";
+                return false;
+            }
+        }
+    }
     return true;
 }
 

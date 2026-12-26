@@ -9,6 +9,7 @@
 #include "limbo/quants.hpp"
 
 #include "limbo/types.hpp"
+#include "limbo/tq2t_lut.hpp"
 
 #include <immintrin.h>
 
@@ -497,6 +498,100 @@ void deq_nvfp4(const uint8_t* src, float* dst, uint64_t n) {
 }
 
 
+// ---- TQK / TQP (pair trellis, agentionai fork) --------------------------------------------------
+// 128-element blocks: { f16 d; u8 qs[...] }. The quantised stream is a circular bit string of
+// 32*k (TQK) or 64*k (TQP) bits; step t reads a 16-bit window at bit offset (steps-1-t)*k, LSB-first,
+// wrapping modulo the stream length. Each 16-bit state s yields two codebook pairs via tq2t_hyb_index.
+
+constexpr uint32_t kTqStateMask = (1u << 15) - 1u;
+
+// Codebook index (11-bit) of trellis entry e = 2*s + p. One u32 wrapping multiply per state.
+inline uint32_t tq2t_hyb_index(uint32_t e) {
+    const uint32_t x = ((e >> 1) & kTqStateMask) * 0x9e3779b1u;
+    return (e & 1) ? ((x >> 10) & 2047u) : (x >> 21);
+}
+
+inline float tq2t_lut_val(uint32_t i) { return f16_to_f32(kTq2tLutF16[i]); }
+
+// TQP state of step t (0..63) from the 8*k stream bytes qs (k = 5, 6 or 7).
+inline uint32_t tqp_state(const uint8_t* qs, int k, int t) {
+    const uint32_t nbytes = 8u * uint32_t(k);
+    const uint32_t off = uint32_t(63 - t) * uint32_t(k);
+    const uint32_t i0 = off >> 3;
+    const uint32_t i1 = (i0 + 1) % nbytes;
+    const uint32_t i2 = (i0 + 2) % nbytes;
+    const uint32_t w = uint32_t(qs[i0]) | (uint32_t(qs[i1]) << 8) | (uint32_t(qs[i2]) << 16);
+    return (w >> (off & 7)) & 0xffffu;
+}
+
+// TQK state of step t (0..31) from the 4*k stream bytes qs (k = 6 or 7).
+inline uint32_t tqk_state(const uint8_t* qs, int k, int t) {
+    const uint32_t nbytes = 4u * uint32_t(k);
+    const uint32_t off = uint32_t(31 - t) * uint32_t(k);
+    const uint32_t i0 = off >> 3;
+    const uint32_t i1 = (i0 + 1) % nbytes;
+    const uint32_t i2 = (i0 + 2) % nbytes;
+    const uint32_t w = uint32_t(qs[i0]) | (uint32_t(qs[i1]) << 8) | (uint32_t(qs[i2]) << 16);
+    return (w >> (off & 7)) & 0xffffu;
+}
+
+// TQ2_T state of step t (0..31): one byte per step; state = previous step's byte (circular) : this byte.
+inline uint32_t tq2t_state(const uint8_t* qs, int t) {
+    return ((uint32_t(qs[(t + 31) % 32]) << 8) | qs[t]);
+}
+
+// TQP dequant: 64 steps of 2 weights per 128-weight block.
+void deq_tqp(const uint8_t* src, float* dst, uint64_t n, int k) {
+    constexpr int nsteps = 64;
+    const size_t bsize = 2 + 8 * k;
+    for (uint64_t b = 0; b < n; b += 128, src += bsize) {
+        const float d = scale_at(src);
+        const uint8_t* qs = src + 2;
+        for (int t = 0; t < nsteps; ++t) {
+            const uint32_t idx = tq2t_hyb_index(2 * tqp_state(qs, k, t));
+            dst[b + 2 * t] = d * tq2t_lut_val(2 * idx + 0);
+            dst[b + 2 * t + 1] = d * tq2t_lut_val(2 * idx + 1);
+        }
+    }
+}
+
+// TQ2_T dequant: 32 steps of 4 weights per 128-weight block (two pairs per step).
+void deq_tq2_t(const uint8_t* src, float* dst, uint64_t n) {
+    constexpr int nsteps = 32;
+    const size_t bsize = 2 + 32;  // f16 d + 32 bytes qs
+    for (uint64_t b = 0; b < n; b += 128, src += bsize) {
+        const float d = scale_at(src);
+        const uint8_t* qs = src + 2;
+        for (int t = 0; t < nsteps; ++t) {
+            const uint32_t s = tq2t_state(qs, t);
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t idx = tq2t_hyb_index(2 * s + h);
+                dst[b + 4 * t + 2 * h] = d * tq2t_lut_val(2 * idx + 0);
+                dst[b + 4 * t + 2 * h + 1] = d * tq2t_lut_val(2 * idx + 1);
+            }
+        }
+    }
+}
+
+// TQK dequant: 32 steps of 4 weights per 128-weight block (two pairs per step).
+void deq_tqk(const uint8_t* src, float* dst, uint64_t n, int k) {
+    constexpr int nsteps = 32;
+    const size_t bsize = 2 + 4 * k;
+    for (uint64_t b = 0; b < n; b += 128, src += bsize) {
+        const float d = scale_at(src);
+        const uint8_t* qs = src + 2;
+        for (int t = 0; t < nsteps; ++t) {
+            const uint32_t s = tqk_state(qs, k, t);
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t idx = tq2t_hyb_index(2 * s + h);
+                dst[b + 4 * t + 2 * h] = d * tq2t_lut_val(2 * idx + 0);
+                dst[b + 4 * t + 2 * h + 1] = d * tq2t_lut_val(2 * idx + 1);
+            }
+        }
+    }
+}
+
+
 // ---- AVX2 forms of the grid and nibble formats --------------------------------------------------
 // The scalar decoders above are the reference; these produce the same BITS, not "close": every value is one float multiply of an exactly
 // converted integer by a scale computed with the scalar code's own expression (copied, not rearranged), and a sign flip, which is exact.
@@ -927,6 +1022,12 @@ bool supported(uint32_t type) {
         case Type::Q2_0:
         case Type::MXFP4:
         case Type::NVFP4:
+        case Type::TQ2_T:
+        case Type::TQK6:
+        case Type::TQK7:
+        case Type::TQP5:
+        case Type::TQP6:
+        case Type::TQP7:
             return true;
         default:
             return false;
@@ -983,6 +1084,12 @@ bool dequant_row_ref(uint32_t type, const uint8_t* src, float* dst, uint64_t n) 
         case Type::Q2_0: deq_q2_0(src, dst, n); return true;
         case Type::MXFP4: deq_mxfp4(src, dst, n); return true;
         case Type::NVFP4: deq_nvfp4(src, dst, n); return true;
+        case Type::TQ2_T: deq_tq2_t(src, dst, n); return true;
+        case Type::TQK6: deq_tqk(src, dst, n, 6); return true;
+        case Type::TQK7: deq_tqk(src, dst, n, 7); return true;
+        case Type::TQP5: deq_tqp(src, dst, n, 5); return true;
+        case Type::TQP6: deq_tqp(src, dst, n, 6); return true;
+        case Type::TQP7: deq_tqp(src, dst, n, 7); return true;
         default: return false;
     }
 }

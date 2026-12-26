@@ -31,4 +31,4 @@ lists.
 
   (`#` instead of `//` in Python and shell.)
 
-Questions about licensing, or about a commercial license: **info@mazemaker.dev**.
+Questions about licensing, or about a commercial license: **info@mazemaker.online**.

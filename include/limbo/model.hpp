@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "limbo/gguf.hpp"
+#include "limbo/architecture_contract.hpp"
 
 namespace limbo::model {
 
@@ -163,6 +164,10 @@ public:
     uint64_t total_bytes() const { return total_bytes_; }
     uint64_t role_bytes(std::string_view role) const;
 
+    // The canonical per-layer classification (LSP-22): one verified vector — CPU reference, GPU plane
+    // selection, KV planning and the SWA ring read this instead of re-deriving the file's declarations.
+    const CanonicalArchitecture& architecture() const { return arch_; }
+
 private:
     Model() = default;
     bool build(std::string* err);
@@ -182,6 +187,7 @@ private:
     std::vector<int> full_layers_, linear_layers_;
     std::vector<std::string> unclaimed_;
     Geometry geo_;
+    CanonicalArchitecture arch_;
     uint64_t total_bytes_ = 0;
 };
 

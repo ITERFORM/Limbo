@@ -501,6 +501,19 @@ bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::s
         return total;
     };
 
+    // The VRAM cache is worth its bytes only if the card can compute the experts it would hold: the resident
+    // path (q4e_moe) runs them through gemv_experts, which refuses a type the kernels do not carry. A type
+    // sb_bytes() returns 0 for -- the TQ trellis formats without a device decode -- can never be computed
+    // from the slab, so carving it is dead weight and the warm-up's dry pass would die on the first resident
+    // expert. Leave those to the RAM tier and the CPU lane instead; the RAM tier below still holds them.
+    bool vram_experts_useful = true;
+    for (int l = 0; l < nl && vram_experts_useful; ++l) {
+        const Layer& y = L[size_t(l)];
+        if (!gemv_supported(y.geh.type) || !gemv_supported(y.ueh.type) || !gemv_supported(y.deh.type))
+            vram_experts_useful = false;
+    }
+    if (!vram_experts_useful) vram_budget = 0;
+
     // Tier 1, VRAM. Take what the card gives: the desktop and another engine share it, and a smaller cache is
     // a slower decode rather than a broken one.
     if (vram_budget > 0) {
@@ -654,6 +667,18 @@ bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::s
         if (err) *err = "gpu: cannot create the expert copy stream";
         return false;
     }
+    {   // LSP-16: a low-priority stream of its own for the rebalance's down-plane fills, so they overlap the up
+        // fills instead of queueing behind them on the copy stream. A refused priority is not an error: the stream
+        // simply runs unprioritised, and without a stream at all the overlap manager falls back to one stream.
+        int lo = 0, hi = 0;
+        (void)cudaDeviceGetStreamPriorityRange(&lo, &hi);
+        if (cudaStreamCreateWithPriority(&qq.fill_stream, cudaStreamNonBlocking, lo) != cudaSuccess) {
+            (void)cudaGetLastError();
+            qq.fill_stream = nullptr;
+        }
+    }
+    if (qq.fill_stream)
+        qq.fill_ov_ok = qq.fill_ov.init(reinterpret_cast<uint64_t>(qq.cstream), reinterpret_cast<uint64_t>(qq.fill_stream));
     {
         if (const char* d = std::getenv("LIMBO_Q4E_DMA_MIN")) qq.dma_min = std::atoi(d);
         if (const char* d = std::getenv("LIMBO_Q4E_PCIE_SHARE")) qq.pcie_share = float(std::atof(d));
@@ -698,6 +723,16 @@ bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::s
             if (err) *err = "gpu: cannot create the promotion events";
             return false;
         }
+    // LSP-20: the slot map is the routing metadata every decode lookup reads -- one persisting access-policy
+    // window on the compute stream that reads it (the carve-out was sized once when the pipeline backends
+    // registered; one window per stream is the CUDA semantic, so this is the window this stream carries).
+    {
+        L2CachePolicyConfig l2c;
+        l2c.enabled = true;
+        qq.l2_pol.init(l2c);
+        if (qq.slot_map_d)
+            (void)qq.l2_pol.apply_policy(stream, qq.slot_map_d, sizeof(int32_t) * size_t(nl) * size_t(ne));
+    }
     return q4e_cache_warm(err);
 }
 
@@ -973,7 +1008,20 @@ void Gpu::Impl::q4e_rebalance() {
                 if (s.expert_of[size_t(t)] != -1) continue;
                 const uint64_t ex = static_cast<uint32_t>(out[i]);
                 uint8_t* dst = s.base + uint64_t(t) * s.blob;
-                if (cudaMemcpyAsync(dst, y.geh.p + ex * y.ge_bytes, y.ge_bytes, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+                // LSP-16: gate+up is the up plane (two pinned host buffers into one contiguous slab), the down
+                // projection is the down plane; the overlap manager splits them across the copy stream and the
+                // fill stream. A refused split falls back to one stream -- the schedule stays correct, only the
+                // overlap is lost; with no overlap manager the plain copies run as before.
+                if (qq.fill_ov_ok) {
+                    DownWeightConfig cfg;
+                    cfg.rows = s.n_slots;   // the slab's rows: this fill is part of a multi-row rebalance
+                    cfg.planes = 2;
+                    cfg.fused_slab = true;
+                    const FillSegment up[2] = {{y.geh.p + ex * y.ge_bytes, dst, y.ge_bytes},
+                                               {y.ueh.p + ex * y.ge_bytes, dst + s.ge, y.ge_bytes}};
+                    const FillSegment dn[1] = {{y.deh.p + ex * y.de_bytes, dst + 2 * s.ge, y.de_bytes}};
+                    (void)qq.fill_ov.split_fill(cfg, up, 2, dn, 1);
+                } else if (cudaMemcpyAsync(dst, y.geh.p + ex * y.ge_bytes, y.ge_bytes, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
                     cudaMemcpyAsync(dst + s.ge, y.ueh.p + ex * y.ge_bytes, y.ge_bytes, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
                     cudaMemcpyAsync(dst + 2 * s.ge, y.deh.p + ex * y.de_bytes, y.de_bytes, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess)
                     break;
@@ -999,6 +1047,7 @@ void Gpu::Impl::q4e_rebalance() {
             ++swaps;
         }
     }
+    if (qq.fill_ov_ok) qq.fill_ov.wait_for_down();   // the copy stream waits for the down planes before the sync below
     (void)cudaStreamSynchronize(qq.cstream);
     qq.profile_save();
     if (std::getenv("LIMBO_Q4E_PF_LOG"))
@@ -1017,6 +1066,7 @@ void Gpu::Impl::q4e_cache_close() {
     Q4e& qq = q;
     // The run's execution plan (mode + placement decisions), recorded for audit/reproduction.
     std::fprintf(stderr, "q4e execution plan: %s\n", exec_plan.describe().c_str());
+    qq.l2_pol.clear();   // the access-policy window goes with the stream that carried it (still alive here; ~Impl destroys it after)
     qq.profile_save();
     qq.ple_ahead.join();
     qq.fill_stop.store(true, std::memory_order_release);
@@ -1027,6 +1077,11 @@ void Gpu::Impl::q4e_cache_close() {
     qq.pr_ev.clear();
     if (qq.cstream) (void)cudaStreamDestroy(qq.cstream);
     qq.cstream = nullptr;
+    if (qq.fill_stream) {
+        (void)cudaStreamSynchronize(qq.fill_stream);
+        (void)cudaStreamDestroy(qq.fill_stream);
+        qq.fill_stream = nullptr;
+    }
     for (Q4e::Slab& s : qq.slab)
         if (s.ram) {
             auto it = q4e_hp_ptrs().find(s.ram);
@@ -2695,18 +2750,39 @@ bool Gpu::Impl::commit_q4e_runs(const int* keep) {
 
 // Every decode kernel launched once with no wait spinning: a kernel's first launch blocks until the context is idle, so one
 // first launched behind a doorbell wait stalls the pass. The caller resets the device state.
-bool Gpu::q4e_warm() {
+bool Gpu::q4e_warm(std::string* err) {
     Impl& I = *p_;
     if (!I.q4e) return true;
     int32_t tok[Impl::kQ4eBatch];
     int seq[Impl::kQ4eBatch], pos[Impl::kQ4eBatch];
     for (int i = 0; i < Impl::kQ4eBatch; ++i) tok[i] = 220, seq[i] = 0, pos[i] = i;
     I.q.dry = true;
+    const char* stage = "single-token step";
     bool ok = I.step_q4e(tok[0], 0, true);
-    for (int T = 1; ok && T <= std::min(Impl::kQ4eRows, n_ctx()); ++T) ok = q4e_step_rows(tok, T, 0, false) && q4e_commit(T);
-    if (ok && I.qrw.ready) ok = I.step_q4e_batch(seq, tok, pos, nullptr, std::min(I.row_cap, n_ctx()));
-    ok = ok && cudaStreamSynchronize(I.stream) == cudaSuccess;
+    for (int T = 1; ok && T <= std::min(Impl::kQ4eRows, n_ctx()); ++T) {
+        stage = "row window";
+        ok = q4e_step_rows(tok, T, 0, false) && q4e_commit(T);
+    }
+    if (ok && I.qrw.ready) {
+        stage = "batch step";
+        ok = I.step_q4e_batch(seq, tok, pos, nullptr, std::min(I.row_cap, n_ctx()));
+    }
+    cudaError_t sync_err = cudaSuccess;
+    if (ok) {
+        stage = "stream sync";
+        sync_err = cudaStreamSynchronize(I.stream);
+        ok = sync_err == cudaSuccess;
+    }
     I.q.dry = false;
+    if (!ok && err) {
+        // The step kernels report a refused operand by returning false without a CUDA error (the launch
+        // helpers consume cudaGetLastError themselves); only a stream-sync failure leaves one here. Name
+        // the stage either way -- that is what was missing when the warm-up died silently.
+        const cudaError_t e = sync_err != cudaSuccess ? sync_err : cudaGetLastError();
+        *err = std::string("gpu: the warm-up pass failed at the ") + stage +
+               (e != cudaSuccess ? std::string(": ") + cudaGetErrorString(e)
+                                 : std::string(" (a kernel refused its operands -- check the weight types)"));
+    }
     return ok;
 }
 

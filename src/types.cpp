@@ -24,6 +24,10 @@ constexpr TypeInfo kTypes[] = {
     {Type::TQ2_0, "TQ2_0", 256, 66},   {Type::MXFP4, "MXFP4", 32, 17},
     {Type::NVFP4, "NVFP4", 64, 36},    {Type::Q1_0, "Q1_0", 128, 18},
     {Type::Q2_0, "Q2_0", 64, 18},
+    {Type::TQ2_T, "TQ2_T", 128, 34},
+    {Type::TQK6, "TQK6", 128, 26},     {Type::TQK7, "TQK7", 128, 30},
+    {Type::TQP5, "TQP5", 128, 42},     {Type::TQP6, "TQP6", 128, 50},
+    {Type::TQP7, "TQP7", 128, 58},
 };
 }  // namespace
 
