@@ -202,18 +202,45 @@ __global__ void select_k(const float* scores, size_t stride, int32_t* sel, const
         for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
         __syncthreads();
         for (int j = threadIdx.x; j < nv; j += blockDim.x) {
-            const uint32_t k = key_of(sc[j]);
+            const uint32_t k = key_of(__ldg(sc + j));
             if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255], 1);
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            int cum = 0, b = 255;
-            for (; b > 0; --b) {
-                if (cum + hist[b] >= rem) break;
-                cum += hist[b];
+        // Parallel reverse prefix scan over 256 bins using the first 256 threads (zero serial loop by thread 0).
+        if (threadIdx.x < 256) {
+            const int b = 255 - int(threadIdx.x);
+            const int c = hist[b];
+            int incl = c;
+            int wsum = c;
+            const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int v = __shfl_up_sync(0xffffffffu, incl, o);
+                if (lane >= o) incl += v;
             }
-            s_prefix = prefix | (uint32_t(b) << shift);
-            s_rem = rem - cum;
+            wsum = __shfl_sync(0xffffffffu, incl, 31);
+            if (lane == 31) sh[wid] = wsum;
+        }
+        __syncthreads();
+        if (threadIdx.x < 256) {
+            const int b = 255 - int(threadIdx.x);
+            const int c = hist[b];
+            const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+            int prev_w = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) if (w < wid) prev_w += sh[w];
+            int incl = c;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int v = __shfl_up_sync(0xffffffffu, incl, o);
+                if (lane >= o) incl += v;
+            }
+            const int total_after = prev_w + incl;
+            const int total_before = total_after - c;
+            if ((total_before < rem && total_after >= rem) || (b == 0 && total_after < rem)) {
+                s_prefix = prefix | (uint32_t(b) << shift);
+                s_rem = rem - total_before;
+            }
         }
         __syncthreads();
         prefix = s_prefix;
