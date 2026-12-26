@@ -27,7 +27,7 @@ __device__ __forceinline__ bool better_s(float v1, int i1, float v2, int i2) { r
 template <int NI>
 __global__ void __launch_bounds__(256) rmsnorm_k(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int n,
                                                  float eps, int y_stride, int x_stride) {
-    __shared__ double sm[8];
+    __shared__ float sm[8];
     const int t = threadIdx.x;
     // blockIdx.y: the segment of the row (a hyper-connection stack's stream), each with its own weights
     x += static_cast<int64_t>(blockIdx.x) * x_stride + static_cast<int64_t>(blockIdx.y) * n;
@@ -41,21 +41,21 @@ __global__ void __launch_bounds__(256) rmsnorm_k(const float* __restrict__ x, co
         xv[i] = j < nv ? *reinterpret_cast<const float4*>(x + 4 * j) : make_float4(0.f, 0.f, 0.f, 0.f);
         wv[i] = j < nv ? __ldg(reinterpret_cast<const float4*>(w + 4 * j)) : make_float4(0.f, 0.f, 0.f, 0.f);
     }
-    double ss = 0;
+    float ss = 0.f;
 #pragma unroll
     for (int i = 0; i < NI; ++i) {
-        ss += static_cast<double>(xv[i].x) * xv[i].x;
-        ss += static_cast<double>(xv[i].y) * xv[i].y;
-        ss += static_cast<double>(xv[i].z) * xv[i].z;
-        ss += static_cast<double>(xv[i].w) * xv[i].w;
+        ss = fmaf(xv[i].x, xv[i].x, ss);
+        ss = fmaf(xv[i].y, xv[i].y, ss);
+        ss = fmaf(xv[i].z, xv[i].z, ss);
+        ss = fmaf(xv[i].w, xv[i].w, ss);
     }
     ss = wsum(ss);
     if ((t & 31) == 0) sm[t >> 5] = ss;
     __syncthreads();
-    double tot = 0;
+    float tot = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) tot += sm[i];
-    const float inv = static_cast<float>(1.0 / sqrt(tot / n + static_cast<double>(eps)));
+    const float inv = rsqrtf(tot / static_cast<float>(n) + eps);
 #pragma unroll
     for (int i = 0; i < NI; ++i) {
         const int j = t + i * 256;
