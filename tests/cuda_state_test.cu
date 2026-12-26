@@ -115,6 +115,12 @@ int main() {
         std::printf("SKIP cuda_state_test: cannot open %s: %s\n", path.c_str(), err.c_str());
         return 0;
     }
+    // A qwen4exp model promotes experts between VRAM, pinned RAM, and the CPU lane on a timing deadline;
+    // freeze promotion/prefetch/DMA split (unless overridden by the caller) so repeated runs execute on
+    // the same engine and bit-exact checks test conversation state rather than cache churn.
+    ::setenv("LIMBO_Q4E_PROMOTE", "0", 0);
+    ::setenv("LIMBO_Q4E_PREFETCH", "0", 0);
+    ::setenv("LIMBO_Q4E_DMA_MIN", "0", 0);
     constexpr int kCtx = 512;
     auto gpu = Gpu::open(*model, kCtx, static_cast<uint64_t>(14.6e9), &err, limbo::cuda::KvFormat::F16, 6);
     CHECK(gpu != nullptr, "the engine opens");
