@@ -183,7 +183,7 @@ int main() {
             std::string cpath = tmp_path("corrupt.bin");
             {
                 std::FILE* f = std::fopen(cpath.c_str(), "wb");
-                if (f) { std::fwrite(raw.data(), 1, raw.size(), f); std::fclose(f); }
+                if (f) { size_t nw = std::fwrite(raw.data(), 1, raw.size(), f); (void)nw; std::fclose(f); }
             }
             std::string cerr;
             Corpus* c = Corpus::open(cpath, &cerr);
@@ -221,13 +221,13 @@ int main() {
             long n = std::ftell(f);
             std::fseek(f, 0, SEEK_SET);
             raw.resize(static_cast<size_t>(n));
-            std::fread(raw.data(), 1, raw.size(), f);
+            size_t nr = std::fread(raw.data(), 1, raw.size(), f); (void)nr;
             std::fclose(f);
         }
         auto refused = [&](const std::vector<uint8_t>& data, const char* name) {
             std::string p = tmp_path(name);
             std::FILE* f = std::fopen(p.c_str(), "wb");
-            std::fwrite(data.data(), 1, data.size(), f);
+            size_t nwr = std::fwrite(data.data(), 1, data.size(), f); (void)nwr;
             std::fclose(f);
             std::string e;
             Corpus* c = Corpus::open(p, &e);

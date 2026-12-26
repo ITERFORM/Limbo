@@ -66,6 +66,10 @@ jobs:
           mkdir -p build/tmp
           for src in tests/*_test.cpp; do
             name="$(basename "${src%.cpp}")"
+            # Mirror the Makefile: tq_parity_test.cpp needs the non-vendored reference
+            # (deps/tq-ref/tq_ref.c); the Makefile excludes it from TEST_SRCS when absent,
+            # so skip it here too (building it without the reference fails).
+            if [ "$name" = "tq_parity_test" ] && [ ! -f deps/tq-ref/tq_ref.h ]; then continue; fi
             bin="build/bin/tests/$name"
             if ! make "$bin"; then echo "::error::build failed: $name"; rc=1; continue; fi
             echo "== $name"
