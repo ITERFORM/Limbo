@@ -43,7 +43,12 @@ L2WindowBackend* l2_window_backend() {
     return slot().get();
 }
 
-L2CachePolicyManager::~L2CachePolicyManager() { clear(); }
+L2CachePolicyManager::~L2CachePolicyManager() {
+    try {
+        clear();
+    } catch (...) {
+    }
+}
 
 // Caller holds mutex_.
 void L2CachePolicyManager::clear_locked() {
