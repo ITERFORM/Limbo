@@ -1102,11 +1102,24 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
         bool ensure(Gpu::Impl& I, int need, uint64_t pk, uint64_t pv, uint64_t pks, uint64_t pvs) {
             if (need > qpf.hstage_cap || !qpf.hstage_kq) {
                 const int alloc_p = std::max(need, 64);
+                const size_t bk = size_t(pk) * uint64_t(alloc_p);
+                const size_t bv = size_t(pv) * uint64_t(alloc_p);
+                const size_t bks = size_t(pks) * uint64_t(alloc_p) * sizeof(uint16_t);
+                const size_t bvs = size_t(pvs) * uint64_t(alloc_p) * sizeof(uint16_t);
+                const size_t need_bytes = bk + bv + bks + bvs;
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_bytes + (64ull << 20)) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
                 int8_t* nkq = I.dalloc<int8_t>(pk * uint64_t(alloc_p));
-                int8_t* nvq = I.dalloc<int8_t>(pv * uint64_t(alloc_p));
-                uint16_t* nks = I.dalloc<uint16_t>(pks * uint64_t(alloc_p));
-                uint16_t* nvs = I.dalloc<uint16_t>(pvs * uint64_t(alloc_p));
-                if (!nkq || !nvq || !nks || !nvs) return false;
+                int8_t* nvq = nkq ? I.dalloc<int8_t>(pv * uint64_t(alloc_p)) : nullptr;
+                uint16_t* nks = nvq ? I.dalloc<uint16_t>(pks * uint64_t(alloc_p)) : nullptr;
+                uint16_t* nvs = nks ? I.dalloc<uint16_t>(pvs * uint64_t(alloc_p)) : nullptr;
+                if (!nkq || !nvq || !nks || !nvs) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
                 qpf.hstage_kq = nkq;
                 qpf.hstage_vq = nvq;
                 qpf.hstage_ks = nks;
