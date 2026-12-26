@@ -162,7 +162,7 @@ static std::string geometry_refusal(const Cfg& c, int n_ctx, bool dense, bool q4
 // GEOMETRY-REFUSAL-END
 
 std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err, KvFormat kv_fmt, int pool_pages,
-                               bool q4e_mtp, int slots, int max_ctx_arg, int kv_resident) {
+                               bool q4e_mtp, int slots, int max_ctx_arg) {
     std::unique_ptr<Gpu> g(new Gpu());
     g->p_ = std::make_unique<Impl>();
     Impl& I = *g->p_;
@@ -345,6 +345,13 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
         for (int l = 0; l < c.n_layer_main; ++l) {
             Layer& y = I.L[static_cast<size_t>(l)];
             y.full = geo.is_full_attention(l);
+            y.sliding = m.architecture().is_sliding(l);
+            y.window = m.architecture().window_at(l);
+            // The ring's per-layer widths: head_dim_swa models carry a smaller KV head dim on the
+            // sliding layers, and the file may give per-layer KV head counts. Both default to the
+            // model-wide values when the file declares none.
+            y.n_head_kv = geo.n_head_kv_at(l);
+            y.hd = (y.sliding && geo.head_dim_swa > 0) ? geo.head_dim_swa : geo.head_dim;
             y.attn_norm = reinterpret_cast<const float*>(put(need(l, "attn_norm.weight"), true).p);
             y.post_norm = reinterpret_cast<const float*>(put(need(l, "post_attention_norm.weight"), true).p);
             if (y.full) {
@@ -414,6 +421,10 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
         for (int l = 0; l < c.n_layer_main; ++l) {
             Layer& y = I.L[static_cast<size_t>(l)];
             y.full = geo.is_full_attention(l);
+            y.sliding = m.architecture().is_sliding(l);
+            y.window = m.architecture().window_at(l);
+            y.n_head_kv = geo.n_head_kv_at(l);
+            y.hd = (y.sliding && geo.head_dim_swa > 0) ? geo.head_dim_swa : geo.head_dim;
             y.gdn_sig = true;
             hc_mod(l, "hc_attn", &y.hca);
             hc_mod(l, "hc_ffn", &y.hcf);
@@ -819,8 +830,7 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
         // sparse indexer's pool and the split-decode partials, ~3 KiB a position; and the MTP block
         {
             const KvFormat pf_fmt = kv_fmt == KvFormat::Q8 ? KvFormat::Q8 : KvFormat::F16;
-            const int kv_res_pos = (kv_resident > 0 && pf_fmt == KvFormat::Q8) ? std::min(n_ctx, kv_resident) : n_ctx;
-            const uint64_t ctx_b = uint64_t(kv_res_pos + 512) * (I.page_bytes(pf_fmt) / 256) + uint64_t(n_ctx + 512) * 3072;
+            const uint64_t ctx_b = uint64_t(n_ctx + 512) * (I.page_bytes(pf_fmt) / 256 + 3072);
             vram_budget = vram_budget > ctx_b ? vram_budget - ctx_b : 0;
             uint64_t pf = 0;
             // the MTP layer beside the slab (its tensors, its K/V and rows), from an external file or built-in blk.<mtp_layer>
@@ -874,10 +884,7 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
     }
     g->reset();
     if (q4e) {
-        if (!g->q4e_warm()) {
-            if (err) *err = "gpu: the warm-up pass failed";
-            return nullptr;
-        }
+        if (!g->q4e_warm(err)) return nullptr;
         g->reset();
     }
     CU_TRY(cudaStreamSynchronize(I.stream), "init");
@@ -907,6 +914,19 @@ void Gpu::reset() {
         cudaMemsetAsync(I.q.phist, 0, size_t(I.q.kern - 1) * size_t(I.q.ngram) * size_t(I.q.hc) * size_t(c.n_embd) * sizeof(float), I.stream);
         std::fill(I.q.tok_hist.begin(), I.q.tok_hist.end(), int32_t(-1));
     }
+    // The SWA ring's logical write heads restart with the context: a reset() is a fresh conversation, so
+    // every slot's ring begins at logical position 0 again (the ring planes themselves are zeroed
+    // when they are carved; the heads are the only state that could survive a reset by accident).
+    if (I.ring_ov) {
+        const int n_sl = I.ring_ov->config().n_swa_layers;
+        for (size_t h = 0; h < I.st.slots.size(); ++h) {
+            I.st.slots[h].ring_write_pos.assign(n_sl, 0);
+            for (int ri = 0; ri < n_sl; ++ri) I.ring_ov->set_write_pos(int(h), ri, 0);
+        }
+    }
+    // Limbus: the sealed watermarks restart with the context -- a reset() is a fresh conversation, so every
+    // slot seals its interior again from the staging rings as it is written back.
+    if (I.kv.fmt == KvFormat::Limbus && !I.seal_w.empty()) std::fill(I.seal_w.begin(), I.seal_w.end(), kSealSinkTokens);
     cudaStreamSynchronize(I.stream);
 }
 

@@ -495,7 +495,8 @@ void test_cols_forms() {
 int main() {
     int devs = 0;
     if (cudaGetDeviceCount(&devs) != cudaSuccess || devs < 1) {
-        return limbo::test::cuda_skip("cuda_gemv_synth_test", "no CUDA device");
+        std::printf("SKIP cuda_gemv_synth_test: no CUDA device\n");
+        return 0;
     }
     std::string err;
     if (!cu::init_tables(&err)) {

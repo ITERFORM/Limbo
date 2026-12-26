@@ -153,9 +153,7 @@ void attn_prep_rows_q8(const float* qfull, const float* kbuf, const float* vbuf,
 // Q8 -> f16 for the window [k0, k0 + n_rows) of one layer's cache: K [row][kv head][256], V transposed [kv head][256][wp]; positions
 // at or past valid_end become 0. n_rows a multiple of 32.
 void kv_expand_window(const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, __half* kw, __half* vw, int k0,
-                      int n_rows, int valid_end, int n_head_kv, int wp, cudaStream_t s, const int* pt = nullptr,
-                      int res_pages = 0, const int8_t* hkq = nullptr, const uint16_t* hks = nullptr,
-                      const int8_t* hvq = nullptr, const uint16_t* hvs = nullptr);
+                      int n_rows, int valid_end, int n_head_kv, int wp, cudaStream_t s, const int* pt = nullptr);
 // The same two over a Q4 cache: the prep rotates the query, the key and the value and writes 4-bit codes; the expansion's keys
 // stay rotated (the rotated query scores them as the plain pair) and its values are rotated back.
 void attn_prep_rows_q4(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out,
@@ -219,5 +217,13 @@ void ple_conv_silu_rows(const float* nrm, float* hist, const float* taps, float*
 
 // st[i] += a[i] + b[i]: the PLE block's write into the residual stack.
 void add_into(float* st, const float* a, const float* b, int n, cudaStream_t s);
+
+// Limbus (LSP-08) device codec entry points: encode the sealed interior of one layer from f16 K/V and
+// decode a block back to floats (used by the GPU round-trip test; the attention kernel decodes on the fly).
+namespace limbo::cuda::dec {
+bool seal_encode_blocks(const float* kbuf, const float* vbuf, uint8_t* kq, uint16_t* ks, uint16_t* km,
+                        uint8_t* vq, uint16_t* vs, uint16_t* vm, int n_ctx, int n_head_kv, int hd,
+                        int n_blocks, int first_block, int count, int stage_mask, const int* pt, cudaStream_t s);
+}  // namespace limbo::cuda::dec
 
 }  // namespace limbo::cuda::ops

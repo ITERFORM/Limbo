@@ -56,6 +56,7 @@
 #include "limbo/step.hpp"
 #include "limbo/tok.hpp"
 #include "limbo/vision.hpp"
+#include "limbo/vision_tower.hpp"
 #include "limbo/vlog.hpp"
 
 namespace limbo::gguf {
@@ -478,7 +479,8 @@ private:
     const chat::Renderer& tpl_;
     // Vision (--mmproj): the projector, its image LRU, and the <|image_pad|> token the template renders.
     // vision_ready_: the backend takes image rows AND the projector opened AND the placeholder exists.
-    std::unique_ptr<vision::Projector> pj_;
+    // The tower (LSP-23) owns the mmproj Projector and the encode seam; the Store keys prepared images.
+    std::unique_ptr<VisionTower> vtower_;
     std::unique_ptr<vision::Store> vstore_;
     bool vision_ready_ = false;
     int32_t image_pad_id_ = -1;
@@ -525,12 +527,19 @@ struct MainOptions {
     int threads = 6;
     double min_free_gb = 0;     // the GPU entry's VRAM floor (--min-free-gb; 0: the model's weights + 1 GiB); the CPU entry has none
     std::string kv = "auto";    // the GPU entry's K/V cache format (--kv auto|f16|q8|q4; limbo::cuda::GpuOptions)
-    int kv_resident = 0;        // --kv-resident N: keep N positions of Q8 K/V in VRAM, spill the rest to pinned host RAM (0: all in VRAM)
     int max_ctx = 262144;       // --max-ctx / LIMBO_MAX_CTX: the GPU entry's context cap the operator may raise (the pool then takes what fits)
     int prefill_planes = 2;     // the GPU entry's batched-prefill activation planes (--prefill-planes 1|2|3)
     std::string spec = "auto";  // the GPU entry's speculation (--spec auto|mtp|ngram|off; auto: both, per cycle: MTP when the model has the block and it fits)
     int ngram_n = 0;            // --ngram-n: tokens that must repeat before an ngram draft is made (0: the backend's default)
     int ngram_max = 0;          // --ngram-max: the longest ngram draft, 1..7 (0: 7)
+    std::string suffix_corpus;  // --suffix-corpus: the read-only token corpus for speculation (LSP-01; built by tools/limbo_suffix_build)
+    std::string corpus_build;   // the settled profile's build recipe for suffix_corpus: when the corpus is missing at boot, the serve prints this exact command instead of a bare "file not found"
+    int wide_horizon = 0;       // --wide-horizon: the wide suffix cycle's initial horizon in tokens (LSP-02; 0: 16). The horizon
+                                // grows while wide cycles keep >= 75% and halves under 50%, clamped to [8, 127].
+    // LSP-03: the portfolio's strong-match bypass and tail extension (docs/donors/seppia.md §2.5).
+    double ext_gate = 0;        // --ext-gate: the rate the extended window must beat the base neural one by (0: 1.015; negative: off)
+    int ext_max = 0;            // --ext-max: the longest suffix tail, 0..4 (0: 4; negative: off)
+    int bypass_min = 0;         // --bypass-min: the in-tape match length that overrides the price model (0: 7; 8: off)
     std::string draft_quant = "auto";  // --draft-quant auto|native|q8|bf16
     int draft_vocab = 0;        // --draft-vocab N
     int draft_k = 0;            // --draft-k N
@@ -539,6 +548,7 @@ struct MainOptions {
     std::vector<std::string> draft_alts;   // the zoo's smaller quants of the drafter, best first (the backend fits the best one)
     float loopcd_omega = 0.0f;   // --loopcd-omega OMEGA: the LoopCD-Hidden hidden-state guidance (0: off)
     int loopcd_ref_iter = 1;     // --loopcd-ref-iter K: the loop iteration whose h_r the guidance references (1 = the first pass)
+    bool no_introlevel = false;  // --no-introlevel: never run the fitting sweep when no profile matches (settle safe defaults instead)
     Config cfg;
 };
 

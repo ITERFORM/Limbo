@@ -82,6 +82,18 @@ bool Gpu::Impl::launch_step(bool head) {
                                   I.kv.vs[size_t(l)], I.d_args + 1, 1, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
                 ok &= dec::attention_q8(I.qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)], I.kv.vs[size_t(l)], I.qfull, I.attn,
                                         I.attn_scr, I.d_args + 1, 1, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
+            } else if (I.kv.fmt == KvFormat::Limbus) {
+                // Limbus: write the rope+normed query and the unrotated normed K/V of the new position into the
+                // sink / ring edge planes (no Q4 rotation), stage the layer's copies into its seal staging ring,
+                // then score the sealed interior + the edge planes.
+                dec::attn_prep_limbus(I.qfull, I.kbuf, I.vbuf, y.qn, y.kn, I.qbuf, I.lek[size_t(l)], I.lev[size_t(l)],
+                                     I.d_args + 1, 1, I.n_ctx, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, nullptr, 0,
+                                     nullptr, I.kstage[size_t(l)], I.vstage[size_t(l)], I.d_seal_w);
+                ok &= dec::attention_limbus(I.qbuf, reinterpret_cast<const uint8_t*>(I.kv.kq[size_t(l)]), I.kv.ks[size_t(l)],
+                                           I.kv.km[size_t(l)], reinterpret_cast<const uint8_t*>(I.kv.vq[size_t(l)]), I.kv.vs[size_t(l)],
+                                           I.kv.vm[size_t(l)], I.lek[size_t(l)], I.lev[size_t(l)], I.qfull, I.attn, I.attn_scr,
+                                           I.d_args + 1, 1, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt,
+                                           I.d_seal_w);
             } else {
                 dec::attn_prep(I.qfull, I.kbuf, I.vbuf, y.qn, y.kn, I.qbuf, I.kc[size_t(l)], I.vc[size_t(l)], I.d_args + 1, 1,
                                0, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
@@ -232,7 +244,13 @@ bool Gpu::Impl::ensure_dec_scratch() {
 
 bool Gpu::step(int32_t token, int pos, bool head) {
     Impl& I = *p_;
+    const bool seal = I.kv.fmt == KvFormat::Limbus && !I.q4e;
+    if (seal) {
+        if (!I.ensure_seal_staging()) return false;
+        I.seal_w_push(I.seal_w[I.st.cur], I.stream);  // the kernels split the moving ring from the sealed interior by it
+    }
     if (!I.step_run(token, pos, head)) return false;
+    if (seal) I.seal_progress(I.st.cur, pos + 1);  // the token just written back is committed
     if (I.df && pos >= I.df_from) I.df_ingest(0, 0, 1, pos);  // a failure here only costs the drafter its context
     return true;
 }

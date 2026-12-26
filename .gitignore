@@ -1,6 +1,8 @@
 build/
+deps/
 hf/
 build-*/
+bench/
 bench/raw/
 # Generated corpora: scripts/make_corpus.py reproduces them byte for byte (fixed seeds).
 bench/corpus/random*.txt
@@ -10,6 +12,7 @@ bench/corpus/long.txt
 __pycache__/
 scripts/readme_claims.py
 data/nvfp4/
+data/corpus/
 
 # NVCC build intermediates (gpu.cpp1.ii, gpu.cudafe1.*, gpu.fatbin*, gpu.ptx, gpu.*.cubin, gpu.module_id)
 gpu.*

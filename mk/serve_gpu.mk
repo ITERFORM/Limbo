@@ -11,7 +11,7 @@ TOOL_BINS += $(BIN)/tools/limbo_serve_gpu
 .PHONY: serve-gpu
 serve-gpu: $(BIN)/tools/limbo_serve_gpu
 
-$(BIN)/tools/limbo_serve_gpu: tools/limbo_serve_gpu.cu $(CUDA_LIB) $(LIB) $(wildcard include/limbo/cuda/*.hpp)
+$(BIN)/tools/limbo_serve_gpu: tools/limbo_serve_gpu.cu $(CUDA_LIB) $(LIB) $(BIN)/tools/gguf_info $(wildcard include/limbo/cuda/*.hpp)
 	@mkdir -p $(dir $@)
 	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) $< $(CUDA_LIB) $(LIB) -o $@
 

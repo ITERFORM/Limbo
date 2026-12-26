@@ -22,6 +22,7 @@
 #include "limbo/jinja.hpp"
 #include "limbo/quants.hpp"
 #include "limbo/safetensors.hpp"
+#include "limbo/cuda/tree_spec.hpp"
 #include "limbo/types.hpp"
 #include "ops.hpp"
 
@@ -394,6 +395,107 @@ __global__ void df_walk_k(const float* __restrict__ scores, const int32_t* __res
         pred = best;
     }
 }
+// LSP-06a: the tree shape (node cap / depth cap / branching) is a value of its own -- TreeSpec carries per-node data,
+// not the shape -- read from the environment so an operator can retune the tree without a rebuild. Each LIMBO_TREE_*
+// var overrides the caller's cap and is clamped to the device constants; LIMBO_TREE_NODES=8 + LIMBO_TREE_BRANCHING=1
+// + LIMBO_TREE_DEPTH=7 reproduces the old greedy chain through the tree code path.
+struct TreeShape {
+    int nodes = 1;
+    int depth = 1;
+    int branching = 2;
+};
+static TreeShape tree_shape(int max_nodes, int max_depth, int branching_factor) {
+    // Clamp to the device constants: the kernel's masks/scratch are sized for kMaxTreeNodes/kMaxTreeDepth/kMaxTreeWidth.
+    TreeShape s;
+    s.nodes = max(max_nodes, 1);
+    s.depth = max(max_depth, 1);
+    s.branching = max(branching_factor, 2);
+    if (s.nodes > kMaxTreeNodes) s.nodes = kMaxTreeNodes;
+    if (s.depth > kMaxTreeDepth) s.depth = kMaxTreeDepth;
+    if (s.branching > kMaxTreeWidth) s.branching = kMaxTreeWidth;
+    if (const char* e = std::getenv("LIMBO_TREE_NODES")) {
+        if (int v = std::atoi(e)) s.nodes = max(1, min(v, kMaxTreeNodes));
+    }
+    if (const char* e = std::getenv("LIMBO_TREE_DEPTH")) {
+        if (int v = std::atoi(e)) s.depth = max(1, min(v, kMaxTreeDepth));
+    }
+    if (const char* e = std::getenv("LIMBO_TREE_BRANCHING")) {
+        if (int v = std::atoi(e)) s.branching = max(1, min(v, kMaxTreeWidth));
+    }
+    return s;
+}
+
+// LSP-06: tree walk. Same scoring lattice as df_walk_k, but instead of picking one greedy chain it explores the
+// top-k candidates at each depth and builds a verify-tree (TreeSpec). Breadth-first from the root (anchor): at each
+// level it expands the front node's top-k candidates, stopping at max_nodes or max_depth. Each node's attn_mask is a
+// window-relative position extent (prefix_bits(depth+1)) — what attn_part_tree_kernel consumes — and node_to_row is
+// the identity (a tree node doubles as its verify row).
+__global__ void df_walk_tree_k([[maybe_unused]] const float* __restrict__ scores, const int32_t* __restrict__ ti, int top_k,
+                                int n_rows, int pos0, int32_t anchor_token, TreeSpec* __restrict__ tree,
+                                int max_nodes, int max_depth, int branching_factor) {
+    if (threadIdx.x != 0) return;
+    
+    // Initialize root node
+    tree->num_nodes = 1;
+    tree->max_depth = 0;
+    tree->tokens[0] = anchor_token;
+    tree->pos[0] = pos0;
+    tree->parent[0] = -1;
+    tree->depth[0] = 0;
+    tree->attn_mask[0] = 1ULL;  // root attends to itself
+    tree->child_mask[0] = 0;
+    tree->node_to_row[0] = 0;
+    
+    // Breadth-first exploration using a simple queue
+    int queue[64];  // max 64 nodes
+    int queue_head = 0, queue_tail = 0;
+    queue[queue_tail++] = 0;  // start with root
+    
+    int node_idx = 1;
+    while (queue_head < queue_tail && node_idx < max_nodes) {
+        int parent_idx = queue[queue_head++];
+        int parent_depth = tree->depth[parent_idx];
+        
+        if (parent_depth >= max_depth) continue;
+        
+       int row = parent_depth;
+       if (row >= n_rows) continue;
+       
+        // Explore top-k candidates for this node's row. The token ids come straight from the
+        // top-k lattice (ti); the score lattice is not needed to shape the tree, only to rank.
+       int explored = 0;
+        for (int j = 0; j < top_k && explored < branching_factor && node_idx < max_nodes; ++j) {
+            // Create child node
+            tree->tokens[node_idx] = ti[row * top_k + j];
+            tree->pos[node_idx] = pos0 + parent_depth + 1;
+            tree->parent[node_idx] = (int8_t)parent_idx;
+            tree->depth[node_idx] = (int8_t)(parent_depth + 1);
+            tree->node_to_row[node_idx] = node_idx;  // linear mapping for now
+            
+            // Attention mask: window-relative position bits. attn_part_tree_kernel makes bit
+            // `abs_pos - tree_pos0` visible, so a node at depth d sees positions 0..d -- its ancestors
+            // (exactly one per depth 0..d-1) and itself. KV slots are shared per depth, so position j holds
+            // the last node written at depth j and the mask cannot single out an ancestor there; the extent is
+            // therefore every position up to d. On a linear chain this is identical to the node-index mask
+            // (node i sits at depth i); on a branching tree it stays consistent with the kernel's semantics.
+            const int d = parent_depth + 1;
+            tree->attn_mask[node_idx] = prefix_bits(d + 1);
+            tree->child_mask[node_idx] = 0;
+            // Update parent's child mask
+            tree->child_mask[parent_idx] |= (1ULL << node_idx);
+            
+            if (parent_depth + 1 > tree->max_depth) {
+                tree->max_depth = parent_depth + 1;
+            }
+            
+            node_idx++;
+            queue[queue_tail++] = node_idx - 1;
+            explored++;
+        }
+    }
+    
+    tree->num_nodes = node_idx;
+}
 
 }  // namespace
 
@@ -431,9 +533,12 @@ struct Dflash::Impl {
           *attn = nullptr, *o = nullptr, *x1 = nullptr, *hn = nullptr, *g = nullptr, *u = nullptr, *h = nullptr, *dn = nullptr, *gate = nullptr, *part = nullptr,
           *logits = nullptr, *pv = nullptr, *tv = nullptr, *scores = nullptr, *conf = nullptr, *xin = nullptr, *g2 = nullptr, *conf_h = nullptr;
     int32_t *tok = nullptr, *pi = nullptr, *ti = nullptr, *res = nullptr, *res_h = nullptr;
-    __nv_bfloat16 *stage0 = nullptr, *stage1 = nullptr;
-    int stage1_rows = 0;
-    struct Slot {
+   __nv_bfloat16 *stage0 = nullptr, *stage1 = nullptr;
+   int stage1_rows = 0;
+    // LSP-06: tree speculation buffers
+    TreeSpec *d_tree = nullptr;  // device TreeSpec
+    TreeSpec *h_tree = nullptr;  // pinned host TreeSpec
+   struct Slot {
         __half* kv = nullptr;
         int lo = 0, n = 0;
     };
@@ -444,18 +549,20 @@ struct Dflash::Impl {
         if (prof_n > 0) {
             for (const auto& e : prof) std::fprintf(stderr, "dflash prof: %-14s %7.3f ms per draft\n", e.first.c_str(), e.second / double(prof_n));
         }
-        if (s) cudaStreamSynchronize(s);
-        if (arena) cudaFree(arena);
-        if (farena) cudaFree(farena);
-        if (scratch) cudaFree(scratch);
-        if (stage0) cudaFree(stage0);
-        if (stage1) cudaFree(stage1);
-        if (pred_host) cudaFreeHost(pred_host);
-        if (succ_host) cudaFreeHost(succ_host);
-        if (res_h) cudaFreeHost(res_h);
-        if (h_args) cudaFreeHost(h_args);
-        if (d_args) cudaFree(d_args);
-        if (gx) cudaGraphExecDestroy(gx);
+       if (s) cudaStreamSynchronize(s);
+       if (arena) cudaFree(arena);
+       if (farena) cudaFree(farena);
+       if (scratch) cudaFree(scratch);
+       if (stage0) cudaFree(stage0);
+       if (stage1) cudaFree(stage1);
+       if (pred_host) cudaFreeHost(pred_host);
+       if (succ_host) cudaFreeHost(succ_host);
+       if (res_h) cudaFreeHost(res_h);
+       if (h_args) cudaFreeHost(h_args);
+       if (d_args) cudaFree(d_args);
+        if (d_tree) cudaFree(d_tree);
+        if (h_tree) cudaFreeHost(h_tree);
+       if (gx) cudaGraphExecDestroy(gx);
         for (cudaEvent_t& e : args_ev)
             if (e) cudaEventDestroy(e);
         for (Slot& sl : slots)
@@ -1172,13 +1279,24 @@ bool Dflash::bind(uint32_t embd_type, const void* embd, uint32_t head_type, cons
     I.ti = ip + 8 + 7 * kTopParts * 16;
     I.res = ip + 8 + 7 * kTopParts * 16 + R * 16;
     if (cudaMallocHost(reinterpret_cast<void**>(&I.res_h), 16 * sizeof(int32_t)) != cudaSuccess) return false;
-    if (cudaMallocHost(reinterpret_cast<void**>(&I.h_args), sizeof(DArgs) * Impl::kArgsRing) != cudaSuccess) return false;
-    if (cudaMalloc(reinterpret_cast<void**>(&I.d_args), sizeof(DArgs)) != cudaSuccess) {
+   if (cudaMallocHost(reinterpret_cast<void**>(&I.h_args), sizeof(DArgs) * Impl::kArgsRing) != cudaSuccess) return false;
+   if (cudaMalloc(reinterpret_cast<void**>(&I.d_args), sizeof(DArgs)) != cudaSuccess) {
+       cudaGetLastError();
+       I.d_args = nullptr;
+       return false;
+   }
+    // LSP-06: tree speculation buffers
+    if (cudaMalloc(reinterpret_cast<void**>(&I.d_tree), sizeof(TreeSpec)) != cudaSuccess) {
         cudaGetLastError();
-        I.d_args = nullptr;
+        I.d_tree = nullptr;
         return false;
     }
-    I.conf_h = reinterpret_cast<float*>(I.res_h + 8);
+    if (cudaMallocHost(reinterpret_cast<void**>(&I.h_tree), sizeof(TreeSpec)) != cudaSuccess) {
+        cudaGetLastError();
+        I.h_tree = nullptr;
+        return false;
+    }
+   I.conf_h = reinterpret_cast<float*>(I.res_h + 8);
     // stage 0: fc's input for the widest pass's rows
     if (cudaMalloc(reinterpret_cast<void**>(&I.stage0), kStageRows * FC * sizeof(__nv_bfloat16)) != cudaSuccess) {
         cudaGetLastError();
@@ -1438,19 +1556,38 @@ bool Dflash::draft_start(int slot, int32_t anchor, int pos) {
 }
 
 bool Dflash::draft_wait(int32_t* out, float* conf) {
+   Impl& I = *p_;
+   if (cudaStreamSynchronize(I.s) != cudaSuccess) return false;
+   for (int i = 0; i < kMaxDraft; ++i) {
+       out[i] = I.res_h[i];
+       if (conf) conf[i] = I.conf_h[i];
+   }
+   return true;
+}
+bool Dflash::draft_tree_start(int slot, int32_t anchor, int pos, int max_nodes, int max_depth, int branching_factor) {
     Impl& I = *p_;
-    if (cudaStreamSynchronize(I.s) != cudaSuccess) return false;
-    for (int i = 0; i < kMaxDraft; ++i) {
-        out[i] = I.res_h[i];
-        if (conf) conf[i] = I.conf_h[i];
-    }
-    return true;
+    if (!I.is_bound || pos < 0 || !ensure_slot(slot)) return false;
+    if (!I.forward(slot, anchor, pos)) return false;
+    // After forward(), the scores and ti arrays are filled. Run the tree walk kernel. LSP-06a: the shape
+    // comes from the environment (LIMBO_TREE_NODES/DEPTH/BRANCHING), clamped to the device constants.
+    const TreeShape s = tree_shape(max_nodes, max_depth, branching_factor);
+    df_walk_tree_k<<<1, 32, 0, I.s>>>(I.scores, I.ti, I.c.top_k, kMaxDraftRows, pos, anchor, I.d_tree,
+                                       s.nodes, s.depth, s.branching);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    // Copy the built tree into the pinned host buffer; draft_tree_wait synchronizes the stream and reads it back.
+    return cudaMemcpyAsync(I.h_tree, I.d_tree, sizeof(TreeSpec), cudaMemcpyDeviceToHost, I.s) == cudaSuccess;
 }
 
-bool Dflash::debug_hidden(float* out8) {
+bool Dflash::draft_tree_wait(TreeSpec* tree) {
     Impl& I = *p_;
-    cudaStreamSynchronize(I.s);
-    return cudaMemcpy(out8, I.hn, size_t(kRows) * I.c.hidden * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (cudaStreamSynchronize(I.s) != cudaSuccess) return false;
+    *tree = *I.h_tree;
+    return true;
+}
+bool Dflash::debug_hidden(float* out8) {
+   Impl& I = *p_;
+   cudaStreamSynchronize(I.s);
+   return cudaMemcpy(out8, I.hn, size_t(kRows) * I.c.hidden * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
 }  // namespace limbo::cuda

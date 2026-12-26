@@ -42,13 +42,12 @@ namespace {
 // y[t][n] = W[n] . x[t], W BF16 [n_out][n_in]: a block is 64 outputs x 64 rows, k in slabs of 32 through shared memory,
 // each thread 4 x 4 outputs.
 __global__ void __launch_bounds__(256) bf16_gemm_k(const uint16_t* __restrict__ W, const float* __restrict__ x, int xs,
-                                                   float* __restrict__ y, int ys, int n_out, int n_in, int T, int k_per) {
+                                                   float* __restrict__ y, int ys, int n_out, int n_in, int T) {
     __shared__ float sw[32][65], sx[32][65];
     const int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x;
-    const int k_beg = blockIdx.z * k_per, k_end = min(n_in, k_beg + k_per);
     const int tn = (tid & 15) * 4, tt = (tid >> 4) * 4;
     float acc[4][4] = {};
-    for (int k0 = k_beg; k0 < k_end; k0 += 32) {
+    for (int k0 = 0; k0 < n_in; k0 += 32) {
         for (int i = tid; i < 64 * 32; i += 256) {
             const int r = i / 32, c = i % 32, n = n0 + r, k = k0 + c, t = t0 + r;
             sw[c][r] = n < n_out && k < n_in ? __uint_as_float(uint32_t(W[size_t(n) * n_in + k]) << 16) : 0.f;
@@ -70,14 +69,13 @@ __global__ void __launch_bounds__(256) bf16_gemm_k(const uint16_t* __restrict__ 
         }
         __syncthreads();
     }
-    float* yo = y + size_t(blockIdx.z) * size_t(T) * size_t(ys);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int t = t0 + tt + j;
         if (t >= T) continue;
 #pragma unroll
         for (int i = 0; i < 4; ++i)
-            if (n0 + tn + i < n_out) yo[size_t(t) * ys + n0 + tn + i] = acc[j][i];
+            if (n0 + tn + i < n_out) y[size_t(t) * ys + n0 + tn + i] = acc[j][i];
     }
 }
 
@@ -345,15 +343,8 @@ bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int
         return cudaGetLastError() == cudaSuccess;
     }
     if (w.type == uint32_t(Type::BF16)) {
-        const int splits = n_out <= 512 && n_in >= 2048 && n_in % 32 == 0 && qpf.splitk ? kSplitK : 1;
-        const int k_per = splits == 1 ? n_in : (n_in / 32 + splits - 1) / splits * 32;
-        const dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
-        if (splits == 1) {
-            bf16_gemm_k<<<g, 256, 0, s>>>(reinterpret_cast<const uint16_t*>(w.p), x, xs, y, ys, n_out, n_in, T, k_per);
-        } else {
-            bf16_gemm_k<<<g, 256, 0, s>>>(reinterpret_cast<const uint16_t*>(w.p), x, xs, qpf.splitk, n_out, n_out, n_in, T, k_per);
-            splitk_sum_k<<<dim3(unsigned((n_out + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.splitk, y, ys, n_out, T, splits);
-        }
+        bf16_gemm_k<<<dim3(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64)), 256, 0, s>>>(
+            reinterpret_cast<const uint16_t*>(w.p), x, xs, y, ys, n_out, n_in, T);
         return cudaGetLastError() == cudaSuccess;
     }
     if (w.type == uint32_t(Type::F32) && n_in % 256 == 0 && xs == n_in && ys == n_out)
@@ -430,51 +421,6 @@ struct GdnClock {
 GdnClock g_gdn_clock;
 }  // namespace
 
-// y[t][h] = W_q8[h] . x[t] for hc = 4, coalesced float4 loads across all 256 threads (W is ~35 KiB, stays in L1/L2).
-__global__ void __launch_bounds__(256) hc_inject_q8_k(const uint8_t* __restrict__ W, const float* __restrict__ x,
-                                                      int xs, float* __restrict__ y, int n_in, int T) {
-    const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    if (t >= T) return;
-    const int nb = n_in >> 5;
-    const uint64_t rb = uint64_t(nb) * 34ull;
-    const float4* xf = reinterpret_cast<const float4*>(x + size_t(t) * size_t(xs));
-    const int nf4 = n_in >> 2;
-    float acc[4] = {};
-    for (int f = tid; f < nf4; f += 256) {
-        const float4 xv = xf[f];
-        const int b = f >> 3;
-        const int j = f & 7;
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            const uint8_t* bp = W + uint64_t(h) * rb + uint64_t(b) * 34ull;
-            const float d = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(bp)));
-            const uint8_t* qp = bp + 2 + (j << 2);
-            const uint32_t qw = uint32_t(*reinterpret_cast<const unsigned short*>(qp)) |
-                                (uint32_t(*reinterpret_cast<const unsigned short*>(qp + 2)) << 16);
-            float sum = fmaf(float(static_cast<int8_t>(qw)), xv.x,
-                             fmaf(float(static_cast<int8_t>(qw >> 8)), xv.y,
-                                  fmaf(float(static_cast<int8_t>(qw >> 16)), xv.z,
-                                       float(static_cast<int8_t>(qw >> 24)) * xv.w)));
-            acc[h] = fmaf(d, sum, acc[h]);
-        }
-    }
-    __shared__ float sh[4][8];
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        float v = acc[h];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (lane == 0) sh[h][w] = v;
-    }
-    __syncthreads();
-    if (tid < 4) {
-        float v = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) v += sh[tid][i];
-        y[size_t(t) * 4 + tid] = v;
-    }
-}
-
 bool Gpu::Impl::q4e_hc_read_pf(const Layer::Hc& m, const float* st, int T) {
     HcClock& hk = g_hc_clock;
     const Cfg& cc = c;
@@ -491,14 +437,7 @@ bool Gpu::Impl::q4e_hc_read_pf(const Layer::Hc& m, const float* st, int T) {
     hk.mark(s);
     ops::hc_gate_mix_rows(qpf.xn, qpf.gate, qpf.mixed, hc, e, T, inv_hc, s);
     hk.mark(s);
-    if (m.inject.p) {
-        if (hc == 4 && m.inject.type == uint32_t(Type::Q8_0) && (pitch & 31) == 0 && (pitch & 3) == 0) {
-            hc_inject_q8_k<<<unsigned(T), 256, 0, s>>>(static_cast<const uint8_t*>(m.inject.p), qpf.xn, pitch, qpf.inj, pitch, T);
-            if (cudaGetLastError() != cudaSuccess) return false;
-        } else if (!q4e_mm(m.inject, qpf.xn, pitch, qpf.inj, hc, hc, pitch, T)) {
-            return false;
-        }
-    }
+    if (m.inject.p && !q4e_mm(m.inject, qpf.xn, pitch, qpf.inj, hc, hc, pitch, T)) return false;
     hk.mark(s);
     return true;
 }
@@ -782,56 +721,6 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     if (plog) cudaEventRecord(ev_at(kSt), qq.cstream);
     if (!q4e_stage_layer(0, 0)) return false;
     if (plog) cudaEventRecord(ev_at(kSt + 1), qq.cstream);
-    // Per-layer bulk H2D staging for spilled host-tier Q8 KV pages during prefill:
-    // eliminates repeated PCIe reads across micro-batches / queries inside qsa::attention_rows.
-    struct HostKvStage {
-        int8_t* kq = nullptr;
-        int8_t* vq = nullptr;
-        uint16_t* ks = nullptr;
-        uint16_t* vs = nullptr;
-        int cap_pages = 0;
-        bool ensure(int need, uint64_t pk, uint64_t pv, uint64_t pks, uint64_t pvs) {
-            if (need <= cap_pages && kq) return true;
-            release();
-            const int alloc_p = std::max(need, 64);
-            if (cudaMalloc(&kq, pk * uint64_t(alloc_p)) != cudaSuccess ||
-                cudaMalloc(&vq, pv * uint64_t(alloc_p)) != cudaSuccess ||
-                cudaMalloc(&ks, pks * uint64_t(alloc_p)) != cudaSuccess ||
-                cudaMalloc(&vs, pvs * uint64_t(alloc_p)) != cudaSuccess) {
-                (void)cudaGetLastError();
-                release();
-                return false;
-            }
-            cap_pages = alloc_p;
-            return true;
-        }
-        void release() {
-            if (kq) cudaFree(kq);
-            if (vq) cudaFree(vq);
-            if (ks) cudaFree(ks);
-            if (vs) cudaFree(vs);
-            kq = vq = nullptr;
-            ks = vs = nullptr;
-            cap_pages = 0;
-        }
-        ~HostKvStage() { if (kq) { (void)cudaStreamSynchronize(st); release(); } }
-        cudaStream_t st = nullptr;
-    } hstage;
-    hstage.st = s;
-    const int kMaxStagePages = 160;   // cap ~42 MiB VRAM so we never eat into headroom
-    int need_hpages = 0;
-    if (I.kv.resident_pages > 0 && I.kv.fmt == KvFormat::Q8 && I.pool) {
-        const auto& tab = I.pool->table(I.st.cur);
-        const int max_c = std::min(int(tab.size()), (pos0 + n + kv::kPagePositions - 1) / kv::kPagePositions);
-        for (int c_idx = 0; c_idx < max_c; ++c_idx) {
-            const int pg = tab[size_t(c_idx)];
-            if (pg >= I.kv.resident_pages)
-                need_hpages = std::max(need_hpages, pg - I.kv.resident_pages + 1);
-        }
-    }
-    const KvPlanes one_pg = kv_planes(KvFormat::Q8, 256, 256, cc.n_head_kv, cc.hd);
-    const bool can_stage = (need_hpages > 0 && need_hpages <= kMaxStagePages &&
-                            hstage.ensure(need_hpages, one_pg.k, one_pg.v, one_pg.ks, one_pg.vs));
     for (int l = 0; l < nl; ++l) {
         Layer& y = L[size_t(l)];
         const int b = l & 1;
@@ -852,16 +741,6 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             }
         }
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l)), s);
-        bool layer_staged = false;
-        if (can_stage && y.full && I.kv.hkq[size_t(l)]) {
-            const size_t Ls = size_t(l);
-            const uint64_t np = uint64_t(need_hpages);
-            layer_staged =
-                cudaMemcpyAsync(hstage.kq, I.kv.hkq[Ls], one_pg.k * np, cudaMemcpyDefault, s) == cudaSuccess &&
-                cudaMemcpyAsync(hstage.vq, I.kv.hvq[Ls], one_pg.v * np, cudaMemcpyDefault, s) == cudaSuccess &&
-                cudaMemcpyAsync(hstage.ks, I.kv.hks[Ls], one_pg.ks * np, cudaMemcpyDefault, s) == cudaSuccess &&
-                cudaMemcpyAsync(hstage.vs, I.kv.hvs[Ls], one_pg.vs * np, cudaMemcpyDefault, s) == cudaSuccess;
-        }
         for (int mb = 0, b0 = 0; b0 < n; ++mb, b0 += kQ4eMb) {
             const int T = std::min(kQ4eMb, n - b0);
             float* st = qpf.st + size_t(b0) * pitch;
@@ -933,11 +812,7 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                     for (int k0 = 0; k0 < total; k0 += kWin) {
                         const int rows = std::min(kWin, (total - k0 + 63) / 64 * 64);
                         ops::kv_expand_window(I.kv.kq[L], I.kv.ks[L], I.kv.vq[L], I.kv.vs[L], reinterpret_cast<__half*>(qpf.kwin),
-                                              reinterpret_cast<__half*>(qpf.vwin), k0, rows, total, cc.n_head_kv, kWin, s, pt,
-                                              I.kv.resident_pages, layer_staged ? hstage.kq : I.kv.hkq[L],
-                                              layer_staged ? hstage.ks : I.kv.hks[L],
-                                              layer_staged ? hstage.vq : I.kv.hvq[L],
-                                              layer_staged ? hstage.vs : I.kv.hvs[L]);
+                                              reinterpret_cast<__half*>(qpf.vwin), k0, rows, total, cc.n_head_kv, kWin, s, pt);
                         const int flags = (k0 == 0 ? 1 : 0) | (k0 + kWin >= total ? 2 : 0);
                         ops::attention_rows_window(qpf.qbuf, reinterpret_cast<const __half*>(qpf.kwin), reinterpret_cast<const __half*>(qpf.vwin),
                                                    qpf.qfull, qpf.attn, pos0 + b0, nd, k0, rows, kWin, cc.n_head, cc.n_head_kv, cc.hd,
@@ -955,11 +830,7 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                                              qpf.qfull + size_t(g0) * 2 * qw, qpf.attn + size_t(g0) * qw, qpf.qscr, qpf.qsel,
                                              pv + g0, pt, 0, G, kp, n_top, cc.n_head, cc.n_head_kv, attn_scale, s,
                                              q8 ? I.kv.kq[L] : nullptr, q8 ? I.kv.ks[L] : nullptr, q8 ? I.kv.vq[L] : nullptr,
-                                             q8 ? I.kv.vs[L] : nullptr, q8 ? I.kv.resident_pages : 0,
-                                             q8 ? (layer_staged ? hstage.kq : I.kv.hkq[L]) : nullptr,
-                                             q8 ? (layer_staged ? hstage.ks : I.kv.hks[L]) : nullptr,
-                                             q8 ? (layer_staged ? hstage.vq : I.kv.hvq[L]) : nullptr,
-                                             q8 ? (layer_staged ? hstage.vs : I.kv.hvs[L]) : nullptr))
+                                             q8 ? I.kv.vs[L] : nullptr))
                         return false;
                 }
                 fmark(3);
@@ -1061,29 +932,3 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
 }
 
 }  // namespace limbo::cuda
-
-// ---- test launch interfaces (internal, not part of public API) -------------------------------------------------
-namespace limbo::cuda::test {
-
-void launch_hc_inject_q8_k(const uint8_t* W, const float* x, int xs, float* y, int n_in, int T, cudaStream_t s) {
-    hc_inject_q8_k<<<unsigned(T), 256, 0, s>>>(W, x, xs, y, n_in, T);
-}
-
-void launch_bf16_gemm_k(const uint16_t* W, const float* x, int xs, float* y, int ys,
-                        int n_out, int n_in, int T, int k_per, int splits, cudaStream_t s) {
-    if (splits <= 1) {
-        // Unsplit: single launch directly to y
-        dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), 1);
-        bf16_gemm_k<<<g, 256, 0, s>>>(W, x, xs, y, ys, n_out, n_in, T, k_per);
-    } else {
-        // Split-K: each split writes to y[z*T*ys ... (z+1)*T*ys]
-        dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
-        bf16_gemm_k<<<g, 256, 0, s>>>(W, x, xs, y, ys, n_out, n_in, T, k_per);
-    }
-}
-
-void launch_splitk_sum_k(const float* part, float* y, int ys, int n_out, int T, int splits, cudaStream_t s) {
-    splitk_sum_k<<<dim3(unsigned((n_out + 255) / 256), unsigned(T)), 256, 0, s>>>(part, y, ys, n_out, T, splits);
-}
-
-}  // namespace limbo::cuda::test

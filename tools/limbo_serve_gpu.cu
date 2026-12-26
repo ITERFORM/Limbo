@@ -35,6 +35,8 @@
 // model stays anchored to its reference trajectory. 0: off. The guidance refuses capture — the features a draft reads — so a draft model
 // is refused when the guidance is on.
 // Either way the draft is checked in one window of at most 8 rows: exact for greedy and for sampling. mtp / ngram use one source, off none.
+// --suffix-corpus FILE: the read-only token corpus for speculation (LSP-01; built by limbo_suffix_build). It is loaded at start-up,
+// validated, and its fingerprint goes into the start-up report; the decode-side drafting that uses it is LSP-02/03.
 // -v prints a readable event log on stderr (start-up block with the VRAM breakdown, per request a header, prompt pieces, decode summary,
 // slot events); -vv adds a line per speculation cycle and per yield. Colour only on a terminal (NO_COLOR is honoured); without -v
 // the one line per request stays as it was (include/limbo/vlog.hpp).
@@ -50,6 +52,7 @@
 #include "limbo/cuda/backend.hpp"
 #include "limbo/model.hpp"
 #include "limbo/serve.hpp"
+#include "limbo/suffix.hpp"
 
 int main(int argc, char** argv) {
     limbo::serve::MainSpec spec;
@@ -87,7 +90,6 @@ int main(int argc, char** argv) {
         }
         limbo::cuda::GpuOptions plan;
         plan.want = o.kv;
-        plan.kv_resident = o.kv_resident;
         plan.slots = o.cfg.slots;
         plan.checkpoints = std::min(o.cfg.checkpoints, 2);  // what serve::Service keeps per slot before it adds a second
         plan.reserve = static_cast<uint64_t>(std::max(0, o.cfg.vram_reserve_mib)) << 20;
@@ -96,12 +98,29 @@ int main(int argc, char** argv) {
         plan.spec = o.spec;
         plan.ngram_n = o.ngram_n;
         plan.ngram_max = o.ngram_max;
+        plan.wide_init = o.wide_horizon;  // LSP-02: the wide suffix cycle's initial horizon (0: the backend's 16)
+        // LSP-03: the portfolio's bypass and tail-extension knobs (0 / negative: the backend's defaults).
+        plan.ext_gate = o.ext_gate;
+        plan.ext_max = o.ext_max;
+        plan.bypass_min = o.bypass_min;
         plan.draft_model = o.draft_model;
         plan.draft_alts = o.draft_alts;
         plan.draft_quant = o.draft_quant;
         plan.draft_vocab = o.draft_vocab;
         plan.draft_k = o.draft_k;
         plan.max_ctx = o.max_ctx;
+        // LSP-01: the read-only token corpus for speculation. Static storage: the backend borrows it for the run,
+        // and the mapping must outlive this lambda (the process lives on after the backend is up).
+        static std::unique_ptr<limbo::suffix::Corpus> corpus;
+        if (!o.suffix_corpus.empty()) {
+            std::string cerr;
+            corpus.reset(limbo::suffix::Corpus::open(o.suffix_corpus, &cerr));
+            if (!corpus) {
+                *err = "--suffix-corpus: " + cerr;
+                return 2;
+            }
+            plan.corpus = corpus.get();
+        }
         auto b = limbo::cuda::GpuBackend::open({o.model}, o.ctx, static_cast<uint64_t>(o.min_free_gb * 1e9), &e, plan);
         if (!b) {
             *err = "the GPU engine refused to load: " + e;

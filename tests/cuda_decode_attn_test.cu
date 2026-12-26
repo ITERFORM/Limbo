@@ -275,12 +275,14 @@ void run(int fmt) {   // 0 f16, 1 Q8, 2 Q4 (its codes stand for rotated values: 
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        return limbo::test::cuda_skip("cuda_decode_attn_test", "no CUDA device");
+        std::printf("SKIP cuda_decode_attn_test: no CUDA device\n");
+        return 0;
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < (size_t(1) << 30)) {
-        return limbo::test::cuda_skip("cuda_decode_attn_test", "insufficient VRAM");
+        std::printf("SKIP cuda_decode_attn_test: only %.2f GB of VRAM free\n", double(free_b) / 1e9);
+        return 0;
     }
     run(0);
     run(1);

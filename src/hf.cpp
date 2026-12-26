@@ -17,8 +17,7 @@ namespace limbo::hf {
 namespace {
 
 // The helper huggingface_hub runs: mode, repo, argument in argv (never pasted into code); the answer is one path on
-// stdout, every message on stderr (the download's progress included); the exit status is 0 (an answer), 2 (the lookup
-// failed), 3 (LIMBO_HF_DRY) or 4 (huggingface_hub itself is missing).
+// stdout, every message on stderr (the download's progress included), the exit status 0 or 2.
 constexpr const char* kHelper = R"PY(
 import json, os, re, shutil, sys
 mode, repo, arg = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -28,8 +27,7 @@ def fail(msg):
 try:
     from huggingface_hub import HfApi, hf_hub_download, constants
 except ImportError:
-    print("limbo -hf: needs huggingface_hub (pip install --user huggingface_hub)", file=sys.stderr)
-    sys.exit(4)
+    fail("needs huggingface_hub (pip install --user huggingface_hub)")
 dirs = [os.path.expanduser(d) for d in os.environ.get("LIMBO_MODEL_DIRS", "~/models").split(":") if d]
 def local(name):
     base = os.path.basename(name)
@@ -162,25 +160,9 @@ def fetch(files, sizes, look_local=True):
             if not mine:
                 raise
             print("limbo -hf: could not fetch the new %s (%s); using the outdated copy" % (f, type(e).__name__), file=sys.stderr)
-            got[f] = mine[-1]   # the new copy is out of reach: the outdated one stays (hf_test pins this)
-        else:
-            if idents.get(f) and blob_of(got[f]) != idents[f]:
-                if not mine:
-                    print("limbo -hf: %s is not the repo's current file; using the copy that is here" % f, file=sys.stderr)
-                else:
-                    # The cache handed back an outdated copy: an old huggingface_hub returns a blob that is
-                    # already there without checking it against the repo. The user asked for the new file, so
-                    # drop the outdated copies and fetch once more; never serve a file that is still not the
-                    # repo's (a wrong GGUF loads and answers quietly with the wrong weights).
-                    for p in mine:
-                        if os.path.lexists(p):
-                            drop(p)
-                    try:
-                        got[f] = hf_hub_download(repo, f)
-                    except Exception as e:
-                        fail("%s: could not re-fetch after dropping the outdated copy (%s)" % (f, type(e).__name__))
-                    if idents.get(f) and blob_of(got[f]) != idents[f]:
-                        fail("%s: still not the repo's current file after a re-fetch (here %s, wanted %s)" % (f, blob_of(got[f])[:10], idents[f][:10]))
+            got[f] = mine[-1]
+        if idents.get(f) and blob_of(got[f]) != idents[f]:
+            print("limbo -hf: %s is not the repo's current file; using the copy that is here" % f, file=sys.stderr)
     keep = {os.path.realpath(v) for v in got.values()}
     for f, p in old:   # only once the new copy is here; never the one in use, and only what is still outdated (a download may have taken the same path)
         if os.path.lexists(p) and os.path.realpath(p) not in keep and blob_of(p) != idents.get(f):
@@ -325,12 +307,6 @@ bool helper(const char* mode, const std::string& repo, const std::string& arg, s
     const std::string last = nl == std::string::npos ? text : text.substr(nl + 1);
     if (WIFEXITED(st) && WEXITSTATUS(st) == 3) {
         if (err) *err = "-hf " + repo + ": LIMBO_HF_DRY is set, nothing downloaded";
-        return false;
-    }
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 4) {
-        // The helper could not even import huggingface_hub. Surface that in *err (not just stderr) so
-        // callers — and tests that skip when the dependency is absent — can see the actual reason.
-        if (err) *err = "-hf " + repo + ": needs huggingface_hub (pip install --user huggingface_hub)";
         return false;
     }
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || last.empty()) {

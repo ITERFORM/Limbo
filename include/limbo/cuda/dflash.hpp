@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "limbo/cuda/tree_spec.hpp"
 
 namespace limbo::cuda {
 
@@ -91,12 +92,16 @@ public:
     bool ingest(int slot, int stage, int r0, int n, int pos0);
 
     // ---- drafting -----------------------------------------------------------------------------------------------------------
-    // The block at positions pos .. pos + 7 of the slot (anchor = the token at pos): one pass, the selector, the walk. out[0..6] are
-    // the drafts of positions pos + 1 .. pos + 7; conf[0..6] the softmax probability of the chosen candidate among the 16. Not
-    // synchronised until the host reads the result: draft_start queues it, draft_wait fetches it.
-    bool draft_start(int slot, int32_t anchor, int pos);
-    bool draft_wait(int32_t* out, float* conf);
-    // Debug/test: the block's final hidden rows (8 x hidden, fp32) and the logits' top-16 of the last draft.
+   // The block at positions pos .. pos + 7 of the slot (anchor = the token at pos): one pass, the selector, the walk. out[0..6] are
+   // the drafts of positions pos + 1 .. pos + 7; conf[0..6] the softmax probability of the chosen candidate among the 16. Not
+   // synchronised until the host reads the result: draft_start queues it, draft_wait fetches it.
+   bool draft_start(int slot, int32_t anchor, int pos);
+   bool draft_wait(int32_t* out, float* conf);
+    // LSP-06: tree speculation — draft a tree of up to 64 nodes instead of a linear chain.
+    // tree is filled with the TreeSpec describing the tree structure. Not synchronised until draft_tree_wait.
+    bool draft_tree_start(int slot, int32_t anchor, int pos, int max_nodes, int max_depth, int branching_factor);
+    bool draft_tree_wait(TreeSpec* tree);
+   // Debug/test: the block's final hidden rows (8 x hidden, fp32) and the logits' top-16 of the last draft.
     bool debug_hidden(float* out8);
 
 private:

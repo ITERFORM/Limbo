@@ -116,6 +116,9 @@ public:
     void sync();
     void reset();   // the KV caches and conv histories zeroed, the position counter back at 0
 
+    // Why the last prefill_rows()/step() returned false. Empty when nothing failed, or when the
+    // failure was a precondition rather than a device error.
+    const std::string& last_error() const;
 private:
     InkGpu();
     struct St;

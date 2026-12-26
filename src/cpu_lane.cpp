@@ -790,6 +790,13 @@ GemvFn avx2_fn(uint32_t type) {
         case Type::IQ2_XXS: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ2_XXS)>;
         case Type::IQ2_XS: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ2_XS)>;
         case Type::NVFP4: return gemv_nvfp4_avx2;
+        // TQ trellis formats (agentionai fork): dequant-on-the-fly via quants::dequant_row
+        case Type::TQ2_T: return gemv_deq_avx2<static_cast<uint32_t>(Type::TQ2_T)>;
+        case Type::TQK6: return gemv_deq_avx2<static_cast<uint32_t>(Type::TQK6)>;
+        case Type::TQK7: return gemv_deq_avx2<static_cast<uint32_t>(Type::TQK7)>;
+        case Type::TQP5: return gemv_deq_avx2<static_cast<uint32_t>(Type::TQP5)>;
+        case Type::TQP6: return gemv_deq_avx2<static_cast<uint32_t>(Type::TQP6)>;
+        case Type::TQP7: return gemv_deq_avx2<static_cast<uint32_t>(Type::TQP7)>;
         default: return nullptr;
     }
 }
@@ -803,6 +810,13 @@ int weight_block_elems(uint32_t type) {
         case Type::IQ4_NL: return 32;
         case Type::Q2_0: return 64;
         case Type::NVFP4: return 64;   // the native NVFP4 block; the activation plane walks it at 32, as Q2_0 does
+        // TQ trellis formats: 128-element blocks
+        case Type::TQ2_T: return 128;
+        case Type::TQK6: return 128;
+        case Type::TQK7: return 128;
+        case Type::TQP5: return 128;
+        case Type::TQP6: return 128;
+        case Type::TQP7: return 128;
         default: return lane_supports(type) ? 256 : 0;
     }
 }

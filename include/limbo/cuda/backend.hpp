@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -22,8 +23,57 @@
 #include "limbo/ngram.hpp"
 #include "limbo/serve.hpp"
 
+namespace limbo { namespace suffix { class Corpus; } }
+
 namespace limbo::cuda {
 
+// LSP-02: the AIMD step of the wide suffix horizon (docs/donors/seppia.md §2.4), pure state so the ladder is testable
+// without a GPU. One wide cycle proposed `kwide` tokens and the first `kept` were accepted. The horizon is clamped to
+// [lo, hi]; a round only moves it when it proposed at least `lo` (the donor's rule). Returns the new horizon and,
+// through *up / *down, whether it grew / shrank. Acceptance >= 3/4 doubles, < 1/2 halves, else holds.
+inline int wide_aimd(int horizon, int kwide, int kept, int lo, int hi, int* up, int* down) {
+    if (kwide < lo) return horizon;
+    const double ratio = double(kept) / double(kwide);
+    if (ratio >= 0.75) {
+        const int h = std::min(hi, horizon * 2);
+        if (h != horizon) {
+            if (up) ++*up;
+            return h;
+        }
+    } else if (ratio < 0.5) {
+        const int h = std::max(lo, horizon / 2);
+        if (h != horizon) {
+            if (down) ++*down;
+            return h;
+        }
+    }
+    return horizon;
+}
+
+// LSP-03: the suffix portfolio's three pure rules (docs/donors/seppia.md §2.5), free functions so they are testable
+// without a GPU (tests/portfolio_test.cpp). The class statics below delegate to these.
+//
+// portfolio_bypass (§2.5 rule 2): a match so long that the price model cannot be wrong about it overrides the model
+// outright. The donor takes match length >= bypass_min in-tape, or >= 8 from the corpus with at least one surviving candidate.
+inline bool portfolio_bypass(int tape_match, int corpus_match, int corpus_candidates, int bypass_min) {
+    if (bypass_min > 0 && tape_match >= bypass_min) return true;
+    return corpus_match >= 8 && corpus_candidates > 0;
+}
+// ext_rate_ok (§2.5 rule 4): the suffix may extend a neural draft, but only when the extended window's rate beats the
+// base neural rate by at least the gate (the donor's 1.5%). Rates are expected tokens per ms of the same kind.
+inline bool ext_rate_ok(double base_rate, double ext_rate, double gate) {
+    return ext_rate > base_rate * gate;
+}
+// ext_match_prob (§2.5 rule 3): the donor's constant probability ladder for a corpus match -- unanimous with at least
+// 3 ties -> 0.95, unanimous with at least 2 -> 0.90, match length >= 14 -> 0.88, else 0. A starting hypothesis, not a
+// transferable number: the EMAs move once the tail actually runs.
+inline double ext_match_prob(int match, int ties, int support) {
+    (void) support;  // the donor's ladder is match and ties only
+    if (ties >= 3) return 0.95;
+    if (ties >= 2) return 0.90;
+    if (match >= 14) return 0.88;
+    return 0.0;
+}
 // How the GPU backend is set up at open (limbo_serve_gpu). The K/V pool covers n_ctx positions for all slots together (plus a
 // page per slot), in the most exact format (f16, then q8, then q4) that leaves room for `slots` slots, each with `checkpoints`
 // snapshot slots beside it, the MTP block and `reserve`; "f16" / "q8" / "q4" take that format. When the pool cannot cover n_ctx
@@ -36,7 +86,6 @@ struct GpuOptions {
     int checkpoints = 0;
     uint64_t reserve = 0;
     int ctx_floor = 0;
-    int kv_resident = 0;    // --kv-resident N: Q8 positions kept in VRAM (0: all in VRAM; rest spilled to mapped pinned host RAM)
     int max_ctx = 262144;   // the context cap the kernels are written for; LIMBO_MAX_CTX or --max-ctx raises it and the pool takes what fits
     // the zoo's smaller quants of draft_model, best first: the planner takes the best that fits
     std::vector<std::string> draft_alts;   // --ctx auto: the pool may shrink to this many positions to keep a drafter (0: the context is fixed)
@@ -53,6 +102,18 @@ struct GpuOptions {
     int draft_k = 0;          // a fixed number of drafts per cycle, 1..7 (0: chosen per cycle)
     int ngram_n = 0;    // tokens that must repeat before an ngram draft is made (0: kDefaultNgramN)
     int ngram_max = 0;  // the longest ngram draft, 1..7 (0: 7)
+    // LSP-02: the wide suffix horizon. 0 keeps the defaults (init 16, min 8, max 127); a value outside [min, max] is refused by open().
+    int wide_init = 0;
+    int wide_min = 0;
+    int wide_max = 0;
+    // LSP-03: the portfolio's strong-match bypass and tail extension (docs/donors/seppia.md §2.5). ext_gate is the rate
+    // the extended window must beat the base neural one by (1.015 = 1.5%); 0 keeps the default, negative disables extension.
+    // ext_max is the longest suffix tail, 0..4. bypass_min is the in-tape match length that overrides the price model
+    // outright (7 = the donor's; 0 keeps the default, 8 disables the in-tape bypass).
+    double ext_gate = 0;
+    int ext_max = 0;
+    int bypass_min = 0;
+    const class limbo::suffix::Corpus* corpus = nullptr;  // the read-only token corpus for speculation (LSP-01); the caller owns it, "" = none
 };
 
 class GpuBackend final : public serve::Backend {
@@ -211,6 +272,41 @@ private:
         int since_probe_ng = 0;
         int ng_max = 7;
         long ng_cycles = 0, ng_drafted = 0, ng_accepted = 0;
+        // LSP-02: the wide suffix horizon (docs/donors/seppia.md §2.4). The horizon is the AIMD window over the tokens a
+        // wide proposal may ask for: it starts at wide_init_, grows while wide cycles keep at least 75% and halves when
+        // one keeps under 50%, clamped to [wide_min_, wide_max_]. A slot resets it (wide_live = false: the next continuing
+        // cycle re-seeds at wide_init_); a tape gap makes the cycle decline. It runs greedy-only, single-request, and only
+        // when a corpus is loaded -- the corpus lookup is its source.
+        int wide_horizon = 0;       // the current window in tokens (0: no wide cycle has run since the last reset)
+        bool wide_live = true;      // false after a slot reset: the next continuing cycle re-seeds
+        int wide_init_ = 16, wide_min_ = 8, wide_max_ = 127;
+    long wide_cycles = 0, wide_drafted = 0, wide_accepted = 0;
+    int wide_up = 0, wide_down = 0;  // since the last spec_stats(): rounds that grew / shrank the horizon
+    // LSP-03: the portfolio's strong-match bypass and tail extension (docs/donors/seppia.md §2.5). ext_gate_ is the rate
+    // the extended window must beat the base neural one by (1.015 = 1.5%); ext_max_ is the longest suffix tail (0..4,
+    // 0 = extension off). bypass_min_ is the in-tape match length that overrides the price model outright. The counters
+    // count rounds since the last spec_stats(); the ring holds the last kRoundRing rounds for the calibration dump.
+    double ext_gate_ = 1.015;
+    int ext_max_ = 4;
+    int bypass_min_ = 7;
+    long portfolio_rounds = 0;  // priced rounds (a round that reached source selection)
+    long bypass_fires = 0;      // strong-match bypass fired
+    long ext_evals = 0;         // tail extension evaluated (the gate was checked)
+    long ext_fires = 0;         // tail extension committed (the gate passed)
+    static constexpr int kRoundRing = 256;
+    struct RoundRecord {
+        int src = 0;            // 0 Plain, 1 Mtp, 2 Ngram, 3 Dflash, 4 Wide, 5 Extend
+        int k = 0;              // drafts proposed
+        int kept = 0;           // drafts accepted
+        int match = 0;          // suffix match length (0 for a neural-only round)
+        int cls = 0;            // ngram match class
+        float conf[4] = {};     // the drafter's confidences (DFlash rounds)
+        double ev_model = 0;    // what the price model predicted for kept tokens
+        double cost_model = 0;  // what the price model predicted for the round's ms
+        double ms_actual = 0;   // the round's wall-clock ms
+    };
+    RoundRecord rounds[kRoundRing];
+    int round_n = 0;  // the ring's write index (wraps at kRoundRing)
         // dflash: acceptance of draft j given the earlier ones, the draft pass's ms (measured at load), the cost scale of its cycles, cycles since it was last tried
         double acc_df[8] = {};
         double acc_dc[8][4];       // the same by the drafter's confidence in the draft (bucket edges 0.5 / 0.8 / 0.95)
@@ -239,6 +335,38 @@ private:
     };
     std::vector<BlockSlot> block_;
     bool block_draft(Row* rows, int m, const int32_t* tok, const int* len, const int* keep, const bool* skip, int share, double beta);
+    // LSP-02: the wide suffix cycle (docs/donors/seppia.md §2.4). wide_propose looks the corpus up on the tape's last
+    // tokens; wide_verify checks its drafts in chunks of at most 8 rows through the same window/commit the ngram window
+    // uses and returns the accepted prefix plus the model's own next token. Under greedy the check is the plain loop's
+    // (argmax equivalence); under sampling each row goes through pick.row (Sampler::sample_draft), which is distributed
+    // as sample()'s per row, so the cycle is exact for the same reason the linear window is. Both run single-request
+    // and decline to Plain when anything is off.
+    int wide_propose(int want, int32_t* out);
+    // The window calls are the model's own: rung 1's step_rows or qwen4exp's q4e_step_rows (the donor targets the Qwen4-exp
+    // class), so the chunked check is exact on both. The caller passes decode_spec's win / cmt / fetch / choose
+    // dispatchers: fetch(T) reads the checked rows' tokens (greedy: argmax; sampling: the rows' logits), choose(row,
+    // draft, kept) returns the row's token and says whether the draft is kept.
+    bool wide_verify(int32_t fed, int pos, const int32_t* drafts, int kwide, int* kept, int32_t* next,
+                     const std::function<bool(const int32_t*, int, int, bool)>& win,
+                     const std::function<bool(int)>& cmt,
+                     const std::function<void(int)>& fetch,
+                     const std::function<int32_t(int, int32_t, bool*)>& choose,
+                     const std::function<bool(int32_t)>& stop);
+    void wide_learn(int kwide, int kept);  // the AIMD step: >= 75% doubles, < 50% halves, clamped to [wide_min_, wide_max_]
+    // LSP-03: the suffix portfolio's two pure rules, extracted from decode_spec so they are testable without a GPU.
+    // portfolio_bypass: the donor's strong-match bypass (§2.5 rule 2) -- a tape match of at least bypass_min tokens, or a
+    // corpus match of at least 8 with a candidate, overrides the price model. ext_rate_ok: the tail-extension gate (§2.5
+    // rule 4) -- the extended window's rate must beat the base neural rate by at least ext_gate.
+    static bool portfolio_bypass(int tape_match, int corpus_match, int corpus_candidates, int bypass_min);
+    static bool ext_rate_ok(double base_rate, double ext_rate, double gate);
+    // The donor's constant probability ladder for a corpus match (docs/donors/seppia.md §2.5 rule 3): unanimous with at
+    // least 3 ties -> 0.95, unanimous with at least 2 -> 0.90, match length >= 14 -> 0.88, else 0. A starting hypothesis,
+    // not a transferable number: the EMAs move once the tail actually runs.
+    static double ext_match_prob(int match, int ties, int support);
+    // LSP-03: the calibration dump (LIMBO_SPEC_RING=path): one line per priced round, the last kRoundRing of them, for
+    // offline calibration of the acceptance ladder and the price model. Returns false when the file cannot be written.
+    bool dump_rounds(const std::string& path) const;
+    void dump_rounds_at_exit();  // the exit hook the env variable installs
     std::vector<float> rows_logits_;  // a sampling pick's rows (read_logits_rows: T x n_vocab)
     void spec_calibrate();
     double df_acc(int j, float conf) const;                  // what draft j of the drafter is worth at its confidence
@@ -253,6 +381,7 @@ private:
     uint64_t reserve_ = 384ull << 20;
     ngram::Slots ng_;  // one index per slot: the slot's whole tape (every token it has read)
     int ng_n_ = kDefaultNgramN;
+    const limbo::suffix::Corpus* corpus_ = nullptr;  // the read-only token corpus for speculation (LSP-01); borrowed, the caller owns it
     static uint64_t rows_bytes_estimate(const model::Model& m, int n_ctx, bool batched);
 };
 

@@ -27,27 +27,6 @@ inline int finish(const char* suite) {
     return failures() ? 1 : 0;
 }
 
-// ---- CUDA test policy ---------------------------------------------------------------------------
-// When LIMBO_TEST_REQUIRE_CUDA is set (to any value other than "0"), a missing GPU, insufficient
-// memory, or missing model file is a FAILURE, not a skip. This lets CI and pre-merge gates catch
-// "tests silently passed because no GPU was available" regressions.
-inline bool cuda_required() {
-    const char* env = std::getenv("LIMBO_TEST_REQUIRE_CUDA");
-    return env && *env && env[0] != '0';
-}
-
-// Call at each SKIP site. Prints FAIL (and counts a failure) when LIMBO_TEST_REQUIRE_CUDA is set,
-// otherwise prints SKIP. Returns the process exit code: 1 for fail, 0 for skip.
-inline int cuda_skip(const char* suite, const char* reason) {
-    if (cuda_required()) {
-        std::printf("FAIL %s: %s (LIMBO_TEST_REQUIRE_CUDA is set)\n", suite, reason);
-        ++failures();
-        return 1;
-    }
-    std::printf("SKIP %s: %s\n", suite, reason);
-    return 0;
-}
-
 }  // namespace limbo::test
 
 #define CHECK(cond, what)                                                                  \

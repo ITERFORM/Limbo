@@ -332,11 +332,6 @@ chosen first, and the CPU computes them while the card finishes the same layer. 
 graph as one fixed launch sequence per token when every layer is resident. Details:
 [Inkling-2](docs/inkling2.md), [Qwen3.8-Flash-Next](docs/flash-next.md), [paged K/V](docs/paged-kv.md).
 
-`qwen4exp`'s placement layer has two explicit execution modes. The default `adaptive` favors throughput: the expert
-prefetch races a 300 µs prediction window, so staged experts can vary between runs. `LIMBO_Q4E_EXEC_MODE=deterministic`
-replaces that race with a fixed budget and a stable policy, making placement reproducible across runs. The mode and
-the placement decisions are printed in the run's execution report.
-
 ---
 
 ## Validation

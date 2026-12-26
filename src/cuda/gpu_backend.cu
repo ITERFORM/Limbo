@@ -1,7 +1,9 @@
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gpu_backend.cu — limbo::cuda::GpuBackend: serve::Backend over limbo::cuda::Gpu.
 #include "limbo/cuda/backend.hpp"
+#include "limbo/cuda/backends.hpp"
 #include "limbo/cuda/dflash.hpp"
+#include "limbo/suffix.hpp"
 #include "limbo/vlog.hpp"
 
 #include <algorithm>
@@ -20,8 +22,9 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
     KvFormat fixed_fmt = KvFormat::Q4;
     if (plan.want == "f16") fixed_fmt = KvFormat::F16;
     else if (plan.want == "q8") fixed_fmt = KvFormat::Q8;
+    else if (plan.want == "limbus" || plan.want == "seal4") fixed_fmt = KvFormat::Limbus;  // "seal4" = deprecated alias
     else if (plan.want != "q4" && plan.want != "auto") {
-        if (err) *err = "--kv takes auto, f16, q8 or q4, not " + plan.want;
+        if (err) *err = "--kv takes auto, f16, q8, q4 or limbus, not " + plan.want;
         return nullptr;
     }
     if (plan.spec != "auto" && plan.spec != "mtp" && plan.spec != "ngram" && plan.spec != "dflash" && plan.spec != "dspark" &&
@@ -86,8 +89,14 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
     }
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) b->device_ = prop.name;
+    // the pipeline's hardware seams (L2 windows, async fills + events, pinned GPU-tier memory) go real here,
+    // before the device arena opens: the q4e cache's window and overlap wiring register against them at open.
+    if (!register_pipeline_backends()) {
+        if (err) *err = "cannot register the pipeline backends";
+        return nullptr;
+    }
     // a two-page pool: the real one is sized once the budget is known; the q4e slab leaves the MTP block's room only if it loads
-    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots), plan.max_ctx, plan.kv_resident);
+    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots), plan.max_ctx);
     if (!b->gpu_) return nullptr;
     b->n_ctx_ = n_ctx;
     {
@@ -127,12 +136,7 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
         const int ck = std::max(0, plan.checkpoints);
         const int want = std::max(1, plan.slots);
         const int want_pages = (n_ctx + 255) / 256 + want;
-        const bool kv_spill = (plan.kv_resident > 0 && q4e && q4e_fmt == KvFormat::Q8);
-        const int res_pages_cap = kv_spill ? std::min(want_pages, (plan.kv_resident + 255) / 256 + want) : 0;
-        auto pool_b = [&](KvFormat f, int pages) {
-            const int vp = (kv_spill && f == KvFormat::Q8) ? std::min(pages, res_pages_cap) : pages;
-            return g.kv_page_bytes(f) * uint64_t(vp);
-        };
+        auto pool_b = [&](KvFormat f, int pages) { return g.kv_pool_bytes(f, pages); };
         auto others = [&](int slots) { return uint64_t(slots - 1) * slot_b + uint64_t(slots) * uint64_t(ck) * snap; };
         const uint64_t mtp = use_mtp ? mtp_bytes_estimate(*b->model_, n_ctx) : 0;
         const bool batched = want > 1 && !g.is_q4e();
@@ -198,15 +202,23 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
         char note[400];
         if (slots == 0) {  // not even the least exact format covers n_ctx: the pool is what fits, with one slot and no MTP block
             const uint64_t rest = budget > others(1) ? budget - others(1) : 0;
-            pages = int(std::min<uint64_t>(uint64_t(want_pages), rest / g.kv_page_bytes(pick)));
+            // F16 / Q8 / Q4 are linear in the page count, so the largest fit is a division; Limbus's pool cost is
+            // not (its sealed blocks and sink / ring edges are sized over the whole context), so search for the
+            // largest page count that fits.
+            if (pick == KvFormat::Limbus) {
+                pages = 0;
+                for (int pg = 2; pg <= want_pages; ++pg)
+                    if (g.kv_pool_bytes(pick, pg) <= rest) pages = pg;
+            } else {
+                pages = int(std::min<uint64_t>(uint64_t(want_pages), rest / g.kv_page_bytes(pick)));
+            }
             if (pages < 2) {
                 if (err) *err = "not enough VRAM above the reserve for even two K/V pages (" + std::to_string(budget >> 20) + " MiB)";
                 return nullptr;
             }
             slots = 1;
         }
-        const int res_pg = (kv_spill && pick == KvFormat::Q8 && res_pages_cap < pages) ? res_pages_cap : 0;
-        if ((pick != g.kv_format() || pages != g.pool_pages() || res_pg != (g.resident_pages() < g.pool_pages() ? g.resident_pages() : 0)) && !g.set_pool(pick, pages, res_pg)) {
+        if ((pick != g.kv_format() || pages != g.pool_pages()) && !g.set_pool(pick, pages)) {
             if (err) *err = "cannot allocate the K/V pool";
             cudaGetLastError();
             return nullptr;
@@ -306,10 +318,12 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
                           double(pool_b(KvFormat::F16, want_pages) + others(1)) / mib);
         b->kv_note_ = std::string(note) + snap_note;
     }
-    // The tape can ride alongside an explicit DFlash2 drafter (LIMBO_DFLASH_NGRAM=1): deep in a long context the
-    // drafter's 2048-token window loses the thread while the tape still drafts verbatim repeats at any distance,
-    // and the policy's per-source probes then hand the rounds to whichever source the EMAs say is winning.
-    b->spec_.ngram = use_ngram || (use_df && std::getenv("LIMBO_DFLASH_NGRAM") != nullptr);
+    // The tape can ride alongside an explicit DFlash2 drafter: deep in a long context the drafter's 2048-token window
+    // loses the thread while the tape still drafts verbatim repeats at any distance, and the policy's per-source probes
+    // then hand the rounds to whichever source the EMAs say is winning. The wide horizon needs it -- --suffix-corpus
+    // queries the corpus through the tape index -- so a corpus turns the tape on by itself; LIMBO_DFLASH_NGRAM forces
+    // it on even with no corpus.
+    b->spec_.ngram = use_ngram || (use_df && (std::getenv("LIMBO_DFLASH_NGRAM") != nullptr || plan.corpus != nullptr));
     // qwen4exp drafts with what its architecture brings: its own MTP layer (gpu_q4e_mtp.cu) and the tape's ngram,
     // chosen per round by the policy, verified in its own window (q4e_step_rows). A DFlash drafter joins when the
     // geometry probe accepted one (--spec dflash + --draft-model); its captures ride the q4e passes.
@@ -323,6 +337,30 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
     }
     b->ng_n_ = plan.ngram_n > 0 ? plan.ngram_n : kDefaultNgramN;
     b->spec_.ng_max = plan.ngram_max > 0 ? plan.ngram_max : 7;
+    // LSP-02: the wide horizon's bounds. Defaults 16/8/127; a flag overrides each, and the result must be 8 <= min <= init <= max.
+    {
+        int wi = plan.wide_init > 0 ? plan.wide_init : 16;
+        int wmin = plan.wide_min > 0 ? plan.wide_min : 8;
+        int wmax = plan.wide_max > 0 ? plan.wide_max : 127;
+        if (wmin < 1) wmin = 1;
+        if (wmax < wmin) wmax = wmin;
+        if (wi < wmin) wi = wmin;
+        if (wi > wmax) wi = wmax;
+        b->spec_.wide_init_ = wi;
+        b->spec_.wide_min_ = wmin;
+        b->spec_.wide_max_ = wmax;
+    }
+    // LSP-03: the portfolio's bypass and tail-extension knobs. Defaults 7 / 4 / 1.015; 0 keeps the default, a negative
+    // ext_max or ext_gate disables extension. LIMBO_EXT_GATE overrides the gate for the bench (flag or env).
+    {
+        b->spec_.bypass_min_ = plan.bypass_min >= 0 ? plan.bypass_min : 7;
+        if (plan.ext_max >= 0) b->spec_.ext_max_ = std::min(4, plan.ext_max);
+        double gate = plan.ext_gate;
+        if (const char* e = std::getenv("LIMBO_EXT_GATE")) gate = std::atof(e);
+        if (gate > 0) b->spec_.ext_gate_ = gate;
+        if (gate < 0) b->spec_.ext_max_ = 0;  // an explicit negative disables extension
+    }
+    b->corpus_ = plan.corpus;  // LSP-01: the caller owns the corpus; the backend borrows it for the run
     for (auto& row : b->spec_.acc_ng) {  // what a match of that class has been worth: the first guesses, then the EMAs
         const double p0 = &row == &b->spec_.acc_ng[0] ? 0.5 : &row == &b->spec_.acc_ng[1] ? 0.55 : &row == &b->spec_.acc_ng[2] ? 0.8 : 0.93;
         for (double& a : row) a = p0;
@@ -349,7 +387,8 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
                        (b->spec_.ngram ? "ngram (n " + std::to_string(b->ng_n_) + ", up to " + std::to_string(b->spec_.ng_max) + ")" : "");
     if (b->spec_.dflash) what += std::string(what.empty() ? "" : " + ") + (b->spec_.dspark ? "DFlash2/DSpark" : "DFlash2");
     b->kv_note_ = b->kv_note_ + ", prefill planes " + std::to_string(g.prefill_planes()) + " chunk " + std::to_string(g.prefill_chunk()) +
-                  (b->spec_.on ? ", speculation " + what + costs : ", no speculation");
+                  (b->spec_.on ? ", speculation " + what + costs : ", no speculation") +
+                  (b->corpus_ ? ", corpus " + b->corpus_->fingerprint() + " (" + std::to_string(b->corpus_->bytes()) + " B, " + std::to_string(b->corpus_->meta().tokens) + " tokens)" : "");
     if (cudaMallocHost(reinterpret_cast<void**>(&b->logits_), size_t(b->gpu_->n_vocab()) * sizeof(float)) != cudaSuccess) {
         if (err) *err = std::string("cannot allocate the pinned logits buffer: ") + cudaGetErrorString(cudaGetLastError()) +
                          " for " + std::to_string(size_t(b->gpu_->n_vocab()) * sizeof(float)) + " bytes";
@@ -360,6 +399,7 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
 }
 
 GpuBackend::~GpuBackend() {
+    dump_rounds_at_exit();
     gpu_.reset();  // the device arena goes before the pinned buffer and the CUDA context's host side
     if (logits_) cudaFreeHost(logits_);
 }
@@ -368,6 +408,7 @@ int GpuBackend::n_vocab() const { return gpu_->n_vocab(); }
 int GpuBackend::n_ctx() const { return n_ctx_; }
 void GpuBackend::reset() {
     spec_.live = false;
+    spec_.wide_live = false;  // LSP-02: the horizon re-seeds at the next continuing cycle (the donor resets on slot reset)
     if (spec_.ngram) ng_.cur().clear();
     gpu_->reset();
 }
@@ -729,7 +770,7 @@ uint64_t GpuBackend::mtp_bytes_estimate(const model::Model& m, int n_ctx) {
         const uint64_t partials = 8ull * uint64_t(geo.n_head) * chunks * 258 * 4;
         // + the block's K/V, the T-row activations and logits (8 rows of the vocabulary), the per-layer scan inputs of the rows pass
         const uint64_t rows = 8ull * uint64_t(geo.n_vocab) * 4 * 2 + 8ull * uint64_t(geo.ssm_inner * 2 + 2 * geo.ssm_groups * geo.ssm_state) * 4 * 2 * uint64_t(geo.n_layer_main);
-        return w + partials + rows + (96ull << 20);
+        return w + partials + rows + Gpu::mtp_kv_pool_bytes(geo.n_head_kv, geo.head_dim, n_ctx) + (80ull << 20);  // + the K/V arena, the rows' activations and logits
     }
     for (const char* role : {"nextn.eh_proj.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
                              "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
@@ -741,7 +782,7 @@ uint64_t GpuBackend::mtp_bytes_estimate(const model::Model& m, int n_ctx) {
         if (const gguf::Tensor* t = m.tensor(geo.mtp_layer, role)) w += uint64_t(t->n_elements()) * 4 + 256;
     const uint64_t chunks = (uint64_t(n_ctx) + 255) / 256;
     const uint64_t partials = 8ull * uint64_t(geo.n_head) * chunks * 258 * 4;
-    return w + partials + (96ull << 20);  // + the block's K/V (16 MiB) and the rows' activations and logits
+    return w + partials + Gpu::mtp_kv_pool_bytes(geo.n_head_kv, geo.head_dim, n_ctx) + (80ull << 20);  // + the K/V arena, the rows' activations and logits
 }
 
 // The window scratch alone (ngram without the block): the T-row activations and logits of 8 rows, the split flash-decode partials.
@@ -861,6 +902,151 @@ std::string GpuBackend::acc_note(int from, int to) const {
     return s;
 }
 
+// ---- the suffix portfolio's pure rules (LSP-03, docs/donors/seppia.md §2.5) ----------------------------------------------
+//
+// The donor wraps the neural drafter in a mixin that owns one AIMD window and prices the suffix against it on expected
+// tokens per millisecond (suffix_hybrid.h:213-242). Two of its rules are pure state, so they live here as statics and are
+// tested without a GPU (tests/portfolio_test.cpp).
+
+// The strong-match bypass (§2.5 rule 2): a match so long that the price model cannot be wrong about it overrides the model
+// outright. The donor takes match length >= 7 in-tape, or >= 8 from the corpus with at least one surviving candidate.
+bool GpuBackend::portfolio_bypass(int tape_match, int corpus_match, int corpus_candidates, int bypass_min) {
+    return ::limbo::cuda::portfolio_bypass(tape_match, corpus_match, corpus_candidates, bypass_min);
+}
+
+// The tail-extension gate (§2.5 rule 4): the suffix may extend a neural draft, but only when the extended window's rate
+// beats the base neural rate by at least the gate (the donor's 1.5%). Rates are expected tokens per ms of the same kind.
+bool GpuBackend::ext_rate_ok(double base_rate, double ext_rate, double gate) {
+    return ::limbo::cuda::ext_rate_ok(base_rate, ext_rate, gate);
+}
+
+// The donor's constant probability ladder for a corpus match (docs/donors/seppia.md §2.5 rule 3): unanimous with at least
+// 3 ties -> 0.95, unanimous with at least 2 -> 0.90, match length >= 14 -> 0.88, else 0. Used as the tail's initial price
+// until the class-3 EMA has learned better; the donor states it is a starting hypothesis, not a transferable number.
+double GpuBackend::ext_match_prob(int match, int ties, int support) {
+    return ::limbo::cuda::ext_match_prob(match, ties, support);
+}
+
+// LSP-03: the calibration dump. LIMBO_SPEC_RING=path installs it: the last kRoundRing priced rounds go to the file, one
+// line each, in ring order. Written at destruction, so a clean shutdown leaves the ring on disk; a kill leaves the last
+// dump. The columns are the RoundRecord's: src k kept match cls conf0..3 ev_model cost_model ms_actual.
+bool GpuBackend::dump_rounds(const std::string& path) const {
+    std::FILE* f = std::fopen(path.c_str(), "w");
+    if (!f) return false;
+    const int n = spec_.round_n;
+    for (int i = 0; i < Spec::kRoundRing; ++i) {
+        const Spec::RoundRecord& rr = spec_.rounds[size_t((n + i) % Spec::kRoundRing)];
+        std::fprintf(f, "%d %d %d %d %d %.3f %.3f %.3f %.3f %.4f %.4f %.2f\n", rr.src, rr.k, rr.kept, rr.match, rr.cls,
+                     double(rr.conf[0]), double(rr.conf[1]), double(rr.conf[2]), double(rr.conf[3]), rr.ev_model, rr.cost_model,
+                     rr.ms_actual);
+    }
+    std::fclose(f);
+    return true;
+}
+
+void GpuBackend::dump_rounds_at_exit() {
+    static std::string path;
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (const char* e = std::getenv("LIMBO_SPEC_RING")) {
+        path = e;
+        if (!path.empty()) dump_rounds(path);
+    }
+}
+
+// ---- the wide suffix horizon (LSP-02, docs/donors/seppia.md §2.4) ------------------------------------------------------
+//
+// The slot's tape index proposes at most ng_max (7) tokens; the corpus can propose up to its own depth. The horizon is the
+// AIMD window over how many a wide cycle may ask for: it starts at wide_init_ (16), doubles while wide cycles keep at least
+// 75% of what they proposed and halves when one keeps under 50%, clamped to [wide_min_, wide_max_] (8..127). The donor's
+// ladder is 16 -> 32 -> 64 -> 127. A cycle proposes only when it beats the plain row's rate on the acceptance EMAs it has
+// seen (the same price the ngram window pays), and it is checked in chunks of at most 8 rows through the same window and
+// commit the ngram window uses -- so the tokens are exact whatever the chunking, and the greedy output cannot change.
+//
+// The proposal is the corpus's best continuation of the tape's last tokens. It is greedy-only and single-request: a sampled
+// request keeps its own sampling path, because a chunked check would draw a different number of uniforms than the unchunked
+// one and the stream would diverge. A slot reset, a tape gap or a non-continuing call declines to Plain.
+int GpuBackend::wide_propose(int want, int32_t* out) {
+    if (!corpus_ || !spec_.ngram || !spec_.wide_live) return 0;
+    ngram::Index& ix = ng_.cur();
+    if (!ix.synced()) return 0;  // a put skipped positions: the tape is not the conversation's
+    const std::vector<int32_t>& tape = ix.tape();
+    if (tape.empty()) return 0;
+    const int depth = int(corpus_->meta().depth);
+    const int qn = std::min<int>(depth, int(tape.size()));
+    // The query is the tape's last `depth` tokens; the lookup verifies every candidate against the stream, so a collision
+    // widens the candidate set but never what is proposed.
+    const suffix::Result r = corpus_->lookup(tape.data() + (tape.size() - size_t(qn)), qn, want);
+    if (!r.ok()) return 0;
+    const int n = std::min(r.n, want);
+    for (int j = 0; j < n; ++j) out[j] = r.tok[j];
+    return n;
+}
+
+// The AIMD step over one wide cycle: proposed kwide, the first `kept` accepted.
+void GpuBackend::wide_learn(int kwide, int kept) {
+    ++spec_.wide_cycles;
+    spec_.wide_drafted += kwide;
+    spec_.wide_accepted += kept;
+    spec_.wide_horizon = wide_aimd(spec_.wide_horizon, kwide, kept, spec_.wide_min_, spec_.wide_max_, &spec_.wide_up, &spec_.wide_down);
+}
+
+// Checks `kwide` drafts in chunks of at most 8 rows: each chunk is a window of [the last kept token, up to 7/8 drafts],
+// read for acceptance with `fetch`/`choose` (greedy: argmax; sampling: Sampler::sample_draft), and the commit advances
+// the model by the kept prefix. Returns false when a call fails; *kept and *next are set when it returns true.
+bool GpuBackend::wide_verify(int32_t fed, int pos, const int32_t* drafts, int kwide, int* kept, int32_t* next,
+                             const std::function<bool(const int32_t*, int, int, bool)>& win,
+                             const std::function<bool(int)>& cmt,
+                             const std::function<void(int)>& fetch,
+                             const std::function<int32_t(int, int32_t, bool*)>& choose,
+                             const std::function<bool(int32_t)>& stop) {
+    int m = 0;                 // tokens committed so far
+    int32_t last = fed;        // the token the next window reads first
+    int j = 0;                 // the first draft not yet checked
+    for (;;) {
+        const int n = std::min(8, kwide - j);  // drafts this chunk checks
+        int32_t w[9];
+        w[0] = last;
+        for (int t = 0; t < n; ++t) w[t + 1] = drafts[j + t];
+        if (!win(w, n + 1, pos + m, false)) return false;
+        fetch(n + 1);  // greedy: the rows' argmax; sampling: the rows' logits through the server's sampler
+        int got = 0;
+        bool stopped = false;
+        for (int t = 0; t < n; ++t) {  // row t checks draft j + t
+            bool k = false;
+            const int32_t tok = choose(t, drafts[j + t], &k);
+            if (!k || (stop && stop(tok))) {
+                last = tok;  // the model's own (or stop) token at this row replaces the draft and ends the run
+                stopped = true;
+                break;
+            }
+            ++got;
+            last = drafts[j + t];
+        }
+        // On rejection/stop: commit w[0..got] (got + 1 rows) so the next token is `last` at pos + m + got + 1.
+        // On full chunk acceptance (got == n): commit ONLY w[0..n-1] (n rows), leaving `last = drafts[j+n-1]`
+        // uncommitted at pos + m + n so the next chunk's w[0] (or final plain row) evaluates it exactly once.
+        if (!cmt(stopped ? got + 1 : n)) return false;
+        m += got;
+        if (stopped) {
+            *kept = m;
+            *next = last;
+            return true;
+        }
+        j += n;
+        if (j == kwide) break;  // every draft kept: the next token is read with a write-back row below
+    }
+    // every draft kept: one plain row with write-back reads the model's next token and leaves the state where the next
+    // call expects it (the same row the plain path runs).
+    if (!win(&last, 1, pos + m, true)) return false;
+    fetch(1);
+    bool dummy = false;
+    *kept = m;
+    *next = choose(0, -1, &dummy);
+    return true;
+}
+
 // One decode step that may return several tokens. Four ways to make it, chosen per cycle by expected tokens per millisecond:
 //   plain   one row (with write-back, so the MTP block can resume from its hidden state);
 //   mtp     the block drafts k tokens (a refresh over the last window's rows, then k - 1 chained passes), one window checks them;
@@ -943,24 +1129,39 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     const int wmax = q4e ? g.q4e_window_rows(pos) : 8;
     const bool room = max_out >= 2 && pos + 9 <= g.n_ctx() && wmax >= 2;
     const int kroom = std::min({max_out - 1, 7, g.n_ctx() - pos - 1, wmax - 1});
-    enum Src { Plain, Mtp, Ngram, Dflash } src = Plain;
+    enum Src { Plain, Mtp, Ngram, Dflash, Wide } src = Plain;
+    // LSP-02: the wide cycle's state. A wide proposal is a corpus lookup of the tape's last tokens; wide_verify checks it
+    // in chunks of at most 8 rows through the same window and commit the ngram window uses, so the tokens are exact
+    // whatever the chunking. kwide is the horizon this cycle asked for (0: not a wide cycle); wide_n the proposed tokens.
+    int kwide = 0, wide_n = 0;
+    int32_t wide_t[128] = {};
     int k = 0;
-    double best = 1.0 / (spec_.s_row * (spec_.t_plain + 0.3));  // tokens per ms of a plain row
-    int kmtp = 0;
+    // LSP-03: the tail extension's state. ext_t holds the suffix tokens proposed to extend the neural draft; ext_n is how
+    // many. The extension is committed only when the extended window's rate beats the base neural rate by the gate.
+    int32_t ext_t[4] = {};
+    int ext_n = 0;
+    // LSP-03: the portfolio prices every available source on one yardstick -- expected kept tokens per ms of the round --
+    // and takes the best. Each source's acceptance comes from the EMAs it has earned; each cost from the calibration
+    // scaled by what the calls measure. The ladder below replaces the sequential MTP -> ngram -> DFlash scan: every source
+    // is priced, the max rate wins, and the strong-match bypass (docs/donors/seppia.md §2.5 rule 2) overrides the model
+    // when a match is so long the price cannot be wrong.
+    int kmtp = 0;                 // the most drafts the block could make this position
+    ngram::Draft dr;              // the tape's proposal (empty when nothing matched)
+    bool dfok = false;            // the DFlash2 block can draft at this position
+    suffix::Result cor;           // the corpus's best continuation of the tape's end (invalid when not found)
+    bool have_cor = false;
+    double ev_mtp = 0, cost_mtp = 0, ev_ng = 0, cost_ng = 0, ev_df = 0, cost_df = 0, ev_wide = 0, cost_wide = 0;
     if (cont && room) {
         kmtp = std::min(spec_.kmax, kroom);
+        double e = 1, pr = 1;
         for (int kk = 1; kk <= kmtp; ++kk) {
-            double e = 1, pr = 1;
-            for (int j = 1; j <= kk; ++j) {
-                pr *= spec_.acc[j];
-                e += pr;
-            }
+            pr *= spec_.acc[kk];
+            e += pr;
             const double cost = q4e ? chain_ms() * kk + win_ms(kk + 1, spec_.s_win * (spec_.t_win[kk + 1] + 0.3))
                                     : spec_.s_win * (spec_.t_chain * kk + spec_.t_win[kk + 1] + 0.3);
-            if (e / cost > best) {
-                best = e / cost;
-                k = kk;
-                src = Mtp;
+            if (kk == 1 || e / cost > ev_mtp / std::max(1e-9, cost_mtp)) {
+                ev_mtp = e;
+                cost_mtp = cost;
             }
         }
     }
@@ -970,42 +1171,125 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         if (forced > 0) {
             k = std::min(forced, kroom);
             src = Mtp;
-            best = 1e9;
         }
     }
-    ngram::Draft dr;
     if (ix && room && kroom >= 1) {
         dr = ix->propose(std::min(spec_.ng_max, kroom));
+        double e = 1, pr = 1;
         for (int kk = 1; kk <= dr.n; ++kk) {  // a window of kk + 1 rows, no block passes
-            double e = 1, pr = 1;
-            for (int j = 1; j <= kk; ++j) {
-                pr *= spec_.acc_ng[dr.cls][j];
-                e += pr;
-            }
+            pr *= spec_.acc_ng[dr.cls][kk];
+            e += pr;
             const double cost = win_ms(kk + 1, spec_.s_ngw * (spec_.t_win[kk + 1] + 0.3));
-            if (e / cost > best) {
-                best = e / cost;
-                k = kk;
-                src = Ngram;
+            if (kk == 1 || e / cost > ev_ng / std::max(1e-9, cost_ng)) {
+                ev_ng = e;
+                cost_ng = cost;
             }
         }
     }
     // the DFlash2 block: one pass for up to 7 drafts, whatever k; its context must end right before the token fed now
-    const bool dfok = spec_.dflash && room && kroom >= 1 && g.df_len() == pos;
+    dfok = spec_.dflash && room && kroom >= 1 && g.df_len() == pos;
     if (dfok) {
         const int fk = spec_.fixed_k;
-        for (int kk = fk ? std::min(fk, kroom) : 1; kk <= (fk ? std::min(fk, kroom) : std::min(7, kroom)); ++kk) {
-            double e = 1, pr = 1;
-            for (int j = 1; j <= kk; ++j) {
-                pr *= spec_.acc_df[j];
-                e += pr;
-            }
+        const int kmax_df = fk ? std::min(fk, kroom) : std::min(7, kroom);
+        double e = 1, pr = 1;
+        for (int kk = fk ? std::min(fk, kroom) : 1; kk <= kmax_df; ++kk) {
+            pr *= spec_.acc_df[kk];
+            e += pr;
             const double cost = spec_.s_dfw * (spec_.t_df + spec_.t_win[kk + 1] + 0.3);
-            if (e / cost > best) {
-                best = e / cost;
-                k = kk;
-                src = Dflash;
+            if (kk == 1 || e / cost > ev_df / std::max(1e-9, cost_df)) {
+                ev_df = e;
+                cost_df = cost;
             }
+        }
+    }
+    // LSP-03: the portfolio prices every available source on one yardstick -- expected kept tokens per ms of the round --
+    // and takes the best. The strong-match bypass (§2.5 rule 2) overrides the model when a match is so long the price
+    // cannot be wrong: a tape match of at least bypass_min_, or a corpus match of at least 8 with a surviving candidate.
+    // The corpus lookup runs first (its result is the bypass's second half), then the sources are priced, then the bypass
+    // may override. Wide never clobbers a priced pick: the LSP-02 gate ran the wide cycle only when nothing else drafted,
+    // and here the wide source joins the same price comparison -- a continuing run's MTP refresh and the DFlash2 block
+    // keep their own adjacency. Under sampling the chunks go through pick.row (Sampler::sample_draft), which is
+    // distributed as sample()'s per row: the cycle is exact for the same reason the linear window is, though the
+    // sampler's stream is not the plain loop's (it never was under any sampling speculation).
+    if (corpus_ && spec_.ngram && max_out > 8 && pos + 8 < g.n_ctx() && ix && ix->synced()) {
+        // the corpus's best continuation of the tape's end: the wide source's proposal and the bypass's corpus half.
+        const std::vector<int32_t>& tape = ix->tape();
+        if (!tape.empty()) {
+            const int depth = int(corpus_->meta().depth);
+            const int qn = std::min(depth, int(tape.size()));
+            const int want = std::min(std::min(g.n_ctx() - pos - 1, max_out - 1), 128);
+            if (qn > 0 && want >= 1) {
+                cor = corpus_->lookup(tape.data() + (tape.size() - size_t(qn)), qn, want);
+                have_cor = cor.ok();
+            }
+        }
+    }
+    // the wide source: proposed on the AIMD horizon, priced like the ngram window. It only joins the comparison; it never
+    // runs on its own any more (the LSP-02 src == Plain gate is replaced by the price).
+    if (have_cor && spec_.ngram && max_out > 8 && pos + 8 < g.n_ctx()) {
+        if (!spec_.wide_live) {  // a slot reset: the horizon re-seeds (the donor resets on slot reset, checkpoint restore)
+            spec_.wide_live = true;
+            spec_.wide_horizon = spec_.wide_init_;
+        }
+        if (spec_.wide_horizon <= 0) spec_.wide_horizon = spec_.wide_init_;
+        if (spec_.since_probe_ng >= 12) {  // the same probe cadence the ngram window pays: an EMA only moves when it runs
+            const int want = std::min(spec_.wide_horizon, std::min(g.n_ctx() - pos - 1, max_out - 1));
+            if (want >= spec_.wide_min_) {
+                wide_n = std::min(int(cor.n), want);
+                for (int j = 0; j < wide_n; ++j) wide_t[j] = cor.tok[j];
+                if (wide_n >= spec_.wide_min_) {
+                    // priced like the ngram window: the tokens the match class has been worth (1 + p1 + p1p2 + ...)
+                    // against what the same tokens cost as plain rows. The chunks' window cost is not priced per chunk:
+                    // the cycle is rare (the probe cadence gates it) and the acceptance it learns is what moves the horizon.
+                    double e = 1, pr = 1;
+                    for (int kk = 1; kk <= std::min(wide_n, 7); ++kk) {
+                        pr *= spec_.acc_ng[3][kk];
+                        e += pr;
+                    }
+                    ev_wide = e;
+                    cost_wide = spec_.t_win[8] + 0.3;
+                }
+            }
+        }
+    }
+    // the strong-match bypass (§2.5 rule 2): a match so long the price model cannot be wrong about it. The tape's match
+    // length (dr.match) or the corpus's (cor.match) overrides the model; the corpus branch needs a surviving candidate.
+    const bool bypass = portfolio_bypass(dr.match, have_cor ? cor.match : 0, have_cor ? cor.candidates : 0, spec_.bypass_min_);
+    if (bypass) {
+        ++spec_.bypass_fires;
+        if (dr.match >= spec_.bypass_min_ && dr.n >= 1) {  // the tape's own match reached the threshold: the draft overrides
+            src = Ngram;
+            k = dr.n;
+        } else if (have_cor && cor.candidates > 0 && wide_n >= 1) {  // the corpus's match reached 8: the wide draft overrides
+            src = Wide;
+            kwide = wide_n;
+        } else {
+            --spec_.bypass_fires;  // neither source can honour the override: the price model stands
+        }
+    } else {
+        // the portfolio: price every source on expected tokens per ms, take the best that beats a plain row.
+        const double plain_rate = 1.0 / (spec_.s_row * (spec_.t_plain + 0.3));
+        double best_rate = plain_rate;
+        // the plain row is the floor: a source must beat it to be taken.
+        if (ev_mtp > 0 && cost_mtp > 0 && ev_mtp / cost_mtp > best_rate) {
+            best_rate = ev_mtp / cost_mtp;
+            src = Mtp;
+            k = std::min(spec_.kmax, kroom);
+        }
+        if (ev_ng > 0 && cost_ng > 0 && ev_ng / cost_ng > best_rate) {
+            best_rate = ev_ng / cost_ng;
+            src = Ngram;
+            k = std::min(dr.n, kroom);
+        }
+        if (ev_df > 0 && cost_df > 0 && ev_df / cost_df > best_rate) {
+            best_rate = ev_df / cost_df;
+            src = Dflash;
+            k = std::min(7, kroom);
+        }
+        if (ev_wide > 0 && cost_wide > 0 && ev_wide / cost_wide > best_rate) {
+            best_rate = ev_wide / cost_wide;
+            src = Wide;
+            kwide = wide_n;
         }
     }
     if (src == Plain) {  // an EMA only moves when its source runs: one cycle in a while tests each
@@ -1044,6 +1328,91 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     }
     if (dr.n >= 1 && src != Ngram) ++spec_.since_probe_ng;
     if (dfok && src != Dflash) ++spec_.since_probe_df;
+    // LSP-06b: the gated tree cycle. LIMBO_TREE=1 routes a greedy DFlash speculation through the tree drafter + tree
+    // verify instead of the linear window above. Default off: the portfolio and the linear DFlash path are untouched.
+    // Greedy-only (tree acceptance is the target's argmax), DFlash-only (the tree builder lives in the drafter), and the
+    // drafts stay within kroom so the caller's out buffer (Row::next[8], window) is never overrun. The shape is the same
+    // env the drafter reads (LIMBO_TREE_NODES/DEPTH/BRANCHING); NODES=8 DEPTH=7 BRANCHING=1 reproduces the greedy chain.
+    static const bool tree_gate = std::getenv("LIMBO_TREE") && std::atoi(std::getenv("LIMBO_TREE")) != 0;
+    if (tree_gate && dfok && pick.greedy && !q4e && room && kroom >= 1) {
+        // the drafts stay within the linear window's 7 so the caller's out buffer (Row::next[8]) is never overrun and
+        // spec_.prev stays within its 9-slot MTP window; the anchor is node 0, so the tree carries at most 8 nodes.
+        const int t_drafts = std::min(kroom, 7);
+        const int t_nodes = std::max(2, std::min(t_drafts + 1, kMaxTreeNodes));  // the anchor plus at most t_drafts drafts
+        int t_depth = t_nodes - 1;                                            // a chain reaches every node; the clamp bounds it
+        int t_branch = 1;                                                      // 1: a linear chain through the tree path
+        if (const char* e = std::getenv("LIMBO_TREE_DEPTH"))
+            if (int v = std::atoi(e)) t_depth = std::max(1, std::min(v, t_nodes - 1));
+        if (const char* e = std::getenv("LIMBO_TREE_BRANCHING"))
+            if (int v = std::atoi(e)) t_branch = std::max(1, std::min(v, kMaxTreeWidth));
+        TreeSpec ts;
+        if (!g.df_draft_tree_start(fed, pos, t_nodes, t_depth, t_branch) || !g.df_draft_tree_wait(&ts)) fail("tree draft");
+        if (ts.num_nodes < 2) {  // nothing to verify beyond the anchor: fall through to the linear path
+            spec_.since_probe_df = 0;
+        } else {
+            if (!g.step_tree(ts, false)) fail("tree verify");
+            int32_t am_tree[kMaxTreeNodes];
+            if (!g.argmax_rows(am_tree, ts.num_nodes)) fail("tree argmax");
+            TreeCommit tc;
+            if (!g.accept_tree(ts, am_tree, &tc)) fail("tree accept");
+            if (tc.count < 1) fail("tree accept");  // the root is the anchor and is always kept, so this cannot happen
+            if (!g.commit_tree(ts, tc)) fail("tree commit");
+            // The accepted path is root-first: path[0] is the anchor (fed), path[1..count) the kept drafts. The token
+            // after the last kept node is the target's argmax at that node's row (the row that predicted the child).
+            const int m_tree = tc.count - 1;
+            int32_t out_tree[kMaxTreeNodes];
+            for (int j = 1; j < tc.count; ++j) out_tree[j - 1] = ts.tokens[tc.path[j]];
+            // the token after the last kept node is the target's argmax at that node's verify row. accept_tree has
+            // already validated node_to_row for every parent on the path, but guard the index anyway: a malformed tree
+            // must not read am_tree out of bounds.
+            const int last_row = ts.node_to_row[tc.path[tc.count - 1]];
+            const int32_t next_tree = (last_row >= 0 && last_row < ts.num_nodes) ? am_tree[last_row] : ts.tokens[tc.path[tc.count - 1]];
+            out_tree[m_tree] = next_tree;
+            const int n_out = std::min(m_tree + 1, max_out);  // never past what the caller asked for
+            for (int j = 0; j < n_out; ++j) out[j] = out_tree[j];
+            // the learn path mirrors the linear DFlash cycle: the acceptance EMAs move on the kept prefix, the counters
+            // and the token tally advance, and the tape takes the accepted drafts plus the model's own next token.
+            for (int j = 1; j <= std::min(t_drafts, m_tree + 1); ++j)
+                spec_.acc_df[j] = 0.92 * spec_.acc_df[j] + 0.08 * (j <= m_tree ? 1.0 : 0.0);
+            ++spec_.df_cycles;
+            spec_.df_drafted += std::min(t_drafts, ts.num_nodes - 1);
+            spec_.df_accepted += m_tree;
+            spec_.tokens += n_out;
+            if (!q4e) spec_.base = pos;
+            if (ix && m_tree > 0) ix->put(pos + 1, out_tree, m_tree, true);  // the accepted drafts; next goes in as the next fed
+            spec_.prev.assign(out_tree, out_tree + std::min(m_tree + 1, 9));  // the MTP block's continuation window
+            spec_.R = m_tree + 1;
+            spec_.c = next_tree;
+            spec_.next_pos = pos + m_tree + 1;
+            spec_.live = true;
+            if (verbose_ >= 2)
+                vlog::line("spec", vlog::fmt("tree   nodes=%d kept %d/%d  -> %d tok  acc_df[1] %.2f", ts.num_nodes, m_tree, ts.num_nodes - 1, n_out,
+                                             spec_.acc_df[1]));
+            return n_out;
+        }
+    }
+    if (src == Wide) {
+        int kept = 0;
+        int32_t next = -1;
+        if (!wide_verify(fed, pos, wide_t, kwide, &kept, &next, win, cmt, fetch, choose, pick.stop)) fail("wide verify");
+        for (int j = 1; j <= kept; ++j) out[j - 1] = wide_t[j - 1];
+        out[kept] = next;
+        wide_learn(kwide, kept);
+        spec_.tokens += kept + 1;
+        // the tape takes the accepted drafts and the model's own token in one contiguous put, as the other sources do:
+        // wide_t[0..kept) are the accepted drafts, `next` is the token that follows them.
+        {
+            int32_t tail[129];
+            for (int j = 0; j < kept; ++j) tail[j] = wide_t[j];
+            tail[kept] = next;
+            if (ix && kept > 0) ix->put(pos + 1, tail, kept + 1, true);
+        }
+        spec_.since_probe_ng = 0;  // the wide cycle ran: the ngram EMA gets to move again
+        if (verbose_ >= 2)
+            vlog::line("spec", vlog::fmt("wide   k=%d kept %d/%d  horizon %d  -> %d tok  acc[3] %.2f", kwide, kept, kwide, spec_.wide_horizon, kept + 1,
+                                         spec_.acc_ng[3][1]));
+        return kept + 1;
+    }
     // q4e, the donor's rule (docs/donors/strata.md, Drafting): a continuing run always drafts; the block's drafts join the
     // window while each has p >= min_p under it, up to kmax; no draft passing it makes the pass a plain row.
     int32_t d[9];  // d[1..k]
@@ -1127,6 +1496,56 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         }
         for (int j = 1; j <= k; ++j) d[j] = dt[j - 1];
         t_block = verbose_ >= 2 || q4e ? ms_since(t_call) : 0;
+        // LSP-03: the tail extension (§2.5 rule 4). The DFlash2 block's drafts are in; the suffix may extend them by up to
+        // ext_max_ tokens, committed only when the extended window's rate beats the base neural rate by the gate. The
+        // extension's acceptance is priced on the ngram match class the corpus's match belongs to (class 3 = long match).
+        if (spec_.ext_max_ > 0 && k + spec_.ext_max_ <= kroom && ix && ix->synced()) {
+            const std::vector<int32_t>& tape = ix->tape();
+            if (!tape.empty()) {
+                const int depth = int(corpus_ ? corpus_->meta().depth : 0);
+                // the virtual context is the tape's last `depth` tokens followed by the neural drafts
+                const int qn = std::min(depth, int(tape.size()));
+                const int want = std::min(spec_.ext_max_, kroom - k);
+                if (qn > 0 && want > 0) {
+                    std::vector<int32_t> q(size_t(qn + k));
+                    for (int j = 0; j < qn; ++j) q[size_t(j)] = tape[tape.size() - size_t(qn) + size_t(j)];
+                    for (int j = 0; j < k; ++j) q[size_t(qn + j)] = d[j + 1];
+                    const suffix::Result ext_r = corpus_->lookup(q.data(), int(q.size()), want);
+                    if (ext_r.ok() && ext_r.n > 0) {
+                        ++spec_.ext_evals;
+                        const int n = std::min(ext_r.n, want);
+                        for (int j = 0; j < n; ++j) ext_t[j] = ext_r.tok[j];
+                        ext_n = n;
+                        // the base rate: the neural window's expected tokens per ms (the same price the portfolio paid)
+                        double e_base = 1, pr = 1;
+                        for (int j = 1; j <= k; ++j) {
+                            pr *= df_acc(j, dconf[j - 1]);
+                            e_base += pr;
+                        }
+                        const double cost_base = spec_.t_df + spec_.t_win[k + 1] + 0.3;
+                        const double base_rate = e_base / cost_base;
+                        // the extended rate: the neural drafts plus the suffix tail. The tail is priced on the long-match
+                        // class EMA (what this box has actually kept of long corpus matches); before the class has run,
+                        // the donor's constant ladder is the starting price, not zero -- otherwise the gate can never pass
+                        // on the first match and the ladder never learns (docs/donors/seppia.md §2.5 rules 3-4).
+                        const double p_tail = spec_.acc_ng[3][1] > 0.0 ? spec_.acc_ng[3][1]
+                                                                       : ext_match_prob(ext_r.match, ext_r.ties, ext_r.support);
+                        double e_ext = e_base, prx = p_tail;
+                        for (int j = 2; j <= n; ++j) {
+                            prx *= spec_.acc_ng[3][j] > 0.0 ? spec_.acc_ng[3][j] : p_tail;
+                            e_ext += prx;
+                        }
+                        const double cost_ext = spec_.t_df + spec_.t_win[k + n + 1] + 0.3;
+                        if (ext_rate_ok(base_rate, e_ext / cost_ext, spec_.ext_gate_)) {
+                            src = Dflash;  // stays Dflash: the window is extended, the learn path is the same
+                            k = k + n;     // the window now checks k neural + n suffix drafts
+                        } else {
+                            ext_n = 0;
+                        }
+                    }
+                }
+            }
+        }
     } else if (src == Mtp && drafted) {
     } else if (src == Mtp) {
         spec_.since_probe = 0;
@@ -1150,11 +1569,20 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     int32_t w[9];
     w[0] = fed;
     for (int j = 1; j <= k; ++j) w[j] = d[j];
-    if (!win(w, k + 1, pos, false)) fail("check window");
-    fetch(k + 1);
+    // LSP-03: the tail extension's tokens join the window after the neural drafts. The window is now k + ext_n rows; the
+    // check loop below walks all of them, and the learn path records the extension's acceptance on the long-match class.
+    if (ext_n > 0) {
+        for (int j = 1; j <= ext_n; ++j) d[k + j] = ext_t[j - 1];
+        for (int j = 1; j <= ext_n; ++j) w[k + j] = ext_t[j - 1];
+    }
+    // LSP-03: the window is k neural drafts plus ext_n suffix tokens when the tail extension fired; the check walks all
+    // of them and the commit advances by the kept prefix plus the rejecting row, exactly as the unextended path does.
+    const int kw = k + ext_n;
+    if (!win(w, kw + 1, pos, false)) fail("check window");
+    fetch(kw + 1);
     int m = 0;
     int32_t next = -1;
-    for (int j = 0; j < k; ++j) {  // row j checks draft j + 1
+    for (int j = 0; j < kw; ++j) {  // row j checks draft j + 1
         bool kept = false;
         const int32_t t = choose(j, d[j + 1], &kept);
         if (!kept || (pick.stop && pick.stop(t))) {
@@ -1165,7 +1593,7 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     }
     if (next < 0) {
         bool kept = false;
-        next = choose(k, -1, &kept);
+        next = choose(kw, -1, &kept);
     }
     if (!cmt(m + 1)) fail("commit");
     for (int j = 1; j <= m; ++j) out[j - 1] = d[j];
@@ -1184,6 +1612,19 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         spec_.df_accepted += m;
         if (!q4e) spec_.base = pos;
         learn(spec_.s_dfw, spec_.t_df + spec_.t_win[k + 1] + 0.3, 0.15);
+        // LSP-03: the tail extension's acceptance is recorded on the long-match class (the same class the wide cycle
+        // prices on), so the corpus's continuation gets its own EMA rather than polluting the neural one. ext_fires counts
+        // only extensions the check actually kept a token of: a tail that was all rejected moved nothing and is not a fire.
+        if (ext_n > 0) {
+            const int ext_kept = std::min(ext_n, std::max(0, m - (k - ext_n)));  // k grew with the tail: the tail is drafts k - ext_n + 1..k
+            if (ext_kept > 0) {
+                ++spec_.ext_fires;
+                // the tail's first position is draft k - ext_n + 1, i.e. acc_ng[3][1]; the kept prefix is ext_kept, so
+                // positions 1..ext_kept are hits and the next one (if any) is the single negative example, as df_learn does.
+                for (int j = 1; j <= std::min(ext_n, ext_kept + 1); ++j)
+                    spec_.acc_ng[3][j] = 0.85 * spec_.acc_ng[3][j] + 0.15 * (j <= ext_kept ? 1.0 : 0.0);
+            }
+        }
     } else {
         for (int j = 1; j <= std::min(k, m + 1); ++j) spec_.acc_ng[dr.cls][j] = 0.85 * spec_.acc_ng[dr.cls][j] + 0.15 * (j <= m ? 1.0 : 0.0);
         ++spec_.ng_cycles;
@@ -1204,6 +1645,23 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     spec_.c = next;
     spec_.next_pos = pos + m + 1;
     spec_.live = true;
+    // LSP-03: the per-round record for the calibration dump. One entry per priced round: the source that won, how many
+    // drafts it proposed and how many were kept, the suffix match length and class, the drafter's confidences, and what
+    // the price model predicted against what the round actually cost. The ring holds the last kRoundRing rounds.
+    {
+        Spec::RoundRecord& rr = spec_.rounds[size_t(spec_.round_n)];
+        rr.src = src;
+        rr.k = k;
+        rr.kept = m;
+        rr.match = dr.match;
+        rr.cls = dr.cls;
+        for (int j = 0; j < 4; ++j) rr.conf[j] = dconf[j];
+        rr.ev_model = (src == Mtp ? ev_mtp : src == Ngram ? ev_ng : src == Dflash ? ev_df : src == Wide ? ev_wide : 0.0);
+        rr.cost_model = (src == Mtp ? cost_mtp : src == Ngram ? cost_ng : src == Dflash ? cost_df : src == Wide ? cost_wide : 0.0);
+        rr.ms_actual = ms_since(t_call);
+        spec_.round_n = (spec_.round_n + 1) % Spec::kRoundRing;
+        ++spec_.portfolio_rounds;
+    }
     if (verbose_ >= 2) {
         if (src == Mtp)
             vlog::line("spec", vlog::fmt("mtp    k=%d kept %d/%d  block %s  window %s (%d rows)  -> %d tok  acc %s", k, m, k, vlog::ms(t_block).c_str(),
@@ -1230,6 +1688,14 @@ std::string GpuBackend::spec_stats() const {
     if ((spec_.ngram && spec_.ng_cycles > 0 || spec_.dflash && spec_.df_cycles > 0) && n > 0 && size_t(n) < sizeof buf)
         n += std::snprintf(buf + n, sizeof buf - size_t(n), " [mtp %ld cycles, ngram %ld cycles %ld of %ld kept, dflash %ld cycles %ld of %ld kept]", spec_.cycles, spec_.ng_cycles,
                       spec_.ng_accepted, spec_.ng_drafted, spec_.df_cycles, spec_.df_accepted, spec_.df_drafted);
+    if (spec_.wide_cycles > 0 && n > 0 && size_t(n) < sizeof buf)
+        n += std::snprintf(buf + n, sizeof buf - size_t(n), " [wide %ld cycles %ld of %ld kept, horizon %d]", spec_.wide_cycles,
+                           spec_.wide_accepted, spec_.wide_drafted, spec_.wide_horizon);
+    if (spec_.portfolio_rounds > 0 && n > 0 && size_t(n) < sizeof buf)
+        n += std::snprintf(buf + n, sizeof buf - size_t(n), " [portfolio %ld rounds]", spec_.portfolio_rounds);
+    // LSP-03: the portfolio's bypass and tail-extension counters since the last report.
+    if ((spec_.bypass_fires > 0 || spec_.ext_evals > 0) && n > 0 && size_t(n) < sizeof buf)
+        n += std::snprintf(buf + n, sizeof buf - size_t(n), " [bypass %ld, ext %ld of %ld]", spec_.bypass_fires, spec_.ext_fires, spec_.ext_evals);
     // the window costs the q4e policy has learned (ms, rows 2..8; - = not seen)
     const bool learned = std::any_of(spec_.qn + 2, spec_.qn + 9, [](int c) { return c > 0; });
     for (int T = 2; learned && T <= 8 && n > 0 && size_t(n) < sizeof buf; ++T) {
@@ -1241,6 +1707,10 @@ std::string GpuBackend::spec_stats() const {
     spec_.runs = spec_.cycles = spec_.drafted = spec_.accepted = spec_.tokens = spec_.plain = 0;
     spec_.ng_cycles = spec_.ng_drafted = spec_.ng_accepted = 0;
     spec_.df_cycles = spec_.df_drafted = spec_.df_accepted = 0;
+    spec_.wide_cycles = spec_.wide_drafted = spec_.wide_accepted = 0;
+    spec_.wide_up = spec_.wide_down = 0;
+    spec_.bypass_fires = spec_.ext_evals = spec_.ext_fires = 0;
+    spec_.portfolio_rounds = 0;
     return buf;
 }
 

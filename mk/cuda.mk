@@ -117,6 +117,16 @@ else
 _cuda_off := no nvcc: not in CUDA_HOME, CUDA_PATH or on PATH$(if $(strip $(CUDA_PREFIXES)),$(_comma) or under $(strip $(CUDA_PREFIXES))); install CUDA 12 or newer$(_comma) or run make NVCC=/path/to/nvcc
 endif
 
+# The silent-skip trap: when CUDA is off, the .cu sources are dropped from TEST_BINS / TOOL_BINS and liblimbo_cuda.a is
+# never built, so `make` / `make test` exit 0 having rebuilt only the host archive -- a .cu edit never lands and nothing
+# says so. Say it loudly here, once, whenever there is something to lose. (The explicit `cuda` / `serve-gpu` / `install`
+# targets already fail with the reason; this covers the implicit drop.)
+ifneq ($(_cuda_off),)
+ifneq ($(wildcard src/cuda/*.cu),)
+$(warning limbo cuda is OFF ($(_cuda_off)) but src/cuda/*.cu exists: kernel, CUDA-test and CUDA-tool changes will NOT be built by this make. Run with CUDA_HOME=/path/to/cuda, put nvcc on PATH, or `make NVCC=/path/to/nvcc`.)
+endif
+endif
+
 NVCCFLAGS ?= -std=c++20 -O2 $(CUDA_GENCODE) -lineinfo -Xcompiler -Wall,-Wextra,-Werror
 
 # ---- the report --------------------------------------------------------------------------------------------------------
@@ -158,7 +168,11 @@ $(if $(strip $(_note_newer)),$(info limbo cuda: note — $(_note_newer)))
 endif
 
 CUDA_SRCS := $(wildcard src/cuda/*.cu)
-CUDA_OBJS := $(patsubst src/cuda/%.cu,$(OBJ)/cuda/%.o,$(CUDA_SRCS))
+# Host-side CUDA companions (driver/runtime API calls, no kernel syntax) live beside the kernels;
+# they were silently never built until now. nvcc compiles them as C++ with the same flags.
+CUDA_HOST_SRCS := $(wildcard src/cuda/*.cpp)
+CUDA_OBJS := $(patsubst src/cuda/%.cu,$(OBJ)/cuda/%.o,$(CUDA_SRCS)) \
+             $(patsubst src/cuda/%.cpp,$(OBJ)/cuda/%.o,$(CUDA_HOST_SRCS))
 CUDA_LIB  := $(BUILD)/liblimbo_cuda.a
 
 CUDA_TEST_SRCS := $(wildcard tests/cuda_*_test.cu)
@@ -185,16 +199,21 @@ $(OBJ)/cuda/%.o: src/cuda/%.cu $(wildcard include/limbo/*.hpp) $(wildcard includ
 	@mkdir -p $(dir $@)
 	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) -c $< -o $@
 
+$(OBJ)/cuda/%.o: src/cuda/%.cpp $(wildcard include/limbo/*.hpp) $(wildcard include/limbo/cuda/*.hpp) $(wildcard src/cuda/*.hpp src/cuda/*.cuh) $(CUDA_STAMP)
+	@mkdir -p $(dir $@)
+	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) -x c++ -c $< -o $@
+
 $(CUDA_LIB): $(CUDA_OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
 $(BIN)/tests/cuda_%_test: tests/cuda_%_test.cu $(CUDA_LIB) $(LIB) $(wildcard include/limbo/cuda/*.hpp)
 	@mkdir -p $(dir $@)
-	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) $< $(CUDA_LIB) $(LIB) -o $@
+	# -lcuda: driver API symbols (VMM etc.) pulled in by host-side companions in the archive.
+	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) $< $(CUDA_LIB) $(LIB) -lcuda -o $@
 
 $(BIN)/tools/%: tools/%.cu $(CUDA_LIB) $(LIB) $(wildcard include/limbo/cuda/*.hpp)
 	@mkdir -p $(dir $@)
-	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) $< $(CUDA_LIB) $(LIB) -o $@
+	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) $< $(CUDA_LIB) $(LIB) -lcuda -o $@
 
 endif

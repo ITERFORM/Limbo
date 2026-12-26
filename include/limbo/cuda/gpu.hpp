@@ -35,6 +35,7 @@
 
 #include "limbo/cuda/kv.hpp"
 #include "limbo/model.hpp"
+#include "limbo/cuda/tree_spec.hpp"
 
 namespace limbo::cuda {
 
@@ -64,8 +65,7 @@ public:
     // step's workspace is sized for them, and a model that fills the card with experts leaves their state's room free.
     // max_ctx: the context cap of the geometry check (0: LIMBO_MAX_CTX, else 262144).
     static std::unique_ptr<Gpu> open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err,
-                                     KvFormat kv = KvFormat::F16, int pool_pages = 0, bool q4e_mtp = true, int slots = 1, int max_ctx = 0,
-                                     int kv_resident = 0);
+                                     KvFormat kv = KvFormat::F16, int pool_pages = 0, bool q4e_mtp = true, int slots = 1, int max_ctx = 0);
     ~Gpu();
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;
@@ -110,11 +110,14 @@ public:
     uint64_t kv_cache_bytes() const;
     uint64_t kv_cache_bytes(KvFormat f) const;  // the same in format f
     uint64_t kv_page_bytes(KvFormat f) const;   // one page of 256 positions in format f, every full-attention layer
+    // The whole K/V pool of `pages` pages (pages * 256 positions) in format f, every full-attention layer. Unlike
+    // kv_page_bytes this is not linear in the page count for Limbus (its sealed blocks and sink / ring edges are
+    // sized over the whole context), so the fit loop uses this to price a candidate pool.
+    uint64_t kv_pool_bytes(KvFormat f, int pages) const;
     // Re-makes the pool empty in format f with `pages` pages (the old planes are freed first; every slot's pages are gone, the
     // live slot's state is reset). False with the old pool kept when the new one does not fit.
-    bool set_pool(KvFormat f, int pages, int resident_pages = 0);
+    bool set_pool(KvFormat f, int pages);
     int pool_pages() const;
-    int resident_pages() const;
     // Allocates now the scratch the first prefill and the first step would allocate (the batched prefill's buffers, the split
     // flash-decode's partials), so cudaMemGetInfo tells the truth before slots and snapshot slots are sized.
     bool reserve_scratch();
@@ -200,9 +203,26 @@ public:
     int df_len() const;              // positions the live slot's context holds (where the next pass must start for it to stay whole)
     void df_prefill_from(int pos);   // hint: prefill positions below `pos` are not read by the drafter (0: all)
     bool df_draft_start(int32_t anchor, int pos);
-    bool df_draft_wait(int32_t* out7, float* conf7);
+   bool df_draft_wait(int32_t* out7, float* conf7);
+    // LSP-06: tree speculation — draft a tree of up to 64 nodes instead of a linear chain.
+    // tree is filled with the TreeSpec describing the tree structure.
+    bool df_draft_tree_start(int32_t anchor, int pos, int max_nodes, int max_depth, int branching_factor);
+    bool df_draft_tree_wait(TreeSpec* tree);
+    // LSP-06b: the tree verify cycle, public so the backend (gpu_backend.cu) can drive it without reaching into Impl.
+    // step_tree runs ts's num_nodes rows through the window (per-row KV positions + tree attention masks); accept_tree
+    // walks ts against the target's per-row argmax to the accepted path; commit_tree writes that path back as a linear
+    // window. The cycle is step_tree(ts,false) -> argmax_rows -> accept_tree -> commit_tree; nothing is cached between.
+    bool step_tree(const TreeSpec& ts, bool write_back);
+    bool accept_tree(const TreeSpec& ts, const int32_t* argmax, TreeCommit* out);
+    bool commit_tree(const TreeSpec& ts, const TreeCommit& c);
     // Device bytes df_load will take for `slots` slots, from the checkpoint's header alone; 0 when it cannot say.
     static uint64_t df_estimate(const std::string& dir, int slots, int chunk, int quant = 0);
+
+    // Device bytes of the MTP block's fixed-slab K/V arena: kMtpSlots slabs, one per conversation slot, each holding `cap`
+    // positions of K and V for n_head_kv heads at head dim hd (cap = min(n_ctx, kMtpCap), V padded to a 64-position pitch).
+    // The allocator (mtp_pool_ensure) and the planner (mtp_bytes_estimate) both call this so the estimate can never drift from
+    // the allocation.
+    static uint64_t mtp_kv_pool_bytes(int n_head_kv, int hd, int n_ctx);
 
     // ---- prefill API (owner: the prefill agent; gpu_prefill.cu) --------------------------------------------
 
@@ -360,7 +380,7 @@ public:
     int page_refs(int page) const;
 
 private:
-    bool q4e_warm();   // launches every decode kernel once, at open: a first launch blocks while a doorbell wait spins
+    bool q4e_warm(std::string* err);   // launches every decode kernel once, at open: a first launch blocks while a doorbell wait spins
     Gpu();
     struct Impl;
     std::unique_ptr<Impl> p_;

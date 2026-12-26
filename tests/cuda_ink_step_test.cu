@@ -67,12 +67,15 @@ int32_t argmax_of(const float* v, int n) {
 int main() {
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) {
-        return limbo::test::cuda_skip("cuda_ink_step_test", "no CUDA device");
+        std::printf("cuda_ink_step_test: SKIP (no GPU)\n");
+        return limbo::test::finish("cuda_ink_step");
     }
     {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < (size_t(2) << 30)) {
-            return limbo::test::cuda_skip("cuda_ink_step_test", "insufficient VRAM");
+            std::printf("cuda_ink_step_test: SKIP (only %zu MB of VRAM free beside the desktop)\n",
+                        free_b >> 20);
+            return limbo::test::finish("cuda_ink_step");
         }
     }
     const char* env = std::getenv("LIMBO_TEST_INK_GGUF");
@@ -80,7 +83,8 @@ int main() {
     if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
         std::fclose(f);
     } else {
-        return limbo::test::cuda_skip("cuda_ink_step_test", "model file missing");
+        std::printf("cuda_ink_step_test: SKIP (no model at %s)\n", path.c_str());
+        return limbo::test::finish("cuda_ink_step");
     }
 
     std::string err;

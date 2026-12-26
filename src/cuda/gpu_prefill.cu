@@ -118,6 +118,7 @@ bool Gpu::Impl::run_chunk(const int32_t* toks, int T, int pos0, int df_r0) {
     cudaStream_t s = stream;
     const int E = c.n_embd, nt = pf_planes;
     const bool q8 = kv.fmt != KvFormat::F16, q4 = kv.fmt == KvFormat::Q4;  // q8: a quantised cache (Q8 or Q4)
+    const bool limbus = kv.fmt == KvFormat::Limbus;  // limbus: the sealed 4-bit codec cache (LSP-08)
     const int vn = c.n_v_head * c.gdn_head, qw = c.n_head * c.hd, kvw = c.n_head_kv * c.hd;
     const int pairs = T * c.n_used;
     const float epsf = static_cast<float>(c.eps);
@@ -173,6 +174,18 @@ bool Gpu::Impl::run_chunk(const int32_t* toks, int T, int pos0, int df_r0) {
         for (const W* w : ws) need = need || (w->p && gemm_needs_sums(w->type));
         return !need || act_quant_sums(src, T, K, nt, P.xq, P.xs, P.xsum, s);
     };
+    // Limbus: the committed watermark at this chunk's start, and the watermark this chunk seals up to. The
+    // device watermark d_seal_w is set to lim_w_end so attn_prep_limbus writes BF16 edges only for the moving
+    // ring [lim_w_end, pos0+T); d_pf_pos0 carries the chunk's base position (the kernel derives pos0 + t).
+    int lim_w_old = 0, lim_w_end = 0;
+    if (limbus) {
+        if (!ensure_seal_staging()) return false;
+        lim_w_old = seal_w[size_t(st.cur)];
+        lim_w_end = seal_watermark_next(pos0 + T, n_ctx);
+        if (lim_w_end < lim_w_old) lim_w_end = lim_w_old;  // the watermark only ever moves forward
+        seal_w_push(lim_w_end, s);
+        pf_pos0_push(pos0, s);
+    }
     for (int l = 0; l < c.n_layer_main; ++l) {
         const Layer& y = L[size_t(l)];
         if (df && df_r0 >= 0) df->capture(l, P.x + size_t(df_r0) * size_t(E), T - df_r0, 1, s);  // the drafter reads some layers' inputs
@@ -184,6 +197,48 @@ bool Gpu::Impl::run_chunk(const int32_t* toks, int T, int pos0, int df_r0) {
             ok &= mm(y.k, P.kbuf, kvw, E, false);
             ok &= mm(y.v, P.vbuf, kvw, E, false);
             mark("attn qkv gemm");
+            if (limbus) {
+                // Phase A: seal the blocks the previous chunk staged but left unsealed, while their BF16 is
+                // still in this layer's staging ring -- this chunk's prep below overwrites the ring.
+                if (pos0 > lim_w_old) {
+                    const int bA = (lim_w_old - kSealSinkTokens) / kSealBlockTokens;
+                    const int cntA = (pos0 - lim_w_old) / kSealBlockTokens;
+                    if (cntA > 0)
+                        ok &= dec::seal_encode_blocks(kstage[size_t(l)], vstage[size_t(l)],
+                                                      reinterpret_cast<uint8_t*>(kv.kq[size_t(l)]), kv.ks[size_t(l)], kv.km[size_t(l)],
+                                                      reinterpret_cast<uint8_t*>(kv.vq[size_t(l)]), kv.vs[size_t(l)], kv.vm[size_t(l)],
+                                                      n_ctx, c.n_head_kv, c.hd, seal_blocks(n_ctx), bA, cntA, kSealStagePositions - 1, pt, s);
+                }
+                // Stage this chunk's tokens: norm + rope into the staging ring and (for the moving ring) the BF16
+                // edge planes. d_seal_w = lim_w_end, so edges are written only for [lim_w_end, pos0+T).
+                dec::attn_prep_limbus(P.qfull, P.kbuf, P.vbuf, y.qn, y.kn, P.qbuf, lek[size_t(l)], lev[size_t(l)], d_pf_pos0, T, n_ctx,
+                                      c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, nullptr, 0, nullptr,
+                                      kstage[size_t(l)], vstage[size_t(l)], d_seal_w);
+                mark("attn prep");
+                // Phase B: seal this chunk's completed blocks [max(pos0, sink), lim_w_end) out of the staging ring.
+                const int loB = std::max(pos0, kSealSinkTokens);
+                if (lim_w_end > loB) {
+                    const int bB = (loB - kSealSinkTokens) / kSealBlockTokens;
+                    const int cntB = (lim_w_end - loB) / kSealBlockTokens;
+                    if (cntB > 0)
+                        ok &= dec::seal_encode_blocks(kstage[size_t(l)], vstage[size_t(l)],
+                                                      reinterpret_cast<uint8_t*>(kv.kq[size_t(l)]), kv.ks[size_t(l)], kv.km[size_t(l)],
+                                                      reinterpret_cast<uint8_t*>(kv.vq[size_t(l)]), kv.vs[size_t(l)], kv.vm[size_t(l)],
+                                                      n_ctx, c.n_head_kv, c.hd, seal_blocks(n_ctx), bB, cntB, kSealStagePositions - 1, pt, s);
+                }
+                // Windowed attention over the sealed codec (pos < lim_w_end) and the BF16 edges (pos >= lim_w_end).
+                const int total = pos0 + T;
+                for (int k0 = 0; k0 < total; k0 += kPfWin) {
+                    const int rows = std::min(kPfWin, (total - k0 + 63) / 64 * 64);
+                    dec::kv_expand_limbus(reinterpret_cast<const uint8_t*>(kv.kq[size_t(l)]), kv.ks[size_t(l)], kv.km[size_t(l)],
+                                          reinterpret_cast<const uint8_t*>(kv.vq[size_t(l)]), kv.vs[size_t(l)], kv.vm[size_t(l)],
+                                          lek[size_t(l)], lev[size_t(l)], reinterpret_cast<__half*>(P.kwin),
+                                          reinterpret_cast<__half*>(P.vwin), k0, rows, total, lim_w_end, n_ctx, c.n_head_kv, c.hd, kPfWin, pt, s);
+                    const int flags = (k0 == 0 ? 1 : 0) | (k0 + kPfWin >= total ? 2 : 0);
+                    ops::attention_rows_window(P.qbuf, reinterpret_cast<const __half*>(P.kwin), reinterpret_cast<const __half*>(P.vwin), P.qfull,
+                                               P.attn, pos0, T, k0, rows, kPfWin, c.n_head, c.n_head_kv, c.hd, attn_scale, flags, P.aml, s, nt >= 2);
+                }
+            } else {
             if (q8)
                 (q4 ? ops::attn_prep_rows_q4 : ops::attn_prep_rows_q8)(P.qfull, P.kbuf, P.vbuf, y.qn, y.kn, P.qbuf, kv.kq[size_t(l)],
                                                                       kv.ks[size_t(l)], kv.vq[size_t(l)], kv.vs[size_t(l)], P.rope, pos0, T,
@@ -201,19 +256,14 @@ bool Gpu::Impl::run_chunk(const int32_t* toks, int T, int pos0, int df_r0) {
                 const int total = pos0 + T;
                 for (int k0 = 0; k0 < total; k0 += kPfWin) {
                     const int rows = std::min(kPfWin, (total - k0 + 63) / 64 * 64);
-                    if (q4)
-                        ops::kv_expand_window_q4(kv.kq[size_t(l)], kv.ks[size_t(l)], kv.vq[size_t(l)], kv.vs[size_t(l)],
-                                                 reinterpret_cast<__half*>(P.kwin), reinterpret_cast<__half*>(P.vwin), k0, rows,
-                                                 total, c.n_head_kv, kPfWin, s, pt);
-                    else
-                        ops::kv_expand_window(kv.kq[size_t(l)], kv.ks[size_t(l)], kv.vq[size_t(l)], kv.vs[size_t(l)],
-                                              reinterpret_cast<__half*>(P.kwin), reinterpret_cast<__half*>(P.vwin), k0, rows,
-                                              total, c.n_head_kv, kPfWin, s, pt, kv.resident_pages, kv.hkq[size_t(l)],
-                                              kv.hks[size_t(l)], kv.hvq[size_t(l)], kv.hvs[size_t(l)]);
+                    (q4 ? ops::kv_expand_window_q4 : ops::kv_expand_window)(kv.kq[size_t(l)], kv.ks[size_t(l)], kv.vq[size_t(l)], kv.vs[size_t(l)],
+                                                                             reinterpret_cast<__half*>(P.kwin), reinterpret_cast<__half*>(P.vwin), k0, rows,
+                                                                             total, c.n_head_kv, kPfWin, s, pt);
                     const int flags = (k0 == 0 ? 1 : 0) | (k0 + kPfWin >= total ? 2 : 0);
                     ops::attention_rows_window(P.qbuf, reinterpret_cast<const __half*>(P.kwin), reinterpret_cast<const __half*>(P.vwin), P.qfull, P.attn,
                                                pos0, T, k0, rows, kPfWin, c.n_head, c.n_head_kv, c.hd, attn_scale, flags, P.aml, s, nt >= 2);
                 }
+            }
             }
             mark("attention");
             ok &= act_quant(P.attn, T, qw, nt, P.xq, P.xs, s);
@@ -317,6 +367,8 @@ bool Gpu::Impl::run_chunk(const int32_t* toks, int T, int pos0, int df_r0) {
             cudaMemcpy(t.data(), P.x + size_t(T - 1) * size_t(E), size_t(E) * sizeof(float), cudaMemcpyDeviceToHost);
         }
     }
+    // Limbus: commit this chunk's watermark now that every layer has sealed up to lim_w_end.
+    if (limbus) seal_w[size_t(st.cur)] = lim_w_end;
     if (pf_prof) {
         cudaStreamSynchronize(s);
         for (size_t i = 1; i < evs.size(); ++i) {
@@ -388,7 +440,7 @@ bool Gpu::prefill(const int32_t* tokens, int n, int pos0, bool head_on_last) {
                     done += T;
                 }
             }
-            if (done > 0 && head_on_last) I.q4e_rebalance();
+            if (done > 0) I.q4e_rebalance();
             tokens += done;
             pos0 += done;
             n -= done;

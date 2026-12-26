@@ -473,7 +473,7 @@ bool Ref::resolve(std::string* err) {
         Weights::Layer& L = W.L[static_cast<size_t>(l)];
         if (is_inkling) {
             Weights::InklingLayer& K = W.ink_L[l];
-            const bool swa = g.is_swa(l);
+            const bool swa = m.architecture().is_sliding(l);
             r.mixer = Mixer::Attention;
             r.attn.sliding = swa;
             r.attn.window = g.sliding_window;
@@ -534,7 +534,7 @@ bool Ref::resolve(std::string* err) {
             continue;
         }
         if (!is_q4e) L.n_in = vec(l, "attn_norm.weight", true);
-        const bool linear = std::find(m.linear_layers().begin(), m.linear_layers().end(), l) != m.linear_layers().end();
+        const bool linear = m.architecture().is_linear(l);
         r.mixer = linear ? Mixer::Gdn : Mixer::Attention;
 
         if (linear) {
@@ -550,8 +550,8 @@ bool Ref::resolve(std::string* err) {
             L.ssm_norm = vec(l, "ssm_norm.weight", true);
         } else {
             AttnRecipe& a = r.attn;
-            a.sliding = g.is_swa(l);
-            a.window = a.sliding ? g.sliding_window : 0;
+            a.sliding = m.architecture().is_sliding(l);
+            a.window = m.architecture().window_at(l);
             a.n_head = g.n_head;
             a.n_head_kv = g.n_head_kv_at(l);
             a.head_dim = a.sliding && g.head_dim_swa > 0 ? g.head_dim_swa : g.head_dim;
