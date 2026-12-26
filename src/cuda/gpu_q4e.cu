@@ -1412,6 +1412,9 @@ int32_t Gpu::Impl::q4e_ram_fill(int l, int32_t e, const int32_t* held, int nheld
     return victim;
 }
 
+bool launch_hc_gate_mix_inject_q8(const float* xn, const float* gate, float* mixed, const uint8_t* W, float* y,
+                                  int e, int T, float inv_hc, cudaStream_t s);
+
 // The hyper-connection read (step.cpp hc_mix): per-stream rmsnorm, the low-rank down -> silu(x/hc) -> up
 // path, the sigmoid gate mix, and (when the module has one) the inject row. Writes `mixed` and `inject`.
 bool Gpu::Impl::q4e_hc_read(const Layer::Hc& m, const float* st) {
@@ -1424,11 +1427,16 @@ bool Gpu::Impl::q4e_hc_read(const Layer::Hc& m, const float* st) {
     if (!gemv(m.down, q.xn, q.lo, rank, hc * e)) return false;
     ops::silu_scale(q.lo, q.lo, rank, inv_hc, s);
     if (!gemv(m.up, q.lo, q.gate, hc * e, rank)) return false;
-    ops::hc_gate_mix(q.xn, q.gate, q.mixed, hc, e, inv_hc, s);
-    // the inject's few rows (gemv_narrow: one block a row instead of one warp)
-    if (m.inject.p && !limbo::cuda::gemv_narrow(m.inject.type, m.inject.p, q.xn, 0, q.inj, 0, hc, hc * e, 1, false, s) &&
-        !gemv(m.inject, q.xn, q.inj, hc, hc * e))
-        return false;
+    if (m.inject.p && hc == 4 && m.inject.type == uint32_t(Type::Q8_0) && (e & 31) == 0) {
+        if (!launch_hc_gate_mix_inject_q8(q.xn, q.gate, q.mixed, static_cast<const uint8_t*>(m.inject.p), q.inj, e, 1, inv_hc, s))
+            return false;
+    } else {
+        ops::hc_gate_mix(q.xn, q.gate, q.mixed, hc, e, inv_hc, s);
+        // the inject's few rows (gemv_narrow: one block a row instead of one warp)
+        if (m.inject.p && !limbo::cuda::gemv_narrow(m.inject.type, m.inject.p, q.xn, 0, q.inj, 0, hc, hc * e, 1, false, s) &&
+            !gemv(m.inject, q.xn, q.inj, hc, hc * e))
+            return false;
+    }
     return true;
 }
 
