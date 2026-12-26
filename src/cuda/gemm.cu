@@ -1224,7 +1224,8 @@ struct FragScratch {
 // 16-row tiles, one stage buffer, 4 warps of 32 weight rows (the fastest of the four forms measured)
 template <int MODE>
 bool dispatch_window(int nt, uint32_t type, const Args& a, dim3 grid, cudaStream_t s) {
-    return dispatch_frag<16, MODE, 1, 2>(nt, type, a, grid, s);
+    static const bool win_mt2 = std::getenv("LIMBO_WIN_MT2") != nullptr;
+    return win_mt2 ? dispatch_frag<16, MODE, 1, 2>(nt, type, a, grid, s) : dispatch_frag<16, MODE, 1, 1>(nt, type, a, grid, s);
 }
 std::mutex g_frag_mu;
 std::vector<FragScratch> g_frag;
