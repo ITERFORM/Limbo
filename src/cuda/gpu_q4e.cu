@@ -1902,8 +1902,7 @@ bool Gpu::Impl::q4e_rows_back(int l, int r0, int n, int g) {
         q4e_scatter_kernel<<<gs, 256, 0, s>>>(qrw.dn, qrw.dn_hd + P0 * e, qq.ctl_dev[g]->miss_idx, &qq.ctl_dev[g]->n_miss, e);
     }
     if (wi >= 0) (void)cudaEventRecord(ck.w1[wi], s);
-    if (cudaMemsetAsync(qrw.out + R * e, 0, sizeof(float) * size_t(n) * size_t(e), s) != cudaSuccess) return false;
-    ops::moe_combine_rows(qrw.out + R * e, qrw.dn, qrw.d_pair + P0, qrw.wts + P0, qrw.shared + R * e, qrw.sg + R, e, nu, n, s);
+    ops::moe_combine_rows(qrw.out + R * e, qrw.dn, qrw.d_pair + P0, qrw.wts + P0, qrw.shared + R * e, qrw.sg + R, e, nu, n, s, true);
     ops::hc_combine_rows(qrw.st + R * size_t(hc) * e, qrw.out + R * e, qrw.inj + R * hc, hc, e, n, 1.0f / float(hc), s);
     return cudaGetLastError() == cudaSuccess;
 }

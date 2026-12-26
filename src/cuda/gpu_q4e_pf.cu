@@ -629,8 +629,7 @@ bool Gpu::Impl::q4e_moe_pf(int l, int T, int b) {
     if (!q4e_mm(y.sdown, qpf.hs, ns, qpf.shared, e, e, ns, T)) return false;
     ops::shexp_gate_rows(y.shgate, qpf.mixed, qpf.sg, e, T, s);
     mc.mark(6, s);
-    if (cudaMemsetAsync(qpf.out, 0, sizeof(float) * size_t(T) * e, s) != cudaSuccess) return false;
-    ops::moe_combine_rows(qpf.out, qpf.dn, qpf.lists.pos_of, qpf.wts, qpf.shared, qpf.sg, e, nu, T, s);
+    ops::moe_combine_rows(qpf.out, qpf.dn, qpf.lists.pos_of, qpf.wts, qpf.shared, qpf.sg, e, nu, T, s, true);
     mc.mark(7, s);
     return cudaGetLastError() == cudaSuccess;
 }
