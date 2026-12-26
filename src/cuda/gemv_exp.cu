@@ -16,7 +16,6 @@
 #include <cuda_fp16.h>
 
 #include "dec_ops.hpp"
-#include "limbo/cuda/arch_caps.hpp"
 #include "limbo/cuda/gemv.hpp"
 #include "limbo/cuda/run_table.hpp"
 #include "limbo/quants.hpp"
@@ -884,7 +883,8 @@ bool exp_init(std::string* err) {
 
 // Persistent grids: this many blocks of 256 threads per SM.
 static int sm_count() {
-    const int n = DeviceCaps::current().sm_count;
+    static int n = 0;
+    if (!n) cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, 0);
     return n > 0 ? n : 34;
 }
 
