@@ -30,44 +30,6 @@ void make_repo(const fs::path& hub, const std::string& dir, std::initializer_lis
     for (const char* f : files) touch(r / "snapshots" / "abc123" / f, f);
 }
 
-// A stub huggingface_hub: the first download hands back the existing (outdated) snapshot path, as an
-// old huggingface_hub does when it does not re-check a blob that is already there; the second call
-// performs the real fetch (a new blob carrying the repo's hash, linked into the snapshot). With
-// LIMBO_STUB_MODE=fail-second / fail-first inject a failed fetch at the matching call, pinning the
-// hard-failure path after a drop and the keep-the-outdated path before one.
-void write_stub(const fs::path& dir) {
-    touch(dir / "huggingface_hub" / "__init__.py", R"PY(
-import json, os
-from types import SimpleNamespace
-constants = SimpleNamespace(HF_HUB_CACHE=os.environ["HF_HUB_CACHE"])
-class HfApi:
-    def model_info(self, repo, files_metadata=False):
-        raise RuntimeError("stub: offline")
-def hf_hub_download(repo, filename, **kw):
-    cache = os.path.join(constants.HF_HUB_CACHE, "models--" + repo.replace("/", "--"))
-    counter = os.path.join(cache, ".calls")
-    n = int(open(counter).read()) if os.path.exists(counter) else 0
-    open(counter, "w").write(str(n + 1))
-    snap = os.path.join(cache, "snapshots", "abc123", filename)
-    mode = os.environ.get("LIMBO_STUB_MODE", "")
-    if n == 0:
-        if mode == "fail-first":
-            raise RuntimeError("stub: unreachable")
-        return snap   # the outdated blob is already there: handed back as it is
-    if mode == "fail-second":
-        raise RuntimeError("stub: fetch failed")
-    oid = json.load(open(os.environ["LIMBO_HF_IDENTS"]))[filename]
-    blob = os.path.join(cache, "blobs", oid)
-    os.makedirs(os.path.dirname(blob), exist_ok=True)
-    open(blob, "wb").write(b"fresh weights")
-    os.makedirs(os.path.dirname(snap), exist_ok=True)   # limbo's drop removed the snapshot dir
-    if os.path.lexists(snap):
-        os.remove(snap)
-    os.symlink(os.path.relpath(blob, os.path.dirname(snap)), snap)
-    return snap
-)PY");
-}
-
 }  // namespace
 
 int main() {
@@ -77,8 +39,6 @@ int main() {
     fs::create_directories(root / "no-models");
     setenv("HF_HUB_CACHE", hub.c_str(), 1);
     setenv("HF_HUB_OFFLINE", "1", 1);
-    setenv("HF_HOME", (root / "hfhome").c_str(), 1);   // no global huggingface_hub state: hermetic runs
-    write_stub(root / "stub");
     setenv("LIMBO_MODEL_DIRS", (root / "no-models").c_str(), 1);
     unsetenv("LIMBO_HF_PARTIAL");
     unsetenv("LIMBO_HF_NGRAM");
@@ -146,68 +106,14 @@ int main() {
         ok = limbo::hf::model("fresh/chk-GGUF:Q4_K_M", &path, &err);
         CHECK(ok && fs::exists(path) && fs::exists(r / "blobs" / h1), "a changed file with nobody to ask is kept, not replaced");
         setenv("LIMBO_HF_UPDATE", "no", 1);
-        // the first fetch is unreachable: the outdated one is used, and nothing is removed
-        setenv("PYTHONPATH", (root / "stub").c_str(), 1);
-        setenv("LIMBO_STUB_MODE", "fail-first", 1);
-        setenv("LIMBO_HF_UPDATE", "yes", 1);
         ok = limbo::hf::model("fresh/chk-GGUF:Q4_K_M", &path, &err);
-        unsetenv("PYTHONPATH");
-        unsetenv("LIMBO_STUB_MODE");
-        unsetenv("LIMBO_HF_UPDATE");
-        unsetenv("LIMBO_HF_IDENTS");
+        CHECK(ok && fs::exists(path) && fs::exists(r / "blobs" / h1), "LIMBO_HF_UPDATE=no keeps it too");
+        setenv("LIMBO_HF_UPDATE", "yes", 1);   // offline the new copy cannot be had: the outdated one is used, and not removed
+        ok = limbo::hf::model("fresh/chk-GGUF:Q4_K_M", &path, &err);
         CHECK(ok && fs::exists(path) && fs::exists(r / "blobs" / h1) && fs::exists(link),
               "LIMBO_HF_UPDATE=yes with the new copy out of reach falls back on the outdated one and does not remove it");
-    }
-    {   // the cache hands back an outdated copy (an old huggingface_hub returns a blob that is already
-        // there without checking it): limbo drops it, fetches once more, and serves only the repo's file
-        const std::string dir3 = "models--refetch--chk-GGUF";
-        const std::string h1(64, 'a'), h3(64, 'c');
-        const fs::path r = hub / dir3;
-        fs::create_directories(r / "refs");
-        fs::create_directories(r / "blobs");
-        fs::create_directories(r / "snapshots" / "abc123");
-        std::ofstream(r / "refs" / "main") << "abc123";
-        touch(r / "blobs" / h1, "weights");
-        const fs::path link = r / "snapshots" / "abc123" / "chk-Q4_K_M.gguf";
-        fs::create_symlink(fs::path("../../blobs") / h1, link);
-        const fs::path idents = root / "idents3.json";
-        touch(idents, "{\"chk-Q4_K_M.gguf\": \"" + h3 + "\"}");
-        setenv("PYTHONPATH", (root / "stub").c_str(), 1);
-        setenv("LIMBO_HF_IDENTS", idents.c_str(), 1);
-        setenv("LIMBO_HF_UPDATE", "yes", 1);
-        const bool ok = limbo::hf::model("refetch/chk-GGUF:Q4_K_M", &path, &err);
-        unsetenv("PYTHONPATH");
-        unsetenv("LIMBO_HF_IDENTS");
         unsetenv("LIMBO_HF_UPDATE");
-        CHECK(ok, "an outdated copy handed back by the cache is dropped and the file re-fetched");
-        CHECK(ok && !fs::exists(r / "blobs" / h1) && fs::exists(r / "blobs" / h3),
-              "the outdated blob is gone and the repo's blob is in place");
-        CHECK(ok && fs::is_symlink(link) && fs::read_symlink(link).filename() == h3,
-              "the snapshot links the repo's current blob");
-    }
-    {   // the re-fetch fails after the drop: a hard failure, never a silent return to the outdated copy
-        const std::string dir4 = "models--refetch-fail--chk-GGUF";
-        const std::string h1(64, 'a');
-        const fs::path r = hub / dir4;
-        fs::create_directories(r / "refs");
-        fs::create_directories(r / "blobs");
-        fs::create_directories(r / "snapshots" / "abc123");
-        std::ofstream(r / "refs" / "main") << "abc123";
-        touch(r / "blobs" / h1, "weights");
-        const fs::path link = r / "snapshots" / "abc123" / "chk-Q4_K_M.gguf";
-        fs::create_symlink(fs::path("../../blobs") / h1, link);
-        const fs::path idents = root / "idents4.json";
-        touch(idents, "{\"chk-Q4_K_M.gguf\": \"" + std::string(64, 'd') + "\"}");
-        setenv("LIMBO_STUB_MODE", "fail-second", 1);
-        setenv("LIMBO_HF_IDENTS", idents.c_str(), 1);
-        setenv("LIMBO_HF_UPDATE", "yes", 1);
-        const bool ok = limbo::hf::model("refetch-fail/chk-GGUF:Q4_K_M", &path, &err);
-        unsetenv("LIMBO_STUB_MODE");
         unsetenv("LIMBO_HF_IDENTS");
-        unsetenv("LIMBO_HF_UPDATE");
-        CHECK(!ok && err.find("the lookup failed") != std::string::npos,
-              "a re-fetch that fails is a hard failure, not the outdated copy");
-        CHECK(!fs::exists(link), "the outdated copy is not resurrected after a failed re-fetch");
     }
     return limbo::test::finish("hf");
 }

@@ -53,7 +53,8 @@ bool cuda_ok(cudaError_t e, const char* what) {
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        return limbo::test::cuda_skip("cuda_mxfp4_test", "no CUDA device");
+        std::printf("SKIP: no CUDA device\n");
+        return 0;
     }
     const uint32_t type = static_cast<uint32_t>(limbo::Type::MXFP4);
     constexpr int n_in = 1024, n_out = 256, T = 16, nt = 3;

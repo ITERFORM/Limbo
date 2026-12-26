@@ -3,6 +3,7 @@
 #include "limbo/miss_cost_model.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <mutex>
 
 namespace limbo {
@@ -34,16 +35,14 @@ void MissCostEstimator::init(const MissCostConfig& config) {
 
 SpeculativeWindowCost MissCostEstimator::estimate(const std::vector<std::vector<int>>& draft_rows,
                                                    const std::unordered_set<int>& resident_experts) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
     // Calculate the union of experts across all draft rows
     std::unordered_set<int> union_experts = union_calculator_.calculate_union(draft_rows);
-    
     return estimate_union(union_experts, resident_experts);
 }
 
 SpeculativeWindowCost MissCostEstimator::estimate_union(const std::unordered_set<int>& union_experts,
                                                          const std::unordered_set<int>& resident_experts) const {
+    std::lock_guard<std::mutex> lock(mutex_);
     
     SpeculativeWindowCost cost;
     cost.unique_experts = union_experts.size();
@@ -89,9 +88,11 @@ double MissCostEstimator::calculate_cpu_time(size_t missing_experts) const {
 }
 
 double MissCostEstimator::calculate_pcie_time(size_t missing_experts) const {
-    // PCIe time: bytes transferred / bandwidth
-    size_t total_bytes = missing_experts * config_.expert_bytes;
-    double bandwidth_bytes_per_ms = (config_.pcie_bandwidth_gbps * 1e9) / 1000.0;  // GB/s to bytes/ms
+    if (config_.pcie_bandwidth_gbps <= 0.0 || !std::isfinite(config_.pcie_bandwidth_gbps)) {
+        return missing_experts == 0 ? 0.0 : std::numeric_limits<double>::infinity();
+    }
+    const double total_bytes = static_cast<double>(missing_experts) * static_cast<double>(config_.expert_bytes);
+    const double bandwidth_bytes_per_ms = (config_.pcie_bandwidth_gbps * 1e9) / 1000.0;  // GB/s to bytes/ms
     return total_bytes / bandwidth_bytes_per_ms;
 }
 

@@ -4,7 +4,7 @@
 # runs bench/inception.py alone+undertow, then restarts :8080 with the
 # original cmdline. Safe to run headless; every step logged to the job output.
 set -u
-cd "$(dirname "$(readlink -f "$0")")/.."
+cd "$(dirname "$(readlink -f "$0")")/../.."
 MODEL=$PWD/data/nvfp4/Cyber-Frost-35B-NVFP4-Q8-ple.gguf
 
 echo "[script] $(date -Is) giving the in-flight turn 120 s before touching :8080"

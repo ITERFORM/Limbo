@@ -70,13 +70,24 @@ void test_expert_lru_eviction() {
     CHECK(cache.resident_count(0) == 4, "4 experts resident");
     CHECK(cache.free_slots(0) == 0, "no free slots");
     
-    // Add more experts: no free slots, so all are dropped
+    // Add more experts: no free slots, so evict 2 unpinned LRU victims (0 and 1)
     std::vector<int> experts2 = {4, 5};
     RemapResult result2 = cache.remap(0, experts2);
-    CHECK(result2.miss_experts.size() == 0, "0 misses (all dropped, no free slots)");
-    CHECK(result2.dropped.size() == 2, "2 dropped");
+    CHECK(result2.miss_experts.size() == 2, "2 misses allocated via LRU eviction");
+    CHECK(result2.evicted_experts.size() == 2, "2 unpinned LRU experts evicted");
+    CHECK(result2.dropped.size() == 0, "0 dropped when unpinned victims exist");
     CHECK(cache.resident_count(0) == 4, "still 4 resident (evicted 2, added 2)");
     CHECK(cache.free_slots(0) == 0, "still no free slots");
+    CHECK(cache.get_status(0, 0) == ExpertStatus::Missing, "expert 0 evicted");
+    CHECK(cache.get_status(0, 1) == ExpertStatus::Missing, "expert 1 evicted");
+    CHECK(cache.get_status(0, 4) == ExpertStatus::Resident, "expert 4 resident");
+    CHECK(cache.get_status(0, 5) == ExpertStatus::Resident, "expert 5 resident");
+
+    // When all resident experts are pinned, new misses must be dropped
+    for (int e : {2, 3, 4, 5}) cache.pin(0, e, true);
+    RemapResult result3 = cache.remap(0, {6, 7});
+    CHECK(result3.miss_experts.size() == 0, "0 misses when all slots are pinned");
+    CHECK(result3.dropped.size() == 2, "2 dropped when all slots are pinned");
 }
 
 void test_expert_lru_pinning() {

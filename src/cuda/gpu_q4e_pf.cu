@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "dec_ops.hpp"
+#include "limbo/cuda/arch_caps.hpp"
 #include "gpu_impl.hpp"
 #include "limbo/cuda/gemm.hpp"
 #include "limbo/cuda/gemv.hpp"
@@ -47,13 +48,12 @@ __global__ void __launch_bounds__(256) bf16_gemm_k(const uint16_t* __restrict__ 
     const int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x;
     const int k_beg = blockIdx.z * k_per, k_end = min(n_in, k_beg + k_per);
     const int tn = (tid & 15) * 4, tt = (tid >> 4) * 4;
-    float acc[4][4] = {};
     const bool full_n = n0 + 64 <= n_out;
     const bool full_t = t0 + 64 <= T;
     const bool vec_ok = full_n && full_t && ((n_in & 3) == 0) && ((xs & 3) == 0);
+    float acc[4][4] = {};
     for (int k0 = k_beg; k0 < k_end; k0 += 32) {
         if (vec_ok && k0 + 32 <= n_in) {
-            // 64 rows x 32 cols = 512 float4/uint2 groups; 256 threads => 2 iterations each, zero branches.
 #pragma unroll
             for (int it = 0; it < 2; ++it) {
                 const int g = tid + it * 256;
@@ -112,7 +112,7 @@ __global__ void __launch_bounds__(128) bf16_tc_gemm_k(const __nv_bfloat16* __res
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     using namespace nvcuda;
     constexpr int BK = 32, LD = BK + 8;
-    __shared__ __align__(32) __nv_bfloat16 sw[64][LD], sxh[64][LD], sxl[64][LD];
+    __shared__ __align__(32) __nv_bfloat16 sw[64][LD], sxh[64][LD], sxl[LO ? 64 : 1][LO ? LD : 1];
     __shared__ __align__(32) float so[4][32 * 32];
     const int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64, warp = threadIdx.x >> 5, wn = warp & 1, wt = warp >> 1;
     const int k_lo = blockIdx.z * k_per, k_hi = min(n_in, k_lo + k_per);
@@ -181,8 +181,7 @@ __global__ void __launch_bounds__(128) bf16_tc_gemm_k(const __nv_bfloat16* __res
 }
 
 // Turing/Volta (sm_70/sm_75) tensor-core path for BF16 weights: converts W (BF16) and x (FP32)
-// to FP16 in shared memory and accumulates in FP32 via wmma 16x16x16. Same 64x64 tile geometry as bf16_tc_gemm_k.
-// Note: opt-out via LIMBO_Q4E_BF16_SIMT=1.
+// to FP16 in shared memory and accumulates in FP32 via wmma 16x16x16. Opt-out via LIMBO_Q4E_BF16_SIMT=1.
 __global__ void __launch_bounds__(128) bf16_tc75_gemm_k(const uint16_t* __restrict__ W, const float* __restrict__ x, int xs,
                                                         float* __restrict__ y, int ys, int n_out, int n_in, int T, int k_per) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
@@ -203,8 +202,9 @@ __global__ void __launch_bounds__(128) bf16_tc75_gemm_k(const uint16_t* __restri
             __half2 h0 = __float2half2_rn(0.f), h1 = __float2half2_rn(0.f);
             if (n < n_out) {
                 const uint2 wv = *reinterpret_cast<const uint2*>(W + size_t(n) * n_in + k0 + c);
-                h0 = __floats2half2_rn(__uint_as_float((wv.x & 0xffffu) << 16), __uint_as_float(wv.x & 0xffff0000u));
-                h1 = __floats2half2_rn(__uint_as_float((wv.y & 0xffffu) << 16), __uint_as_float(wv.y & 0xffff0000u));
+                const auto clamp_h = [](float f) { return fmaxf(-65504.f, fminf(f, 65504.f)); };
+                h0 = __floats2half2_rn(clamp_h(__uint_as_float((wv.x & 0xffffu) << 16)), clamp_h(__uint_as_float(wv.x & 0xffff0000u)));
+                h1 = __floats2half2_rn(clamp_h(__uint_as_float((wv.y & 0xffffu) << 16)), clamp_h(__uint_as_float(wv.y & 0xffff0000u)));
             }
             *reinterpret_cast<__half2*>(&sw[r][c]) = h0;
             *reinterpret_cast<__half2*>(&sw[r][c + 2]) = h1;
@@ -214,8 +214,9 @@ __global__ void __launch_bounds__(128) bf16_tc75_gemm_k(const uint16_t* __restri
             __half2 h0 = __float2half2_rn(0.f), h1 = __float2half2_rn(0.f);
             if (t < T) {
                 const float4 v = *reinterpret_cast<const float4*>(x + size_t(t) * xs + k0 + c);
-                h0 = __floats2half2_rn(v.x, v.y);
-                h1 = __floats2half2_rn(v.z, v.w);
+                const auto clamp_h = [](float f) { return fmaxf(-65504.f, fminf(f, 65504.f)); };
+                h0 = __floats2half2_rn(clamp_h(v.x), clamp_h(v.y));
+                h1 = __floats2half2_rn(clamp_h(v.z), clamp_h(v.w));
             }
             *reinterpret_cast<__half2*>(&sx[r][c]) = h0;
             *reinterpret_cast<__half2*>(&sx[r][c + 2]) = h1;
@@ -253,8 +254,7 @@ __global__ void __launch_bounds__(128) bf16_tc75_gemm_k(const uint16_t* __restri
 #endif
 }
 
-// Turing/Volta+ (sm_70+) tensor-core path for F32 weights (e.g. MoE router): converts W and x (FP32)
-// to FP16 in shared memory and accumulates in FP32 via wmma 16x16x16. Opt-out via LIMBO_Q4E_F32_SIMT=1.
+// Turing/Volta+ (sm_70+) tensor-core path for F32 weights (e.g. MoE router). Opt-out via LIMBO_Q4E_F32_SIMT=1.
 __global__ void __launch_bounds__(128) f32_tc75_gemm_k(const float* __restrict__ W, const float* __restrict__ x, int xs,
                                                        float* __restrict__ y, int ys, int n_out, int n_in, int T, int k_per) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
@@ -275,8 +275,9 @@ __global__ void __launch_bounds__(128) f32_tc75_gemm_k(const float* __restrict__
             __half2 h0 = __float2half2_rn(0.f), h1 = __float2half2_rn(0.f);
             if (n < n_out) {
                 const float4 v = *reinterpret_cast<const float4*>(W + size_t(n) * n_in + k0 + c);
-                h0 = __floats2half2_rn(v.x, v.y);
-                h1 = __floats2half2_rn(v.z, v.w);
+                const auto clamp_h = [](float f) { return fmaxf(-65504.f, fminf(f, 65504.f)); };
+                h0 = __floats2half2_rn(clamp_h(v.x), clamp_h(v.y));
+                h1 = __floats2half2_rn(clamp_h(v.z), clamp_h(v.w));
             }
             *reinterpret_cast<__half2*>(&sw[r][c]) = h0;
             *reinterpret_cast<__half2*>(&sw[r][c + 2]) = h1;
@@ -286,8 +287,9 @@ __global__ void __launch_bounds__(128) f32_tc75_gemm_k(const float* __restrict__
             __half2 h0 = __float2half2_rn(0.f), h1 = __float2half2_rn(0.f);
             if (t < T) {
                 const float4 v = *reinterpret_cast<const float4*>(x + size_t(t) * xs + k0 + c);
-                h0 = __floats2half2_rn(v.x, v.y);
-                h1 = __floats2half2_rn(v.z, v.w);
+                const auto clamp_h = [](float f) { return fmaxf(-65504.f, fminf(f, 65504.f)); };
+                h0 = __floats2half2_rn(clamp_h(v.x), clamp_h(v.y));
+                h1 = __floats2half2_rn(clamp_h(v.z), clamp_h(v.w));
             }
             *reinterpret_cast<__half2*>(&sx[r][c]) = h0;
             *reinterpret_cast<__half2*>(&sx[r][c + 2]) = h1;
@@ -478,32 +480,11 @@ bool Gpu::Impl::ensure_q4e_pf() {
 }
 
 // y [T][n_out] = W x[t]: int8 GEMM for the quantised formats, the tiled kernel for BF16, gemm_f32 for F32.
-static bool dev_has_bf16_tc() {
-    static int ok = -1;
-    if (ok < 0) {
-        int dev = 0, maj = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess)
-            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        ok = maj >= 8 ? 1 : 0;
-    }
-    return ok != 0;
-}
-
-bool dev_has_fp16_tc() {
-    static int ok = -1;
-    if (ok < 0) {
-        int dev = 0, maj = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        ok = maj >= 7 ? 1 : 0;
-    }
-    return ok != 0;
-}
-
 bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int n_out, int n_in, int T) {
     cudaStream_t s = stream;
-    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && dev_has_bf16_tc() && !std::getenv("LIMBO_Q4E_BF16_SIMT")) {
-        const int splits = n_out <= 512 && n_in >= 2048 ? kSplitK : 1;
+    const DeviceCaps caps = DeviceCaps::current();
+    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && caps.has_bf16_tc() && !std::getenv("LIMBO_Q4E_BF16_SIMT")) {
+        const int splits = n_out <= 512 && n_in >= 2048 && qpf.splitk ? kSplitK : 1;
         const int k_per = (n_in / 32 + splits - 1) / splits * 32;
         const dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
         // the activation in BF16 (the checkpoint's own numerics); LIMBO_Q4E_BF16_SPLIT=1 adds the low half (~16 bits)
@@ -522,7 +503,7 @@ bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int
         }
         return cudaGetLastError() == cudaSuccess;
     }
-    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && dev_has_fp16_tc() && !std::getenv("LIMBO_Q4E_BF16_SIMT")) {
+    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && caps.has_fp16_tc() && !std::getenv("LIMBO_Q4E_BF16_SIMT")) {
         const int splits = n_out <= 512 && n_in >= 2048 && qpf.splitk ? kSplitK : 1;
         const int k_per = (n_in / 32 + splits - 1) / splits * 32;
         const dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
@@ -547,7 +528,11 @@ bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int
         return cudaGetLastError() == cudaSuccess;
     }
     if (w.type == uint32_t(Type::F32) && n_in % 256 == 0 && xs == n_in && ys == n_out) {
-        if (dev_has_fp16_tc() && !std::getenv("LIMBO_Q4E_F32_SIMT")) {
+        // Default F32 through FP16 WMMA only on Volta/Turing TC (sm_70/sm_75 without GTX 16).
+        // Ampere/Ada/Blackwell keep exact FP32 gemm_f32 unless LIMBO_Q4E_F32_FP16TC=1 is opted in.
+        const bool use_tc75 = caps.has_fp16_tc() &&
+            ((caps.major == 7 && !std::getenv("LIMBO_Q4E_F32_SIMT")) || std::getenv("LIMBO_Q4E_F32_FP16TC") != nullptr);
+        if (use_tc75) {
             const int splits = n_out <= 512 && n_in >= 2048 && qpf.splitk ? kSplitK : 1;
             const int k_per = (n_in / 32 + splits - 1) / splits * 32;
             const dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
@@ -591,9 +576,68 @@ struct Q4eAq {
         sum = need_sum;
     }
 };
-}  // namespace
 
-namespace {
+// Fused hc_gate_mix_rows + hc_inject_q8_k for hc == 4: reads xn ONCE instead of twice.
+__global__ void __launch_bounds__(256) hc_gate_mix_inject_q8_k(
+    const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ mixed,
+    const uint8_t* __restrict__ W, float* __restrict__ y, int e, int T, float inv_hc) {
+    const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (t >= T) return;
+    const int e4 = e >> 2;
+    const int pitch = e << 2;
+    const int nb = pitch >> 5;
+    const uint64_t rb = uint64_t(nb) * 34ull;
+    const size_t base4 = size_t(t) * size_t(e4) * 4ull;
+    const float4* xf = reinterpret_cast<const float4*>(xn) + base4;
+    const float4* gf = reinterpret_cast<const float4*>(gate) + base4;
+    float4* mf = reinterpret_cast<float4*>(mixed) + size_t(t) * size_t(e4);
+    float acc[4] = {};
+    for (int i = tid; i < e4; i += 256) {
+        float mx = 0.0f, my = 0.0f, mz = 0.0f, mw = 0.0f;
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const int idx4 = st * e4 + i;
+            const float4 xv = xf[idx4];
+            const float4 gv = gf[idx4];
+            mx = fmaf(xv.x, 1.0f / (1.0f + expf(-gv.x)), mx);
+            my = fmaf(xv.y, 1.0f / (1.0f + expf(-gv.y)), my);
+            mz = fmaf(xv.z, 1.0f / (1.0f + expf(-gv.z)), mz);
+            mw = fmaf(xv.w, 1.0f / (1.0f + expf(-gv.w)), mw);
+            const int b = idx4 >> 3;
+            const int j = idx4 & 7;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const uint8_t* bp = W + uint64_t(h) * rb + uint64_t(b) * 34ull;
+                const float d = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(bp)));
+                const uint8_t* qp = bp + 2 + (j << 2);
+                const uint32_t qw = uint32_t(*reinterpret_cast<const unsigned short*>(qp)) |
+                                    (uint32_t(*reinterpret_cast<const unsigned short*>(qp + 2)) << 16);
+                const float sum = fmaf(float(static_cast<int8_t>(qw)), xv.x,
+                                       fmaf(float(static_cast<int8_t>(qw >> 8)), xv.y,
+                                            fmaf(float(static_cast<int8_t>(qw >> 16)), xv.z,
+                                                 float(static_cast<int8_t>(qw >> 24)) * xv.w)));
+                acc[h] = fmaf(d, sum, acc[h]);
+            }
+        }
+        mf[i] = make_float4(mx * inv_hc, my * inv_hc, mz * inv_hc, mw * inv_hc);
+    }
+    __shared__ float sh[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float v = acc[h];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) sh[h][w] = v;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        float v = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v += sh[tid][i];
+        y[size_t(t) * 4 + tid] = v;
+    }
+}
+
 struct HcClock {
     bool on = std::getenv("LIMBO_Q4E_PF_LOG") != nullptr;
     std::vector<cudaEvent_t> ev;
@@ -651,111 +695,10 @@ struct GdnClock {
 GdnClock g_gdn_clock;
 }  // namespace
 
-// y[t][h] = W_q8[h] . x[t] for hc = 4, coalesced float4 loads across all 256 threads (W is ~35 KiB, stays in L1/L2).
-__global__ void __launch_bounds__(256) hc_inject_q8_k(const uint8_t* __restrict__ W, const float* __restrict__ x,
-                                                      int xs, float* __restrict__ y, int n_in, int T) {
-    const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    if (t >= T) return;
-    const int nb = n_in >> 5;
-    const uint64_t rb = uint64_t(nb) * 34ull;
-    const float4* xf = reinterpret_cast<const float4*>(x + size_t(t) * size_t(xs));
-    const int nf4 = n_in >> 2;
-    float acc[4] = {};
-    for (int f = tid; f < nf4; f += 256) {
-        const float4 xv = xf[f];
-        const int b = f >> 3;
-        const int j = f & 7;
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            const uint8_t* bp = W + uint64_t(h) * rb + uint64_t(b) * 34ull;
-            const float d = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(bp)));
-            const uint8_t* qp = bp + 2 + (j << 2);
-            const uint32_t qw = uint32_t(*reinterpret_cast<const unsigned short*>(qp)) |
-                                (uint32_t(*reinterpret_cast<const unsigned short*>(qp + 2)) << 16);
-            float sum = fmaf(float(static_cast<int8_t>(qw)), xv.x,
-                             fmaf(float(static_cast<int8_t>(qw >> 8)), xv.y,
-                                  fmaf(float(static_cast<int8_t>(qw >> 16)), xv.z,
-                                       float(static_cast<int8_t>(qw >> 24)) * xv.w)));
-            acc[h] = fmaf(d, sum, acc[h]);
-        }
-    }
-    __shared__ float sh[4][8];
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        float v = acc[h];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (lane == 0) sh[h][w] = v;
-    }
-    __syncthreads();
-    if (tid < 4) {
-        float v = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) v += sh[tid][i];
-        y[size_t(t) * 4 + tid] = v;
-    }
-}
-
-// Fused hc_gate_mix_rows + hc_inject_q8_k for hc == 4: reads qpf.xn ONCE instead of twice,
-// eliminating ~10.7 GB/4K chunk of HBM traffic on Qwen4-35B-A3B.
-__global__ void __launch_bounds__(256) hc_gate_mix_inject_q8_k(
-    const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ mixed,
-    const uint8_t* __restrict__ W, float* __restrict__ y, int e, int T, float inv_hc) {
-    const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    if (t >= T) return;
-    const int e4 = e >> 2;
-    const int pitch = e << 2;
-    const int nb = pitch >> 5;
-    const uint64_t rb = uint64_t(nb) * 34ull;
-    const size_t base4 = size_t(t) * size_t(e4) * 4ull;
-    const float4* xf = reinterpret_cast<const float4*>(xn) + base4;
-    const float4* gf = reinterpret_cast<const float4*>(gate) + base4;
-    float4* mf = reinterpret_cast<float4*>(mixed) + size_t(t) * size_t(e4);
-    float acc[4] = {};
-    for (int i = tid; i < e4; i += 256) {
-        float mx = 0.0f, my = 0.0f, mz = 0.0f, mw = 0.0f;
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            const int idx4 = s * e4 + i;
-            const float4 xv = xf[idx4];
-            const float4 gv = gf[idx4];
-            mx = fmaf(xv.x, 1.0f / (1.0f + expf(-gv.x)), mx);
-            my = fmaf(xv.y, 1.0f / (1.0f + expf(-gv.y)), my);
-            mz = fmaf(xv.z, 1.0f / (1.0f + expf(-gv.z)), mz);
-            mw = fmaf(xv.w, 1.0f / (1.0f + expf(-gv.w)), mw);
-            const int b = idx4 >> 3;
-            const int j = idx4 & 7;
-#pragma unroll
-            for (int h = 0; h < 4; ++h) {
-                const uint8_t* bp = W + uint64_t(h) * rb + uint64_t(b) * 34ull;
-                const float d = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(bp)));
-                const uint8_t* qp = bp + 2 + (j << 2);
-                const uint32_t qw = uint32_t(*reinterpret_cast<const unsigned short*>(qp)) |
-                                    (uint32_t(*reinterpret_cast<const unsigned short*>(qp + 2)) << 16);
-                const float sum = fmaf(float(static_cast<int8_t>(qw)), xv.x,
-                                       fmaf(float(static_cast<int8_t>(qw >> 8)), xv.y,
-                                            fmaf(float(static_cast<int8_t>(qw >> 16)), xv.z,
-                                                 float(static_cast<int8_t>(qw >> 24)) * xv.w)));
-                acc[h] = fmaf(d, sum, acc[h]);
-            }
-        }
-        mf[i] = make_float4(mx * inv_hc, my * inv_hc, mz * inv_hc, mw * inv_hc);
-    }
-    __shared__ float sh[4][8];
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        float v = acc[h];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (lane == 0) sh[h][w] = v;
-    }
-    __syncthreads();
-    if (tid < 4) {
-        float v = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) v += sh[tid][i];
-        y[size_t(t) * 4 + tid] = v;
-    }
+bool launch_hc_gate_mix_inject_q8(const float* xn, const float* gate, float* mixed, const uint8_t* W, float* y,
+                                  int e, int T, float inv_hc, cudaStream_t s) {
+    hc_gate_mix_inject_q8_k<<<unsigned(T), 256, 0, s>>>(xn, gate, mixed, W, y, e, T, inv_hc);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool Gpu::Impl::q4e_hc_read_pf(const Layer::Hc& m, const float* st, int T) {
@@ -773,22 +716,14 @@ bool Gpu::Impl::q4e_hc_read_pf(const Layer::Hc& m, const float* st, int T) {
     if (!q4e_mm(m.up, qpf.lo, rank, qpf.gate, pitch, pitch, rank, T)) return false;
     hk.mark(s);
     if (m.inject.p && hc == 4 && m.inject.type == uint32_t(Type::Q8_0) && (e & 31) == 0) {
-        hc_gate_mix_inject_q8_k<<<unsigned(T), 256, 0, s>>>(
-            qpf.xn, qpf.gate, qpf.mixed, static_cast<const uint8_t*>(m.inject.p), qpf.inj, e, T, inv_hc);
-        if (cudaGetLastError() != cudaSuccess) return false;
+        if (!launch_hc_gate_mix_inject_q8(qpf.xn, qpf.gate, qpf.mixed, static_cast<const uint8_t*>(m.inject.p), qpf.inj, e, T, inv_hc, s))
+            return false;
         hk.mark(s);
         hk.mark(s);
     } else {
         ops::hc_gate_mix_rows(qpf.xn, qpf.gate, qpf.mixed, hc, e, T, inv_hc, s);
         hk.mark(s);
-        if (m.inject.p) {
-            if (hc == 4 && m.inject.type == uint32_t(Type::Q8_0) && (pitch & 31) == 0 && (pitch & 3) == 0) {
-                hc_inject_q8_k<<<unsigned(T), 256, 0, s>>>(static_cast<const uint8_t*>(m.inject.p), qpf.xn, pitch, qpf.inj, pitch, T);
-                if (cudaGetLastError() != cudaSuccess) return false;
-            } else if (!q4e_mm(m.inject, qpf.xn, pitch, qpf.inj, hc, hc, pitch, T)) {
-                return false;
-            }
-        }
+        if (m.inject.p && !q4e_mm(m.inject, qpf.xn, pitch, qpf.inj, hc, hc, pitch, T)) return false;
         hk.mark(s);
     }
     return true;
@@ -900,6 +835,7 @@ bool Gpu::Impl::q4e_moe_pf(int l, int T, int b) {
     auto mm_aq = [&](const W& w, const float* x, int xs, float* out, int ys, int n_out, int n_in, Q4eAq& aq) -> bool {
         if (w.type != uint32_t(Type::BF16) && w.type != uint32_t(Type::F32) && gemm_supported(w.type) && n_in % 128 == 0 &&
             xs == n_in && ys == n_out) {
+            const int nt = q4e_pf_planes();
             if (size_t(T) * size_t(n_in) > qpf.qelems) return false;
             const bool need_sum = gemm_needs_sums(w.type);
             if (!aq.matches(x, T, n_in, nt, need_sum)) {
@@ -1059,7 +995,7 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
         } else {
             ple_buf = j.th.empty() ? 0 : j.buf ^ 1;
             j.join();
-            q4e_ple_start(tokens, n, pos0, ple_buf);
+            q4e_ple_start(tok_src, n, pos0, ple_buf);
         }
     }
     q4e_pr_drain();
@@ -1091,86 +1027,6 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     if (plog) cudaEventRecord(ev_at(kSt), qq.cstream);
     if (!q4e_stage_layer(0, 0)) return false;
     if (plog) cudaEventRecord(ev_at(kSt + 1), qq.cstream);
-    // Per-layer bulk H2D staging for spilled host-tier Q8 KV pages during prefill:
-    // eliminates repeated PCIe reads across micro-batches / queries inside qsa::attention_rows.
-    struct HostKvStage {
-        Q4ePf& qpf;
-        int8_t* kq = nullptr;
-        int8_t* vq = nullptr;
-        uint16_t* ks = nullptr;
-        uint16_t* vs = nullptr;
-        bool ensure(Gpu::Impl& I, int need, uint64_t pk, uint64_t pv, uint64_t pks, uint64_t pvs) {
-            if (need > qpf.hstage_cap || !qpf.hstage_kq) {
-                const int alloc_p = std::max(need, 64);
-                const size_t bk = size_t(pk) * uint64_t(alloc_p);
-                const size_t bv = size_t(pv) * uint64_t(alloc_p);
-                const size_t bks = size_t(pks) * uint64_t(alloc_p) * sizeof(uint16_t);
-                const size_t bvs = size_t(pvs) * uint64_t(alloc_p) * sizeof(uint16_t);
-                const size_t need_bytes = bk + bv + bks + bvs;
-                size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_bytes + (64ull << 20)) {
-                    (void)cudaGetLastError();
-                    return false;
-                }
-                int8_t* nkq = I.dalloc<int8_t>(pk * uint64_t(alloc_p));
-                int8_t* nvq = nkq ? I.dalloc<int8_t>(pv * uint64_t(alloc_p)) : nullptr;
-                uint16_t* nks = nvq ? I.dalloc<uint16_t>(pks * uint64_t(alloc_p)) : nullptr;
-                uint16_t* nvs = nks ? I.dalloc<uint16_t>(pvs * uint64_t(alloc_p)) : nullptr;
-                if (!nkq || !nvq || !nks || !nvs) {
-                    (void)cudaGetLastError();
-                    return false;
-                }
-                qpf.hstage_kq = nkq;
-                qpf.hstage_vq = nvq;
-                qpf.hstage_ks = nks;
-                qpf.hstage_vs = nvs;
-                qpf.hstage_cap = alloc_p;
-            }
-            kq = qpf.hstage_kq;
-            vq = qpf.hstage_vq;
-            ks = qpf.hstage_ks;
-            vs = qpf.hstage_vs;
-            return true;
-        }
-    } hstage{qpf};
-    const int kMaxStagePages = 160;   // cap ~42 MiB VRAM so we never eat into headroom
-    int need_hpages = 0;
-    if (I.kv.resident_pages > 0 && I.kv.fmt == KvFormat::Q8 && I.pool) {
-        const auto& tab = I.pool->table(I.st.cur);
-        const int max_c = std::min(int(tab.size()), (pos0 + n + kv::kPagePositions - 1) / kv::kPagePositions);
-        for (int c_idx = 0; c_idx < max_c; ++c_idx) {
-            const int pg = tab[size_t(c_idx)];
-            if (pg >= I.kv.resident_pages)
-                need_hpages = std::max(need_hpages, pg - I.kv.resident_pages + 1);
-        }
-    }
-    const KvPlanes one_pg = kv_planes(KvFormat::Q8, 256, 256, cc.n_head_kv, cc.hd);
-    const bool can_stage = (need_hpages > 0 && need_hpages <= kMaxStagePages &&
-                            hstage.ensure(I, need_hpages, one_pg.k, one_pg.v, one_pg.ks, one_pg.vs));
-    cudaEvent_t hs_ev = nullptr, hs_done = nullptr;
-    if (can_stage) {
-        (void)cudaEventCreateWithFlags(&hs_ev, cudaEventDisableTiming);
-        (void)cudaEventCreateWithFlags(&hs_done, cudaEventDisableTiming);
-    }
-    struct HsEvGuard {
-        cudaEvent_t a, b;
-        ~HsEvGuard() { if (a) cudaEventDestroy(a); if (b) cudaEventDestroy(b); }
-    } hs_guard{hs_ev, hs_done};
-    bool hs_inflight = false;
-    auto stage_hkv = [&](int fl) -> bool {
-        if (!can_stage || fl < 0 || fl >= nl || !L[size_t(fl)].full || !I.kv.hkq[size_t(fl)]) return false;
-        const size_t Ls = size_t(fl);
-        const uint64_t np = uint64_t(need_hpages);
-        if (cudaMemcpyAsync(hstage.kq, I.kv.hkq[Ls], one_pg.k * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
-            cudaMemcpyAsync(hstage.vq, I.kv.hvq[Ls], one_pg.v * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
-            cudaMemcpyAsync(hstage.ks, I.kv.hks[Ls], one_pg.ks * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
-            cudaMemcpyAsync(hstage.vs, I.kv.hvs[Ls], one_pg.vs * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
-            cudaEventRecord(hs_ev, qq.cstream) != cudaSuccess)
-            return false;
-        hs_inflight = true;
-        return true;
-    };
-    if (can_stage && nl > 0 && L[0].full) stage_hkv(0);
     for (int l = 0; l < nl; ++l) {
         Layer& y = L[size_t(l)];
         const int b = l & 1;
@@ -1185,45 +1041,22 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             // the next piece's rows while this one computes: its positions' tokens go into the history first. The
             // buffer is free once the copy above has run (a host wait at that piece's own PLE layer orders it).
             if (next && next_n > 0) {
-                for (int t = 0; t < next_n; ++t) qq.tok_hist[size_t(pos0 + n + t)] = next_src[t];
+                const int copy_n = std::min(next_n, std::max(0, int(qq.tok_hist.size()) - (pos0 + n)));
+                for (int t = 0; t < copy_n; ++t) qq.tok_hist[size_t(pos0 + n + t)] = next_src[t];
                 if (cudaStreamSynchronize(s) != cudaSuccess) return false;
-                q4e_ple_start(next_src, next_n, pos0 + n, ple_buf ^ 1);
+                if (copy_n > 0) q4e_ple_start(next_src, copy_n, pos0 + n, ple_buf ^ 1);
             }
         }
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l)), s);
-        bool layer_staged = false;
-        if (can_stage && y.full && I.kv.hkq[size_t(l)]) {
-            if (!hs_inflight) stage_hkv(l);
-            if (hs_inflight && cudaStreamWaitEvent(s, hs_ev, 0) == cudaSuccess) layer_staged = true;
-            hs_inflight = false;
-        }
         for (int mb = 0, b0 = 0; b0 < n; ++mb, b0 += kQ4eMb) {
             const int T = std::min(kQ4eMb, n - b0);
             float* st = qpf.st + size_t(b0) * pitch;
             const int* pv = qpf.posv + b0;
             mark(l, mb, 0);
-            const int nt_mm = q4e_pf_planes();
-            auto mm_aq = [&](const W& w, const float* x, int xs, float* out, int ys, int n_out, int n_in, Q4eAq& aq) -> bool {
-                if (w.type != uint32_t(Type::BF16) && w.type != uint32_t(Type::F32) && gemm_supported(w.type) &&
-                    n_in % 128 == 0 && xs == n_in && ys == n_out) {
-                    if (size_t(T) * size_t(n_in) > qpf.qelems) return false;
-                    const bool need_sum = gemm_needs_sums(w.type);
-                    if (!aq.matches(x, T, n_in, nt_mm, need_sum)) {
-                        if (!(need_sum ? act_quant_sums(x, T, n_in, nt_mm, qpf.xq, qpf.xs, qpf.xsum, s)
-                                       : act_quant(x, T, n_in, nt_mm, qpf.xq, qpf.xs, s)))
-                            return false;
-                        aq.set(x, T, n_in, nt_mm, need_sum);
-                    }
-                    return gemm(w.type, w.p, qpf.xq, qpf.xs, nt_mm, T, out, n_out, n_in, false, s,
-                                need_sum ? qpf.xsum : nullptr);
-                }
-                return q4e_mm(w, x, xs, out, ys, n_out, n_in, T);
-            };
             if (l == ple_layer) {
                 const float* emb = qpf.emb + size_t(b0) * ew;
-                Q4eAq aq_emb;
-                if (!mm_aq(y.ple_key, emb, ew, qpf.pkey, pitch, pitch, ew, aq_emb) ||
-                    !mm_aq(y.ple_value, emb, ew, qpf.pval, e, e, ew, aq_emb))
+                if (!q4e_mm(y.ple_key, emb, ew, qpf.pkey, pitch, pitch, ew, T) ||
+                    !q4e_mm(y.ple_value, emb, ew, qpf.pval, e, e, ew, T))
                     return false;
                 ops::ple_gate_rows(qpf.pkey, st, qpf.pval, y.ple_gk, y.ple_gq, qpf.pgated, hc, e, T, eps, s);
                 if (!dec::rmsnorm(qpf.pgated, y.ple_gc, qpf.pnrm, e, eps, T, s, pitch, pitch, hc)) return false;
@@ -1243,14 +1076,13 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                 df->capture(l, qpf.mixed + size_t(src) * size_t(e), b0 + T - (b0 > df_r0 ? b0 : df_r0), 1, s, lo);
             }
             mark(l, mb, 2);
-            Q4eAq aq_mixed;
             if (y.full) {
-                if (!mm_aq(y.q, qpf.mixed, e, qpf.qfull, 2 * qw, 2 * qw, e, aq_mixed) ||
-                    !mm_aq(y.k, qpf.mixed, e, qpf.kbuf, kvw, kvw, e, aq_mixed))
+                if (!q4e_mm(y.q, qpf.mixed, e, qpf.qfull, 2 * qw, 2 * qw, e, T) ||
+                    !q4e_mm(y.k, qpf.mixed, e, qpf.kbuf, kvw, kvw, e, T))
                     return false;
                 const float* vsrc = qpf.vbuf;
                 if (y.v.p) {
-                    if (!mm_aq(y.v, qpf.mixed, e, qpf.vbuf, kvw, kvw, e, aq_mixed)) return false;
+                    if (!q4e_mm(y.v, qpf.mixed, e, qpf.vbuf, kvw, kvw, e, T)) return false;
                 } else {
                     vsrc = qpf.kbuf;
                 }
@@ -1264,8 +1096,8 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                 const int kp = qq.idx_kpool, n_top = kp > 0 ? std::max(1, qq.idx_top_k / kp) : 0;
                 if (y.iq.p && kp > 0) {
                     const int heads = qq.idx_heads;
-                    if (!mm_aq(y.ik, qpf.mixed, e, qpf.ikraw, 128, 128, e, aq_mixed) ||
-                        !mm_aq(y.iq, qpf.mixed, e, qpf.iqraw, heads * 128, heads * 128, e, aq_mixed) ||
+                    if (!q4e_mm(y.ik, qpf.mixed, e, qpf.ikraw, 128, 128, e, T) ||
+                        !q4e_mm(y.iq, qpf.mixed, e, qpf.iqraw, heads * 128, heads * 128, e, T) ||
                         !qsa::index_rows_par(qpf.ikraw, qpf.iqraw, y.ikn, y.iqn, qsa.ring[size_t(l)], qsa.pool[size_t(l)],
                                              qpf.iqn, pos0 + b0, T, kp, heads, cc.rope_dim, cc.rope_base, s))
                         return false;
@@ -1287,11 +1119,7 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                     for (int k0 = 0; k0 < total; k0 += kWin) {
                         const int rows = std::min(kWin, (total - k0 + 63) / 64 * 64);
                         ops::kv_expand_window(I.kv.kq[L], I.kv.ks[L], I.kv.vq[L], I.kv.vs[L], reinterpret_cast<__half*>(qpf.kwin),
-                                              reinterpret_cast<__half*>(qpf.vwin), k0, rows, total, cc.n_head_kv, kWin, s, pt,
-                                              I.kv.resident_pages, layer_staged ? hstage.kq : I.kv.hkq[L],
-                                              layer_staged ? hstage.ks : I.kv.hks[L],
-                                              layer_staged ? hstage.vq : I.kv.hvq[L],
-                                              layer_staged ? hstage.vs : I.kv.hvs[L]);
+                                              reinterpret_cast<__half*>(qpf.vwin), k0, rows, total, cc.n_head_kv, kWin, s, pt);
                         const int flags = (k0 == 0 ? 1 : 0) | (k0 + kWin >= total ? 2 : 0);
                         ops::attention_rows_window(qpf.qbuf, reinterpret_cast<const __half*>(qpf.kwin), reinterpret_cast<const __half*>(qpf.vwin),
                                                    qpf.qfull, qpf.attn, pos0 + b0, nd, k0, rows, kWin, cc.n_head, cc.n_head_kv, cc.hd,
@@ -1309,11 +1137,7 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                                              qpf.qfull + size_t(g0) * 2 * qw, qpf.attn + size_t(g0) * qw, qpf.qscr, qpf.qsel,
                                              pv + g0, pt, 0, G, kp, n_top, cc.n_head, cc.n_head_kv, attn_scale, s,
                                              q8 ? I.kv.kq[L] : nullptr, q8 ? I.kv.ks[L] : nullptr, q8 ? I.kv.vq[L] : nullptr,
-                                             q8 ? I.kv.vs[L] : nullptr, q8 ? I.kv.resident_pages : 0,
-                                             q8 ? (layer_staged ? hstage.kq : I.kv.hkq[L]) : nullptr,
-                                             q8 ? (layer_staged ? hstage.ks : I.kv.hks[L]) : nullptr,
-                                             q8 ? (layer_staged ? hstage.vq : I.kv.hvq[L]) : nullptr,
-                                             q8 ? (layer_staged ? hstage.vs : I.kv.hvs[L]) : nullptr))
+                                             q8 ? I.kv.vs[L] : nullptr))
                         return false;
                 }
                 fmark(3);
@@ -1321,21 +1145,21 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             } else {
                 GdnClock& gk = g_gdn_clock;
                 gk.mark(s);
-                if (!mm_aq(y.qkv, qpf.mixed, e, qpf.qkv, cc.qkv_w, cc.qkv_w, e, aq_mixed)) return false;
+                if (!q4e_mm(y.qkv, qpf.mixed, e, qpf.qkv, cc.qkv_w, cc.qkv_w, e, T)) return false;
                 gk.mark(s);
                 ops::conv_silu_rows(qpf.qkv, I.hist[size_t(l)], y.conv, qpf.conv, cc.qkv_w, T, s, true);
                 ops::head_norm_rows(qpf.conv, cc.qkv_w, qpf.qk, qkn_w, T, 2 * cc.n_k_head, cc.gdn_head, gdn_eps, gdn_scale,
                                     s);
                 gk.mark(s);
-                if (!mm_aq(y.alpha, qpf.mixed, e, qpf.al, cc.dt_rank, cc.dt_rank, e, aq_mixed) ||
-                    !mm_aq(y.beta, qpf.mixed, e, qpf.be, cc.dt_rank, cc.dt_rank, e, aq_mixed))
+                if (!q4e_mm(y.alpha, qpf.mixed, e, qpf.al, cc.dt_rank, cc.dt_rank, e, T) ||
+                    !q4e_mm(y.beta, qpf.mixed, e, qpf.be, cc.dt_rank, cc.dt_rank, e, T))
                     return false;
                 ops::gdn_coef_rows(qpf.al, qpf.be, cc.dt_rank, y.dtb, y.ssm_a, T, cc.dt_rank, s);
                 gk.mark(s);
                 ops::gdn_scan_rows(I.S[size_t(l)], qpf.qk, qkn_w, qpf.conv + 2 * qn, cc.qkv_w, qpf.al, qpf.be, cc.dt_rank,
                                    qpf.o, vn, T, cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s, true);
                 gk.mark(s);
-                if (!mm_aq(y.gate, qpf.mixed, e, qpf.z, vn, vn, e, aq_mixed)) return false;
+                if (!q4e_mm(y.gate, qpf.mixed, e, qpf.z, vn, vn, e, T)) return false;
                 ops::gdn_gate_rows(qpf.o, qpf.z, y.ssm_norm, qpf.gated, T * cc.n_v_head, cc.gdn_head, cc.eps, s, true);
                 gk.mark(s);
                 if (!q4e_mm(y.out, qpf.gated, vn, qpf.out, e, e, vn, T)) return false;
@@ -1358,15 +1182,10 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
         }
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l) + 1), s);
         if (cudaEventRecord(qpf.done[b], s) != cudaSuccess) return false;
-        if (layer_staged) (void)cudaEventRecord(hs_done, s);
         if (l + 1 < nl) {
             if (plog) {   // the copy's own time: the wait for the buffer's last reader first
                 cudaStreamWaitEvent(qq.cstream, qpf.done[b ^ 1], 0);
                 cudaEventRecord(ev_at(kSt + 2 * size_t(l + 1)), qq.cstream);
-            }
-            if (can_stage && L[size_t(l + 1)].full && I.kv.hkq[size_t(l + 1)]) {
-                (void)cudaStreamWaitEvent(qq.cstream, hs_done, 0);
-                stage_hkv(l + 1);
             }
             if (!q4e_stage_layer(l + 1, b ^ 1)) return false;
             if (plog) cudaEventRecord(ev_at(kSt + 2 * size_t(l + 1) + 1), qq.cstream);
@@ -1419,36 +1238,4 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool launch_hc_gate_mix_inject_q8(const float* xn, const float* gate, float* mixed, const uint8_t* W, float* y,
-                                  int e, int T, float inv_hc, cudaStream_t s) {
-    hc_gate_mix_inject_q8_k<<<unsigned(T), 256, 0, s>>>(xn, gate, mixed, W, y, e, T, inv_hc);
-    return cudaGetLastError() == cudaSuccess;
-}
-
 }  // namespace limbo::cuda
-
-// ---- test launch interfaces (internal, not part of public API) -------------------------------------------------
-namespace limbo::cuda::test {
-
-void launch_hc_inject_q8_k(const uint8_t* W, const float* x, int xs, float* y, int n_in, int T, cudaStream_t s) {
-    hc_inject_q8_k<<<unsigned(T), 256, 0, s>>>(W, x, xs, y, n_in, T);
-}
-
-void launch_bf16_gemm_k(const uint16_t* W, const float* x, int xs, float* y, int ys,
-                        int n_out, int n_in, int T, int k_per, int splits, cudaStream_t s) {
-    if (splits <= 1) {
-        // Unsplit: single launch directly to y
-        dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), 1);
-        bf16_gemm_k<<<g, 256, 0, s>>>(W, x, xs, y, ys, n_out, n_in, T, k_per);
-    } else {
-        // Split-K: each split writes to y[z*T*ys ... (z+1)*T*ys]
-        dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
-        bf16_gemm_k<<<g, 256, 0, s>>>(W, x, xs, y, ys, n_out, n_in, T, k_per);
-    }
-}
-
-void launch_splitk_sum_k(const float* part, float* y, int ys, int n_out, int T, int splits, cudaStream_t s) {
-    splitk_sum_k<<<dim3(unsigned((n_out + 255) / 256), unsigned(T)), 256, 0, s>>>(part, y, ys, n_out, T, splits);
-}
-
-}  // namespace limbo::cuda::test

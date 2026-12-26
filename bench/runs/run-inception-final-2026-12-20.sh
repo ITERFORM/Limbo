@@ -16,7 +16,7 @@
 # Safe to run headless; every step echoed with a [final-HH:MM:SS] prefix, as the logs of
 # the 2026-12-20 launches have.
 set -u
-cd "$(dirname "$(readlink -f "$0")")/.."
+cd "$(dirname "$(readlink -f "$0")")/../.."
 
 log()  { echo "[final-$(date +%H:%M:%S)] $*"; }
 die()  { log "FATAL: $*"; exit 1; }

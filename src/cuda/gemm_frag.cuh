@@ -167,9 +167,21 @@ __device__ __forceinline__ void frag_decode(const uint8_t* rp, float d, int i, i
     }
 }
 
+template <uint32_t TY, int BM>
+__host__ __device__ constexpr size_t moe_static_smem_bytes() {
+    constexpr size_t tab_elems = (TY == kIQ2_S || TY == kIQ2_XS) ? 1024 : (TY == kIQ3_S || TY == kIQ2_XXS) ? 512 : (TY == kIQ3_XXS) ? 256 : 1;
+    constexpr size_t sgn_bytes = (TY == kIQ3_XXS || TY == kIQ2_XXS || TY == kIQ2_XS) ? 128 : (TY == kIQ4_XS) ? 16 : 1;
+    return tab_elems * sizeof(uint32_t) + sgn_bytes + size_t(BM) * sizeof(int);
+}
+
 template <uint32_t TY, int NT, int BM, int MODE, int NBUF>
 __host__ __device__ constexpr size_t moe_smem_bytes() {
     return size_t(NBUF) * (size_t(128) * raw_chunks<TY>() * 16 + size_t(NT) * BM * kXP + size_t(BM) * 8 * 4 + (has_min<TY>() ? size_t(BM) * 16 * 4 : 0));
+}
+
+template <uint32_t TY, int NT, int BM, int MODE, int NBUF>
+__host__ __device__ constexpr size_t moe_total_smem_bytes() {
+    return moe_smem_bytes<TY, NT, BM, MODE, NBUF>() + moe_static_smem_bytes<TY, BM>();
 }
 
 }  // namespace frag

@@ -266,7 +266,8 @@ void run_s8(bool avail, int trials, std::mt19937& rng) {
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        return limbo::test::cuda_skip("cuda_mma_test", "no CUDA device");
+        std::printf("SKIP cuda_mma_test: no CUDA device\n");
+        return 0;
     }
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, 0);

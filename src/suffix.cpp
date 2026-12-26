@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <system_error>
 
@@ -134,6 +135,7 @@ Corpus* Corpus::open(const std::string& path, std::string* err) {
 
     if (c->meta_.tokens == 0) {
         if (c->meta_.entries != 0) return fail("empty corpus with entries");
+        if (size != hdr || c->meta_.sa_offset != hdr) return fail("size inconsistent with empty corpus");
         c->entries_empty_ = true;
         c->map_ = map;
         c->map_len_ = size;
@@ -142,6 +144,7 @@ Corpus* Corpus::open(const std::string& path, std::string* err) {
         return c;
     }
     if (c->meta_.tokens > k_max_tokens) return fail("too many tokens");
+    if (c->meta_.entries > c->meta_.tokens) return fail("too many entries");
 
     uint64_t need = hdr + 4 * c->meta_.tokens + 4 * c->meta_.entries;
     if (need != size || c->meta_.sa_offset != hdr + 4 * c->meta_.tokens) return fail("size inconsistent with counts");
@@ -164,6 +167,16 @@ Corpus* Corpus::open(const std::string& path, std::string* err) {
     for (uint64_t p = depth - 1; p < c->meta_.tokens; p++) {
         if (!present[p]) return fail("suffix array missing a valid position");
     }
+    if (fnv1a(c->tokens_, c->meta_.tokens) != c->meta_.sha) return fail("corpus checksum mismatch");
+    for (uint64_t i = 1; i < c->meta_.entries; i++) {
+        const uint32_t a = c->sa_[i - 1], b = c->sa_[i];
+        bool ordered = a < b;
+        for (uint16_t k = 0; k < depth; k++) {
+            const int32_t ta = c->tokens_[a - k], tb = c->tokens_[b - k];
+            if (ta != tb) { ordered = ta > tb; break; }
+        }
+        if (!ordered) return fail("suffix array not sorted");
+    }
 
     c->map_ = map;
     c->map_len_ = size;
@@ -184,7 +197,7 @@ bool Corpus::in_vocab(int64_t vocab_size, std::string* err) const {
     if (!tokens_) return true;
     for (uint64_t i = 0; i < meta_.tokens; i++) {
         if (tokens_[i] >= vocab_size) {
-            *err = "token " + std::to_string(i) + " (id " + std::to_string(tokens_[i]) +
+            if (err) *err = "token " + std::to_string(i) + " (id " + std::to_string(tokens_[i]) +
                    ") is outside this model's vocabulary (0.." + std::to_string(vocab_size - 1) +
                    ") — the corpus belongs to a different tokenizer";
             return false;
@@ -215,6 +228,7 @@ Result Corpus::lookup(const int32_t* query, int qn, int max) const {
     Result r;
     if (!query || qn <= 0 || max <= 0 || meta_.tokens == 0) return r;
     if (qn > 4096) qn = 4096;
+    if (max > 128) max = 128;
 
     // The index orders by the last `depth` tokens of the context. A query shorter than depth can't hit an entry by its
     // own length; its backward context is the query itself, so compare on the query (the comparator is defined on
@@ -250,7 +264,8 @@ Result Corpus::lookup(const int32_t* query, int qn, int max) const {
         r.ties = ties;
         r.support = best_support;
         r.src = static_cast<int>(best);
-        int take = std::min<int>(max, static_cast<int>(meta_.tokens - best - 1));
+        const uint64_t avail = meta_.tokens - best - 1;
+        int take = static_cast<int>(std::min<uint64_t>(uint64_t(max), avail));
         r.n = take;
         for (int i = 0; i < take; i++) r.tok[i] = tokens_[best + 1 + i];
         return r;
@@ -300,24 +315,25 @@ Result Corpus::lookup(const int32_t* query, int qn, int max) const {
     }
     if (lo >= first) return r;  // no entry has the query's context
 
-    r.found = true;
-    r.match = d;
     size_t cnt = 0;
     for (size_t pos = lo; pos < first && cnt < kMaxWalk; pos++) {
         uint32_t p = sa_[pos];
         if (!eq_ctx(p)) continue;  // the range is contiguous, but be exact: verify every entry
         cnt++;
-        if (r.ties == 0) {
+        if (r.ties == 0 && p + 1 < meta_.tokens) {
             r.ties = 1;
             r.src = static_cast<int>(p);
-            int take = std::min<int>(max, static_cast<int>(meta_.tokens - p - 1));
+            const uint64_t avail = meta_.tokens - p - 1;
+            int take = static_cast<int>(std::min<uint64_t>(uint64_t(max), avail));
             r.n = take;
             for (int i = 0; i < take; i++) r.tok[i] = tokens_[p + 1 + i];
         }
     }
     if (!cnt) return r;
+    r.found = true;
+    r.match = d;
     r.candidates = static_cast<int>(cnt);
-    r.support = static_cast<int>(cnt);
+    r.support = static_cast<int>(first - lo);
     return r;
 }
 
@@ -325,19 +341,19 @@ Result Corpus::lookup(const int32_t* query, int qn, int max) const {
 
 bool CorpusBuilder::write(const std::vector<int32_t>& tokens, uint16_t depth, const std::string& out,
                           std::string* err, Stats* stats, uint64_t tok_fp) {
-    *err = {};
+    if (err) *err = {};
     if (depth < k_depth_min || depth > k_depth_max) {
-        *err = "depth out of range";
+        if (err) *err = "depth out of range";
         return false;
     }
     for (size_t i = 0; i < tokens.size(); i++) {
         if (tokens[i] < 0) {
-            *err = "negative token id at " + std::to_string(i);
+            if (err) *err = "negative token id at " + std::to_string(i);
             return false;
         }
     }
     if (tokens.size() > k_max_tokens) {
-        *err = "too many tokens";
+        if (err) *err = "too many tokens";
         return false;
     }
 
@@ -382,24 +398,24 @@ bool CorpusBuilder::write(const std::vector<int32_t>& tokens, uint16_t depth, co
     std::memcpy(h + 56, tokens.data(), 4 * n);
     if (!sa.empty()) std::memcpy(h + sa_of, sa.data(), 4 * sa.size());
 
-    // Atomic write: temp file next to the target, fsync, rename.
-    std::string tmp = out + ".tmp";
+    // Atomic write: unique temp file next to the target, fsync, close-check, rename.
+    std::string tmp = out + ".tmp." + std::to_string(::getpid());
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) {
-        *err = tmp + ": " + std::strerror(errno);
+        if (err) *err = tmp + ": " + std::strerror(errno);
         return false;
     }
     bool wrote = std::fwrite(buf.data(), 1, size, f) == size && std::fflush(f) == 0;
     int fs = ::fileno(f);
     if (wrote) wrote = ::fsync(fs) == 0;
-    std::fclose(f);
+    if (std::fclose(f) != 0) wrote = false;
     if (!wrote) {
-        *err = tmp + ": write failed";
+        if (err) *err = tmp + ": write failed";
         std::remove(tmp.c_str());
         return false;
     }
     if (std::rename(tmp.c_str(), out.c_str()) != 0) {
-        *err = out + ": rename failed: " + std::strerror(errno);
+        if (err) *err = out + ": rename failed: " + std::strerror(errno);
         std::remove(tmp.c_str());
         return false;
     }
@@ -416,62 +432,21 @@ CorpusBuilder::Stats CorpusBuilder::build(const std::vector<std::string>& paths,
                                           const std::function<std::vector<int32_t>(const std::string&)>& tokenize,
                                           const std::string& out, std::string* err, uint64_t tok_fp) {
     Stats s;
-    *err = {};
+    if (err) *err = {};
     std::vector<int32_t> toks;
-    toks.reserve(1 << 20);
-    for (const std::string& p : paths) {
-        struct stat st;
-        if (::stat(p.c_str(), &st) != 0) {
+    toks.reserve(std::min<uint64_t>(max_tokens, 1u << 20));
+    auto ingest_file = [&](const std::string& f, off_t fsz) {
+        if (toks.size() >= max_tokens) return;
+        if (fsz < 0 || uint64_t(fsz) > max_file_bytes) {
             s.skipped++;
-            continue;
-        }
-        if (S_ISDIR(st.st_mode)) {
-            // Walk: every regular file, skipping hidden entries, build*, node_modules.
-            std::string cmd = "find " + p + " -type f -not -name '.*' -not -path '*/.*/*' -not -name 'build*' -not -path '*/node_modules/*' 2>/dev/null";
-            FILE* pipe = popen(cmd.c_str(), "r");
-            if (!pipe) {
-                s.skipped++;
-                continue;
-            }
-            char line[4096];
-            while (std::fgets(line, sizeof line, pipe)) {
-                std::string f = line;
-                while (!f.empty() && (f.back() == '\n' || f.back() == '\r')) f.pop_back();
-                if (f.empty()) continue;
-                struct stat fst;
-                if (::stat(f.c_str(), &fst) != 0 || !S_ISREG(fst.st_mode)) continue;
-                if (fst.st_size > static_cast<off_t>(max_file_bytes)) {
-                    s.skipped++;
-                    continue;
-                }
-                std::vector<int32_t> t;
-                try {
-                    t = tokenize(f);
-                } catch (...) {
-                    s.skipped++;
-                    continue;
-                }
-                for (int32_t id : t) {
-                    if (id < 0) continue;
-                    if (toks.size() >= max_tokens) break;
-                    toks.push_back(id);
-                }
-                s.files++;
-            }
-            int rc = pclose(pipe);
-            if (rc != 0) s.skipped++;
-            continue;
-        }
-        if (!S_ISREG(st.st_mode) || st.st_size > static_cast<off_t>(max_file_bytes)) {
-            s.skipped++;
-            continue;
+            return;
         }
         std::vector<int32_t> t;
         try {
-            t = tokenize(p);
+            t = tokenize(f);
         } catch (...) {
             s.skipped++;
-            continue;
+            return;
         }
         for (int32_t id : t) {
             if (id < 0) continue;
@@ -479,10 +454,46 @@ CorpusBuilder::Stats CorpusBuilder::build(const std::vector<std::string>& paths,
             toks.push_back(id);
         }
         s.files++;
+    };
+    for (const std::string& p : paths) {
+        if (toks.size() >= max_tokens) break;
+        struct stat st;
+        if (::stat(p.c_str(), &st) != 0) {
+            s.skipped++;
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            fs::recursive_directory_iterator it(p, fs::directory_options::skip_permission_denied, ec);
+            if (ec) {
+                s.skipped++;
+                continue;
+            }
+            for (; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
+                const fs::directory_entry& de = *it;
+                if (toks.size() >= max_tokens) break;
+                const std::string name = de.path().filename().string();
+                if (name.empty() || name[0] == '.' || name == "node_modules" || name.rfind("build", 0) == 0) {
+                    if (de.is_directory(ec)) it.disable_recursion_pending();
+                    continue;
+                }
+                if (!de.is_regular_file(ec) || ec) continue;
+                const auto fsz = de.file_size(ec);
+                if (ec) { s.skipped++; continue; }
+                ingest_file(de.path().string(), static_cast<off_t>(fsz));
+            }
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            s.skipped++;
+            continue;
+        }
+        ingest_file(p, st.st_size);
     }
     std::string werr;
     if (!CorpusBuilder::write(toks, depth, out, &werr, &s, tok_fp)) {
-        *err = werr;
+        if (err) *err = werr;
         return s;
     }
     return s;

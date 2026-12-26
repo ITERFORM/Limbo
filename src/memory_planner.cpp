@@ -67,7 +67,7 @@ std::vector<std::string> MemoryPlanner::explain() const {
     return explanation;
 }
 
-const MemoryConfig& MemoryPlanner::get_config() const {
+MemoryConfig MemoryPlanner::get_config() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return config_;
 }
@@ -85,6 +85,7 @@ int64_t MemoryPlanner::estimate_weight_bytes() const {
 }
 
 int64_t MemoryPlanner::estimate_kv_bytes(KVLayersKind kind, KVFormat format, int sequence_length) const {
+    if (sequence_length <= 0 || config_.max_batch_size <= 0) return 0;
     // Estimate KV bytes based on the actual architecture.
     // For a typical model: n_layer * n_head * head_dim * sequence_length * batch_size * bytes_per_element
     // We'll use a simplified estimate based on the layer kind and format.
@@ -115,6 +116,7 @@ int64_t MemoryPlanner::estimate_kv_bytes(KVLayersKind kind, KVFormat format, int
 }
 
 int64_t MemoryPlanner::estimate_activation_bytes(int batch_size, int sequence_length) const {
+    if (batch_size <= 0 || sequence_length <= 0) return 0;
     // Estimate activation bytes based on batch size and sequence length.
     // Activations include the attention output, MLP intermediate, etc.
     // For a typical model: batch_size * sequence_length * hidden_size * bytes_per_element
@@ -130,7 +132,7 @@ int64_t MemoryPlanner::estimate_activation_bytes(int batch_size, int sequence_le
     return activation_bytes;
 }
 
-MemoryTier MemoryPlanner::select_residency_tier(int bytes) const {
+MemoryTier MemoryPlanner::select_residency_tier(int64_t bytes) const {
     // Select residency tier based on total bytes and available memory.
     // If it fits in VRAM, use VRAM; otherwise, use host; otherwise, NVMe.
     

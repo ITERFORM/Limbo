@@ -26,8 +26,8 @@ using namespace limbo;
 
 namespace {
 
-PrefixFingerprint make_fp(const std::string& model, const std::string& version, int length) {
-    PrefixFingerprint fp;
+PersistedPrefixFingerprint make_fp(const std::string& model, const std::string& version, int length) {
+    PersistedPrefixFingerprint fp;
     fp.model_id = model;
     fp.version = version;
     fp.length = length;

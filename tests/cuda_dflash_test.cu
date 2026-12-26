@@ -329,12 +329,14 @@ int main() {
     if (const char* e = std::getenv("DFLASH_TEST_NH")) NH = std::atoi(e);
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        return limbo::test::cuda_skip("cuda_dflash_test", "no CUDA device");
+        std::printf("SKIP cuda_dflash_test: no CUDA device\n");
+        return 0;
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < (400ull << 20)) {
-        return limbo::test::cuda_skip("cuda_dflash_test", "insufficient VRAM");
+        std::printf("SKIP cuda_dflash_test: %.2f GB free\n", double(free_b) / 1e9);
+        return 0;
     }
     Rng rng;
     std::vector<Tn> ts;

@@ -29,7 +29,7 @@ constexpr int kMaxRows = 8;   // the widest verify window
 
 // Scratch floats for up to max_rows rows at max_ctx positions: per (head, chunk, row) the chunk's
 // (max, sum, numerator[hd]) partials, plus the merge's own lane state.
-size_t attention_scratch_floats(int max_ctx, int max_rows, int n_head, int hd);
+size_t attention_scratch_floats(int max_ctx, int max_rows, int n_head, int hd, int window = 4096);
 
 // The split flash-decode. K and V are the f16 cache of a contiguous slot: K [pos][kv head * hd], V the same.
 // `table` is [extent + 1][n_head] f32 (row extent is the zero pad beyond the bias's reach), each entry already

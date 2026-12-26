@@ -106,19 +106,21 @@ int64_t now_ms() {
 PrefixPersistenceManager::~PrefixPersistenceManager() { shutdown(); }
 
 bool PrefixPersistenceManager::init(const std::string& nvme_path, size_t l2_host_bytes, size_t l3_nvme_bytes) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (restore_worker_.joinable()) shutdown();  // re-init: stop the old worker first
+    if (nvme_path.empty()) return false;
+    // Stop any previous worker BEFORE acquiring mutex_ to avoid self-deadlock.
+    shutdown();
 
     std::error_code ec;
     std::filesystem::create_directories(nvme_path, ec);
     if (ec) return false;
 
+    std::lock_guard<std::mutex> lock(mutex_);
     nvme_path_    = nvme_path;
     l2_host_bytes_ = l2_host_bytes;
     l3_nvme_bytes_ = l3_nvme_bytes;
     l2_host_used_ = 0;
     l3_nvme_used_ = 0;
+    prefixes_.clear();
 
     shutdown_ = false;
     restore_worker_ = std::thread(&PrefixPersistenceManager::restore_worker_func, this);
@@ -138,9 +140,13 @@ void PrefixPersistenceManager::shutdown() {
 
 // ---------------------------------------------------------------- fingerprint
 
-uint64_t PrefixPersistenceManager::compute_fingerprint_hash(const PrefixFingerprint& fp) const {
+uint64_t PrefixPersistenceManager::compute_fingerprint_hash(const PersistedPrefixFingerprint& fp) const {
     uint64_t h = 0xCBF29CE484222325ull;  // FNV-1a offset basis
+    const uint64_t mlen = fp.model_id.size();
+    const uint64_t vlen = fp.version.size();
+    h = fnv_mix(h, &mlen, sizeof(mlen));
     h = fnv_mix(h, fp.model_id.data(), fp.model_id.size());
+    h = fnv_mix(h, &vlen, sizeof(vlen));
     h = fnv_mix(h, fp.version.data(), fp.version.size());
     h = fnv_mix(h, &fp.length, sizeof(fp.length));
     h = fnv_mix(h, &fp.hash, sizeof(fp.hash));
@@ -171,7 +177,7 @@ bool PrefixPersistenceManager::write_blob_atomic(uint64_t hash, const void* data
     uint32_t crc = crc32(data, size_bytes);
     std::memcpy(header + 20, &crc, 4);
 
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
     if (fd < 0) return false;
 
     bool ok = write_all(fd, header, kBlobHeader) && write_all(fd, data, size_bytes) &&
@@ -195,7 +201,7 @@ bool PrefixPersistenceManager::write_blob_atomic(uint64_t hash, const void* data
 bool PrefixPersistenceManager::read_blob_verified(const std::string& path, uint64_t expected_hash,
                                                   uint32_t expected_size, void* buffer,
                                                   size_t buffer_size) {
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return false;
 
     auto fail = [&]() { ::close(fd); return false; };
@@ -243,7 +249,7 @@ bool PrefixPersistenceManager::read_blob_verified(const std::string& path, uint6
 // ---------------------------------------------------------------- L2 admission
 
 void PrefixPersistenceManager::l2_admit(PrefixEntry& entry, const void* data, size_t size_bytes) {
-    if (!entry.l2_data.empty() || l2_host_used_ + size_bytes > l2_host_bytes_) return;
+    if (!entry.l2_data.empty() || l2_host_used_ > l2_host_bytes_ || size_bytes > l2_host_bytes_ - l2_host_used_) return;
     const uint8_t* p = static_cast<const uint8_t*>(data);
     entry.l2_data.assign(p, p + size_bytes);
     l2_host_used_ += size_bytes;
@@ -273,26 +279,33 @@ void PrefixPersistenceManager::refresh_tier(PrefixEntry& entry) {
 
 // ---------------------------------------------------------------- store / restore
 
-bool PrefixPersistenceManager::store_prefix(const PrefixFingerprint& fingerprint, const void* data,
+bool PrefixPersistenceManager::store_prefix(const PersistedPrefixFingerprint& fingerprint, const void* data,
                                             size_t size_bytes) {
     if (data == nullptr && size_bytes > 0) return false;
     if (size_bytes > UINT32_MAX) return false;
 
     const uint64_t hash = compute_fingerprint_hash(fingerprint);
 
-    // L3 is authoritative and must succeed. Account for a replaced blob before overwriting.
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = prefixes_.find(hash);
-        if (it != prefixes_.end() && !it->second.l3_path.empty()) {
-            l3_nvme_used_ -= it->second.metadata.size_bytes;
+        if (nvme_path_.empty()) return false;
+        if (l3_nvme_bytes_ > 0) {
+            size_t old_bytes = 0;
+            auto it = prefixes_.find(hash);
+            if (it != prefixes_.end() && !it->second.l3_path.empty()) old_bytes = it->second.metadata.size_bytes;
+            const size_t base_used = l3_nvme_used_ >= old_bytes ? l3_nvme_used_ - old_bytes : 0;
+            if (base_used > l3_nvme_bytes_ || size_bytes > l3_nvme_bytes_ - base_used) return false;
         }
     }
 
+    // L3 is authoritative and must succeed before updating map or l3_nvme_used_.
     if (!write_blob_atomic(hash, data, size_bytes)) return false;
 
     std::lock_guard<std::mutex> lock(mutex_);
     PrefixEntry& entry = prefixes_[hash];
+    if (!entry.l3_path.empty()) {
+        l3_nvme_used_ = l3_nvme_used_ >= entry.metadata.size_bytes ? l3_nvme_used_ - entry.metadata.size_bytes : 0;
+    }
     l2_release(entry);  // a replaced prefix must not serve stale bytes from L2
     entry.l3_path = l3_blob_path(hash);
     entry.metadata.fingerprint = fingerprint;
@@ -308,8 +321,9 @@ bool PrefixPersistenceManager::store_prefix(const PrefixFingerprint& fingerprint
 }
 
 // Core restore used by both the sync and async paths. I/O happens without mutex_.
-bool PrefixPersistenceManager::restore_impl(const PrefixFingerprint& fingerprint, void* buffer,
+bool PrefixPersistenceManager::restore_impl(const PersistedPrefixFingerprint& fingerprint, void* buffer,
                                             size_t buffer_size) {
+    if (buffer == nullptr && buffer_size > 0) return false;
     const uint64_t hash = compute_fingerprint_hash(fingerprint);
 
     std::string path;
@@ -317,7 +331,9 @@ bool PrefixPersistenceManager::restore_impl(const PrefixFingerprint& fingerprint
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = prefixes_.find(hash);
-        if (it == prefixes_.end() || !it->second.metadata.is_valid) return false;
+        if (it == prefixes_.end() || !it->second.metadata.is_valid ||
+            !(it->second.metadata.fingerprint == fingerprint))
+            return false;
         PrefixEntry& entry = it->second;
 
         if (!entry.l2_data.empty()) {
@@ -335,20 +351,20 @@ bool PrefixPersistenceManager::restore_impl(const PrefixFingerprint& fingerprint
     // Promote the verified L3 hit into L2 when there is room, so the next restore is a memcpy.
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = prefixes_.find(hash);
-    if (it != prefixes_.end()) l2_admit(it->second, buffer, size);
+    if (it != prefixes_.end() && it->second.metadata.fingerprint == fingerprint) l2_admit(it->second, buffer, size);
     return true;
 }
 
-bool PrefixPersistenceManager::restore_prefix(const PrefixFingerprint& fingerprint, void* buffer,
+bool PrefixPersistenceManager::restore_prefix(const PersistedPrefixFingerprint& fingerprint, void* buffer,
                                               size_t buffer_size) {
-    if (buffer == nullptr && buffer_size > 0) return false;
     return restore_impl(fingerprint, buffer, buffer_size);
 }
 
-bool PrefixPersistenceManager::restore_async(const PrefixFingerprint& fingerprint, void* buffer,
+bool PrefixPersistenceManager::restore_async(const PersistedPrefixFingerprint& fingerprint, void* buffer,
                                              size_t buffer_size,
                                              std::function<void(bool)> completion) {
     if (!completion) return false;
+    if (buffer == nullptr && buffer_size > 0) return false;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -362,14 +378,16 @@ bool PrefixPersistenceManager::restore_async(const PrefixFingerprint& fingerprin
 void PrefixPersistenceManager::restore_worker_func() {
     while (true) {
         RestoreJob job;
+        bool cancelled = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             restore_cv_.wait(lock, [this] { return shutdown_ || !restore_queue_.empty(); });
             if (shutdown_ && restore_queue_.empty()) break;
+            cancelled = shutdown_;
             job = std::move(restore_queue_.front());
             restore_queue_.pop();
         }
-        if (shutdown_) {
+        if (cancelled) {
             job.completion(false);  // cancelled, not failed: buffer ownership returns to caller
             continue;
         }
@@ -380,7 +398,7 @@ void PrefixPersistenceManager::restore_worker_func() {
 
 // ---------------------------------------------------------------- prewarm / park / metadata
 
-bool PrefixPersistenceManager::prewarm_prefix(const PrefixFingerprint& fingerprint) {
+bool PrefixPersistenceManager::prewarm_prefix(const PersistedPrefixFingerprint& fingerprint) {
     const uint64_t hash = compute_fingerprint_hash(fingerprint);
 
     std::string path;
@@ -388,7 +406,9 @@ bool PrefixPersistenceManager::prewarm_prefix(const PrefixFingerprint& fingerpri
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = prefixes_.find(hash);
-        if (it == prefixes_.end() || !it->second.metadata.is_valid) return false;
+        if (it == prefixes_.end() || !it->second.metadata.is_valid ||
+            !(it->second.metadata.fingerprint == fingerprint))
+            return false;
         PrefixEntry& entry = it->second;
         if (!entry.l2_data.empty()) return true;  // already warm
         if (entry.l3_path.empty()) return false;
@@ -401,30 +421,30 @@ bool PrefixPersistenceManager::prewarm_prefix(const PrefixFingerprint& fingerpri
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = prefixes_.find(hash);
-    if (it == prefixes_.end()) return false;
+    if (it == prefixes_.end() || !(it->second.metadata.fingerprint == fingerprint)) return false;
     l2_admit(it->second, buf.data(), buf.size());
     return !it->second.l2_data.empty();  // false only if L2 had no room
 }
 
-bool PrefixPersistenceManager::park_prefix(const PrefixFingerprint& fingerprint) {
+bool PrefixPersistenceManager::park_prefix(const PersistedPrefixFingerprint& fingerprint) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = prefixes_.find(compute_fingerprint_hash(fingerprint));
-    if (it == prefixes_.end()) return false;
+    if (it == prefixes_.end() || !(it->second.metadata.fingerprint == fingerprint)) return false;
     l2_release(it->second);  // idempotent: already-parked is not an error
     return true;
 }
 
-PrefixMetadata PrefixPersistenceManager::get_prefix_metadata(const PrefixFingerprint& fingerprint) const {
+PersistedPrefixMetadata PrefixPersistenceManager::get_prefix_metadata(const PersistedPrefixFingerprint& fingerprint) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = prefixes_.find(compute_fingerprint_hash(fingerprint));
-    if (it == prefixes_.end()) return PrefixMetadata{};
+    if (it == prefixes_.end() || !(it->second.metadata.fingerprint == fingerprint)) return PersistedPrefixMetadata{};
     return it->second.metadata;
 }
 
-std::string PrefixPersistenceManager::l3_blob_path(const PrefixFingerprint& fingerprint) const {
+std::string PrefixPersistenceManager::l3_blob_path(const PersistedPrefixFingerprint& fingerprint) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = prefixes_.find(compute_fingerprint_hash(fingerprint));
-    if (it == prefixes_.end()) return {};
+    if (it == prefixes_.end() || !(it->second.metadata.fingerprint == fingerprint)) return {};
     return it->second.l3_path;
 }
 

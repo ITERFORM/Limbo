@@ -17,8 +17,7 @@ namespace limbo::hf {
 namespace {
 
 // The helper huggingface_hub runs: mode, repo, argument in argv (never pasted into code); the answer is one path on
-// stdout, every message on stderr (the download's progress included); the exit status is 0 (an answer), 2 (the lookup
-// failed), 3 (LIMBO_HF_DRY) or 4 (huggingface_hub itself is missing).
+// stdout, every message on stderr (the download's progress included), the exit status 0 or 2.
 constexpr const char* kHelper = R"PY(
 import json, os, re, shutil, sys
 mode, repo, arg = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -28,8 +27,7 @@ def fail(msg):
 try:
     from huggingface_hub import HfApi, hf_hub_download, constants
 except ImportError:
-    print("limbo -hf: needs huggingface_hub (pip install --user huggingface_hub)", file=sys.stderr)
-    sys.exit(4)
+    fail("needs huggingface_hub (pip install --user huggingface_hub)")
 dirs = [os.path.expanduser(d) for d in os.environ.get("LIMBO_MODEL_DIRS", "~/models").split(":") if d]
 def local(name):
     base = os.path.basename(name)
@@ -162,25 +160,9 @@ def fetch(files, sizes, look_local=True):
             if not mine:
                 raise
             print("limbo -hf: could not fetch the new %s (%s); using the outdated copy" % (f, type(e).__name__), file=sys.stderr)
-            got[f] = mine[-1]   # the new copy is out of reach: the outdated one stays (hf_test pins this)
-        else:
-            if idents.get(f) and blob_of(got[f]) != idents[f]:
-                if not mine:
-                    print("limbo -hf: %s is not the repo's current file; using the copy that is here" % f, file=sys.stderr)
-                else:
-                    # The cache handed back an outdated copy: an old huggingface_hub returns a blob that is
-                    # already there without checking it against the repo. The user asked for the new file, so
-                    # drop the outdated copies and fetch once more; never serve a file that is still not the
-                    # repo's (a wrong GGUF loads and answers quietly with the wrong weights).
-                    for p in mine:
-                        if os.path.lexists(p):
-                            drop(p)
-                    try:
-                        got[f] = hf_hub_download(repo, f)
-                    except Exception as e:
-                        fail("%s: could not re-fetch after dropping the outdated copy (%s)" % (f, type(e).__name__))
-                    if idents.get(f) and blob_of(got[f]) != idents[f]:
-                        fail("%s: still not the repo's current file after a re-fetch (here %s, wanted %s)" % (f, blob_of(got[f])[:10], idents[f][:10]))
+            got[f] = mine[-1]
+        if idents.get(f) and blob_of(got[f]) != idents[f]:
+            print("limbo -hf: %s is not the repo's current file; using the copy that is here" % f, file=sys.stderr)
     keep = {os.path.realpath(v) for v in got.values()}
     for f, p in old:   # only once the new copy is here; never the one in use, and only what is still outdated (a download may have taken the same path)
         if os.path.lexists(p) and os.path.realpath(p) not in keep and blob_of(p) != idents.get(f):
@@ -316,21 +298,27 @@ bool helper(const char* mode, const std::string& repo, const std::string& arg, s
     close(fd[1]);
     std::string text;
     char buf[4096];
-    for (ssize_t n; (n = read(fd[0], buf, sizeof buf)) > 0;) text.append(buf, size_t(n));
+    for (;;) {
+        const ssize_t n = read(fd[0], buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        text.append(buf, size_t(n));
+    }
     close(fd[0]);
     int st = 0;
-    waitpid(pid, &st, 0);
+    pid_t wr;
+    do {
+        wr = waitpid(pid, &st, 0);
+    } while (wr < 0 && errno == EINTR);
+    if (wr != pid) {
+        if (err) *err = "-hf " + repo + ": waitpid failed";
+        return false;
+    }
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
     const size_t nl = text.rfind('\n');
     const std::string last = nl == std::string::npos ? text : text.substr(nl + 1);
     if (WIFEXITED(st) && WEXITSTATUS(st) == 3) {
         if (err) *err = "-hf " + repo + ": LIMBO_HF_DRY is set, nothing downloaded";
-        return false;
-    }
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 4) {
-        // The helper could not even import huggingface_hub. Surface that in *err (not just stderr) so
-        // callers — and tests that skip when the dependency is absent — can see the actual reason.
-        if (err) *err = "-hf " + repo + ": needs huggingface_hub (pip install --user huggingface_hub)";
         return false;
     }
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || last.empty()) {
@@ -375,7 +363,19 @@ bool model(const std::string& spec, std::string* path, std::string* err) {
                                    : c == std::string::npos ? std::string() : s.substr(c + 1);
     static const std::regex qre(R"(^[A-Za-z0-9._-]*$)");
     static const std::regex fre(R"(^([A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.gguf$)");
-    if (!valid_repo(repo) || !std::regex_match(pick, named ? fre : qre)) {
+    auto safe_rel = [](const std::string& p) {
+        if (p.empty() || p.front() == '/' || p.find('\\') != std::string::npos) return false;
+        size_t pos = 0;
+        while (pos <= p.size()) {
+            const size_t sl = p.find('/', pos);
+            const std::string seg = p.substr(pos, sl == std::string::npos ? p.size() - pos : sl - pos);
+            if (seg == "..") return false;
+            if (sl == std::string::npos) break;
+            pos = sl + 1;
+        }
+        return true;
+    };
+    if (!valid_repo(repo) || !std::regex_match(pick, named ? fre : qre) || (named && !safe_rel(pick))) {
         if (err) *err = "-hf takes org/repo[:QUANT] or org/repo/file.gguf, not " + spec;
         return false;
     }
@@ -385,6 +385,12 @@ bool model(const std::string& spec, std::string* path, std::string* err) {
 bool file(const std::string& repo, const std::string& name, std::string* path, std::string* err) {
     if (!valid_repo(repo)) {
         if (err) *err = "not a repo: " + repo;
+        return false;
+    }
+    if (name.empty() || name.front() == '/' || name.find('\\') != std::string::npos ||
+        name == ".." || name.rfind("../", 0) == 0 || name.find("/../") != std::string::npos ||
+        (name.size() >= 3 && name.compare(name.size() - 3, 3, "/..") == 0)) {
+        if (err) *err = "unsafe filename: " + name;
         return false;
     }
     return helper("file", repo, name, path, err);

@@ -20,6 +20,11 @@ public:
     void clear_window(void*) override {}
 };
 
+std::mutex& slot_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 std::unique_ptr<L2WindowBackend>& slot() {
     static std::unique_ptr<L2WindowBackend> backend;
     return backend;
@@ -28,10 +33,12 @@ std::unique_ptr<L2WindowBackend>& slot() {
 }  // namespace
 
 void register_l2_window_backend(L2WindowBackend* backend) {
+    std::lock_guard<std::mutex> lock(slot_mutex());
     slot() = backend ? std::unique_ptr<L2WindowBackend>(backend) : std::unique_ptr<L2WindowBackend>();
 }
 
 L2WindowBackend* l2_window_backend() {
+    std::lock_guard<std::mutex> lock(slot_mutex());
     if (!slot()) slot() = std::make_unique<NoOpL2WindowBackend>();
     return slot().get();
 }
@@ -80,7 +87,10 @@ L2CachePolicyResult L2CachePolicyManager::apply_policy(void* stream, void* struc
     // over the part of the structure the window actually covers). Clamped bytes never exceed
     // window_size, hence never the whole budget, so an oversize structure is always registerable.
     const size_t bytes = std::min(size, config_.window_size);
-    const size_t budget = config_.window_size * size_t(config_.num_windows);
+    size_t budget = 0;
+    if (__builtin_mul_overflow(config_.window_size, static_cast<size_t>(config_.num_windows), &budget)) {
+        budget = static_cast<size_t>(-1);
+    }
     const float hit_ratio = size <= config_.window_size ? 1.0f
                                                         : float(config_.window_size) / float(size);
 

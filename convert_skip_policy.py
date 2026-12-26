@@ -7,14 +7,14 @@ Applicability/routing skips and `continue`-in-loop skips are left untouched.
 """
 import re, pathlib
 
-TESTS = pathlib.Path("tests")
+TESTS = pathlib.Path(__file__).resolve().parent / "tests"
 
 def c_unescape(s):
     out, i, n = [], 0, len(s)
     while i < n:
         c = s[i]
         if c == '\\' and i + 1 < n:
-            out.append({'n':'\n','t':'\\t','r':'\r','\\':'\\','"':'"',"'":"'",'0':'\0'}.get(s[i+1], s[i+1]))
+            out.append({'n':'\n','t':'\t','r':'\r','\\':'\\','"':'"',"'":"'",'0':'\0'}.get(s[i+1], s[i+1]))
             i += 2
         else:
             out.append(c); i += 1
@@ -56,20 +56,50 @@ SINGLE_RE  = re.compile(r'\{\s*std::printf\("(?:[^"\\]|\\.)*"(?:\s*,[^;]*?)?\);\
 
 def printf_close_line(lines, start_idx, char_pos):
     """Return the line index on which the std::printf statement (starting at char_pos on
-    line start_idx) closes its parentheses. Paren-aware from char_pos onward."""
+    line start_idx) closes its parentheses. Paren- and string/comment-aware."""
     depth = 0
     seen_open = False
+    in_str = False
+    in_chr = False
+    in_blk = False
     for idx in range(start_idx, len(lines)):
         s = char_pos if idx == start_idx else 0
         line = lines[idx]
-        for ci in range(s, len(line)):
+        ci = s
+        while ci < len(line):
             ch = line[ci]
-            if ch == '(':
+            nxt = line[ci + 1] if ci + 1 < len(line) else ''
+            if in_blk:
+                if ch == '*' and nxt == '/':
+                    in_blk = False; ci += 2; continue
+                ci += 1; continue
+            if in_str:
+                if ch == '\\':
+                    ci += 2; continue
+                if ch == '"':
+                    in_str = False
+                ci += 1; continue
+            if in_chr:
+                if ch == '\\':
+                    ci += 2; continue
+                if ch == "'":
+                    in_chr = False
+                ci += 1; continue
+            if ch == '/' and nxt == '/':
+                break
+            if ch == '/' and nxt == '*':
+                in_blk = True; ci += 2; continue
+            if ch == '"':
+                in_str = True
+            elif ch == "'":
+                in_chr = True
+            elif ch == '(':
                 depth += 1; seen_open = True
             elif ch == ')':
                 depth -= 1
                 if seen_open and depth == 0:
                     return idx
+            ci += 1
     return start_idx
 
 def process(path: pathlib.Path):
@@ -109,11 +139,14 @@ def process(path: pathlib.Path):
         # not a guard return — leave the printf line (and everything) alone
         out.append(line); i += 1; continue
     if changed:
-        path.write_text("".join(out))
+        text = "".join(out)
+        if 'limbo/check.hpp' not in text:
+            text = '#include "limbo/check.hpp"\n' + text
+        path.write_text(text)
     return changed
 
 total = 0
-for p in sorted(TESTS.glob("*.cu")):
+for p in sorted(TESTS.glob("cuda_*_test.cu")):
     c = process(p)
     if c:
         print(f"{p.name}: {c} site(s)")

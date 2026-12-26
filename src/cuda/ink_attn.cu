@@ -96,6 +96,9 @@ __global__ void ink_score_k(const float* q, const void* kcache, const void* vcac
 
     float m = -INFINITY, s = 0.0f, num[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const float* qh = q + size_t(t) * n_head * kHD + size_t(h) * kHD;
+    float qv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) qv[j] = qh[lane * 4 + j];
     // One position per iteration: its dot is split over the lanes and summed in the fixed shuffle tree (the
     // lanes all work the same position, so the reduction is well defined), and each lane keeps its own 4 dims
     // of the numerator. The online-softmax state (m, s) is warp-uniform by construction.
@@ -112,19 +115,18 @@ __global__ void ink_score_k(const float* q, const void* kcache, const void* vcac
         kv4<Q8>(vcache, vscale, size_t(crow), n_head_kv, kv, lane, vv);
         float qk = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int d = lane * 4 + j;
-            qk += qh[d] * kk[j];
-        }
+        for (int j = 0; j < 4; ++j) qk += qv[j] * kk[j];
         qk = warp_sum_d(qk);
         const float l = scale * qk + tb;
         const float m2 = fmaxf(m, l);
-        const float e = __expf(m - m2);
-        const float el = __expf(l - m2);
-        s = s * e + el;
+        if (m2 != -INFINITY) {
+            const float e = __expf(m - m2);
+            const float el = __expf(l - m2);
+            s = s * e + el;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) num[j] = num[j] * e + el * vv[j];
-        m = m2;
+            for (int j = 0; j < 4; ++j) num[j] = num[j] * e + el * vv[j];
+            m = m2;
+        }
         tb = tb_next;
         if (++crow == ring) crow = 0;
     }
@@ -349,11 +351,11 @@ bool attention_rows(const float* q, const __half* kcache, const __half* vcache, 
     return cudaGetLastError() == cudaSuccess;
 }
 
-size_t attention_scratch_floats(int max_ctx, int max_rows, int n_head, int hd) {
+size_t attention_scratch_floats(int max_ctx, int max_rows, int n_head, int hd, int window) {
     (void)hd;
-    // full attention's chunks, or a window's of kChunkW (up to 4,096 positions of window)
+    const size_t w = window > 0 ? size_t(window) : 4096u;
     const size_t n_chunks = std::max((size_t(max_ctx) + kChunk - 1) / kChunk,
-                                     std::min((size_t(max_ctx) + kChunkW - 1) / kChunkW, size_t(4096 / kChunkW + 1)));
+                                     std::min((size_t(max_ctx) + kChunkW - 1) / kChunkW, w / kChunkW + 1));
     return size_t(max_rows) * n_chunks * size_t(n_head) * (2 + kHD);
 }
 
@@ -361,7 +363,9 @@ bool attention(const float* q, const __half* kcache, const __half* vcache, const
                float* scratch, const int* pos0, int T, int max_ctx, int ring, int n_head, int n_head_kv,
                int hd, float scale, int extent, int window, cudaStream_t s, size_t table_stride, const float* kscale,
                const float* vscale) {
-    if (hd != kHD || n_head % n_head_kv != 0 || n_head / n_head_kv > kGMax || T < 1 || T > kMaxRows) return false;
+    if (hd != kHD || max_ctx <= 0 || n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv != 0 ||
+        n_head / n_head_kv > kGMax || T < 1 || T > kMaxRows)
+        return false;
     // A ring must hold the window plus the rows stored ahead of the earliest query row.
     if (ring < 0 || (ring > 0 && (window <= 0 || ring < window + T - 1))) return false;
     const int n_chunks = grid_chunks(max_ctx, window);

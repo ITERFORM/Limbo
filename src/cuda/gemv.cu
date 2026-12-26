@@ -9,6 +9,7 @@
 //   Q8_0    8 blocks of 34 B per super-block (lane = block*4 + quarter)
 //   Q2_K, Q3_K, Q6_K, IQ2_S, IQ3_S, IQ4_XS   one 84/110/210/82/110/136 B block
 //   F32, BF16                                 1024 / 512 B of plain values
+#include "limbo/cuda/arch_caps.hpp"
 #include "limbo/cuda/gemv.hpp"
 #include "limbo/cuda/gemm.hpp"
 
@@ -1034,16 +1035,17 @@ bool dispatch_cols(int C, const uint8_t* W, uint64_t rb, const float* x, int xs,
 
 bool g_tables_ready = false;
 
-// LIMBO_GEMV_STAGED=0 turns the staged kernel off (the direct kernel runs instead), 1 forces it on. Unset takes the default:
-// on only for sm_80 and up, where the copy is real cp.async. Below sm_80 "staged" is a synchronous 4-byte load with nothing
-// in flight during the decode and is not known to beat the direct kernel there (Limbo's floor is sm_61), so pre-Ampere cards
-// take the direct path unless asked otherwise -- device 0 is the one asked: cuda:: runs on a single GPU.
-bool g_staged = [] {
+// LIMBO_GEMV_STAGED=0 turns the staged kernel off (the direct kernel runs instead), 1 forces it on.
+// Lazy init avoids CUDA API calls during C++ static initialization and respects the active device.
+static int g_staged_override = [] {
     const char* v = std::getenv("LIMBO_GEMV_STAGED");
-    if (v && *v) return std::atoi(v) != 0;
-    int major = 0;
-    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && major >= 8;
+    if (v && *v) return std::atoi(v) != 0 ? 1 : 0;
+    return -1;
 }();
+static bool staged_enabled() {
+    if (g_staged_override >= 0) return g_staged_override != 0;
+    return DeviceCaps::current().has_cp_async();
+}
 bool g_rows2 = true;
 bool g_xs = true;
 // 4 rows a warp (x loads shared by more rows) from g_r4_cols columns on, for matrices of g_r4_rows rows or more
@@ -1065,7 +1067,7 @@ bool launch_gemv(const GemvArgs& a, int n_slots, int n_z, cudaStream_t s, bool a
         // any super-block count and the grouped expert form too: a row that starts mid-word is copied from the word below
         // (G * SB is a multiple of 4, so only the row start can be misaligned, and super-blocks are an even size)
         // (the staged kernel reads x as float4 too, so an unaligned x goes to the scalar direct kernel below)
-        if (ax && g_staged && !a.x2 && a.n_sb > 0 && (a.ids || n_slots == 1)) {
+        if (ax && staged_enabled() && !a.x2 && a.n_sb > 0 && (a.ids || n_slots == 1)) {
             if (g_rows2) {
                 const dim3 grid(static_cast<unsigned>((a.n_out + 15) / 16), static_cast<unsigned>(n_slots),
                                 static_cast<unsigned>(n_z));
@@ -1241,7 +1243,7 @@ bool init_tables(std::string* err) {
 
 bool gemv_supported(uint32_t type) { return sb_bytes(type) != 0; }
 
-void gemv_set_staged(bool on) { g_staged = on; }
+void gemv_set_staged(bool on) { g_staged_override = on ? 1 : 0; }
 void gemv_set_rows2(bool on) { g_rows2 = on; }
 void gemv_set_xs(bool on) { g_xs = on; }
 
@@ -1374,7 +1376,7 @@ bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float
     const uint8_t* w = static_cast<const uint8_t*>(W);
     const uint64_t rb = row_bytes_of(type, n_in);
     const int nsb = n_in / 256;
-    if (C >= 2 && g_staged && n_tail == 0 && nsb % 2 == 0 && x_stride % 4 == 0) {
+    if (C >= 2 && staged_enabled() && n_tail == 0 && nsb % 2 == 0 && x_stride % 4 == 0) {
         GemvArgs a{};
         a.W = w;
         a.row_bytes = rb;
@@ -1462,7 +1464,8 @@ bool gemv_experts(uint32_t type, const void* W, uint64_t expert_bytes, const int
     a.acc = false;
     a.x_group = x_group;
     // The row's partial super-block is summed inside the product (GemvArgs::n_tail), never a second launch.
-    return dispatch(type, a, n_sel, s, 1, x_aligned(x));
+    const bool ax = x_aligned(x) && (n_sel <= x_group || (x_stride & 3) == 0);
+    return dispatch(type, a, n_sel, s, 1, ax);
 }
 
 bool embed_row(uint32_t type, const void* W, const int32_t* token, float* out, int n_in, cudaStream_t s) {

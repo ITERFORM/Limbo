@@ -10,6 +10,7 @@ namespace limbo {
 ExpertLRUCache::~ExpertLRUCache() = default;
 
 bool ExpertLRUCache::init_layer(int layer_id, const ExpertCacheConfig& config) {
+    if (config.max_experts <= 0 || config.max_slots <= 0) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     
     ExpertLayerCache cache;
@@ -48,9 +49,9 @@ RemapResult ExpertLRUCache::remap(int layer_id, const std::vector<int>& experts)
     ExpertLayerCache& cache = it->second;
     result.out_idx.resize(experts.size(), -1);
     
-    // First pass: identify hits and misses
-    std::vector<int> hits;
-    std::vector<std::pair<int, size_t>> misses;  // (expert_id, index_in_experts_vector)
+    // First pass: identify hits and deduplicated misses
+    std::unordered_map<int, std::vector<size_t>> miss_positions;
+    std::vector<int> unique_misses;
     
     for (size_t i = 0; i < experts.size(); ++i) {
         int expert_id = experts[i];
@@ -59,54 +60,68 @@ RemapResult ExpertLRUCache::remap(int layer_id, const std::vector<int>& experts)
         }
         
         if (cache.expert_slot[expert_id] >= 0) {
-            // Hit: expert is already resident
-            hits.push_back(expert_id);
-            result.out_idx[i] = cache.expert_slot[expert_id];
+            // Hit: expert is already resident; refresh LRU stamp
+            int slot = cache.expert_slot[expert_id];
+            cache.lru_stamp[slot] = ++cache.clock;
+            result.out_idx[i] = slot;
             ++cache.stats.hits;
         } else {
-            // Miss: expert is not resident
-            misses.push_back(std::make_pair(expert_id, i));
+            // Miss: deduplicate repeated IDs so one slot serves all occurrences
+            auto mit = miss_positions.find(expert_id);
+            if (mit == miss_positions.end()) unique_misses.push_back(expert_id);
+            miss_positions[expert_id].push_back(i);
             ++cache.stats.misses;
         }
     }
     
-    // Second pass: handle misses
-    // Find free slots
+    // Second pass: assign misses to free slots, then evict unpinned LRU victims when full
     std::vector<int> free_slots;
     for (int s = 0; s < cache.config.max_slots; ++s) {
-        if (cache.slot_expert[s] < 0) {
-            free_slots.push_back(s);
-        }
+        if (cache.slot_expert[s] < 0) free_slots.push_back(s);
+    }
+    size_t free_idx = 0;
+    std::vector<bool> touched(cache.config.max_slots, false);
+    for (int s = 0; s < cache.config.max_slots; ++s) {
+        int e = cache.slot_expert[s];
+        if (e >= 0 && cache.pinned[e]) touched[s] = true;
+    }
+    for (size_t i = 0; i < experts.size(); ++i) {
+        if (result.out_idx[i] >= 0) touched[result.out_idx[i]] = true;
     }
     
-    // Try to fit misses into free slots
-    int misses_to_fit = std::min((int)misses.size(), (int)free_slots.size());
-    
-    for (int i = 0; i < misses_to_fit; ++i) {
-        int expert_id = misses[i].first;
-        int slot = free_slots[i];
-        
-        // Evict any expert currently in this slot
+    for (int expert_id : unique_misses) {
+        int slot = -1;
+        if (free_idx < free_slots.size()) {
+            slot = free_slots[free_idx++];
+        } else {
+            uint64_t best_stamp = UINT64_MAX;
+            for (int s = 0; s < cache.config.max_slots; ++s) {
+                if (touched[s]) continue;
+                int old_e = cache.slot_expert[s];
+                if (old_e >= 0 && cache.pinned[old_e]) continue;
+                if (cache.lru_stamp[s] < best_stamp) {
+                    best_stamp = cache.lru_stamp[s];
+                    slot = s;
+                }
+            }
+        }
+        if (slot < 0) {
+            result.dropped.push_back(expert_id);
+            ++cache.stats.dropped;
+            continue;
+        }
         int old_expert = cache.slot_expert[slot];
         if (old_expert >= 0) {
             cache.expert_slot[old_expert] = -1;
+            result.evicted_experts.push_back(old_expert);
             ++cache.stats.evictions;
         }
-        
-        // Assign expert to slot
         cache.expert_slot[expert_id] = slot;
         cache.slot_expert[slot] = expert_id;
         cache.lru_stamp[slot] = ++cache.clock;
-        
-        result.out_idx[misses[i].second] = slot;
+        touched[slot] = true;
+        for (size_t idx : miss_positions[expert_id]) result.out_idx[idx] = slot;
         result.miss_experts.push_back(expert_id);
-    }
-    
-    // Handle remaining misses (no free slots)
-    // In a real implementation, these would go to scratch slots or be dropped
-    for (size_t i = misses_to_fit; i < misses.size(); ++i) {
-        result.dropped.push_back(misses[i].first);
-        ++cache.stats.dropped;
     }
     
     result.stats = cache.stats;

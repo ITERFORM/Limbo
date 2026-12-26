@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "gemm_frag.cuh"
+#include "limbo/cuda/arch_caps.hpp"
 
 namespace limbo::cuda {
 
@@ -329,16 +330,8 @@ __global__ void __launch_bounds__(256, 1) dense_kernel(const Args a) {
 template <uint32_t TY, int NT, int BM, int MODE>
 bool launch_dense(const Args& a, int T, int n_out, cudaStream_t s) {
     constexpr size_t smem = dn_smem<TY, NT, BM>();
-    static int configured = 0;
-    if (configured < 0) return false;
-    if (configured == 0) {
-        if (cudaFuncSetAttribute(dense_kernel<TY, NT, BM, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) != cudaSuccess) {
-            cudaGetLastError();
-            configured = -1;
-            return false;
-        }
-        configured = 1;
-    }
+    static KernelSmemCache cfg;
+    if (!cfg.ensure(dense_kernel<TY, NT, BM, MODE>, smem)) return false;
     const unsigned grid = static_cast<unsigned>(((n_out + 127) / 128) * ((T + BM - 1) / BM));
     dense_kernel<TY, NT, BM, MODE><<<grid, 256, smem, s>>>(a);
     return cudaGetLastError() == cudaSuccess;

@@ -420,7 +420,7 @@ bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
             } else if (I.kv.fmt == KvFormat::Q8) {
                 dec::attn_prep_q8(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)],
                                   I.kv.vs[size_t(l)], at, n, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt,
-                                  nullptr, 0, 0, nullptr, nullptr, nullptr, nullptr, rpos);
+                                  nullptr, 0, rpos);
                 ok &= dec::attention_tree_q8(qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)], I.kv.vs[size_t(l)], qfull,
                                              attn, rw.attn_scr, rpos, mask, n, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
             } else if (I.kv.fmt == KvFormat::Limbus) {
@@ -926,8 +926,8 @@ bool Gpu::mtp_load(const model::Model& m) {
     }
     if (cudaMallocHost(reinterpret_cast<void**>(&M.pin), sizeof(int32_t) * 16 * Impl::kRing) != cudaSuccess) return false;
     cudaMemset(M.hout, 0, T * E * sizeof(float));
-    M.ready = true;
     if (!I.mtp_pool_ensure()) return false;
+    M.ready = true;
     return true;
 }
 
@@ -1129,7 +1129,7 @@ bool Gpu::mtp_argmax(int32_t* out, int T) {
 bool Gpu::Impl::step_tree(const TreeSpec& ts, bool write_back) {
     Impl& I = *this;
     const int T = ts.num_nodes;
-    if (T < 1 || T > kMaxTreeNodes || !I.ensure_rows()) return false;
+    if (T < 1 || T > kMaxTreeNodes || T > std::min(I.row_cap, dec::kMaxRows) || !I.ensure_rows()) return false;
     // The window must fit the KV cache and the rows workspace, exactly like step_rows.
     int pos_hi = 0;
     for (int t = 0; t < T; ++t) pos_hi = std::max(pos_hi, ts.pos[t] + 1);
@@ -1255,12 +1255,20 @@ bool Gpu::Impl::ensure_seal_staging() {
     kstage.assign(L.size(), nullptr);
     vstage.assign(L.size(), nullptr);
     seal_w.assign(kMaxSlots, kSealSinkTokens);
+    auto fail_clear = [&]() {
+        kstage.clear();
+        vstage.clear();
+        lek.clear();
+        lev.clear();
+        (void)cudaGetLastError();
+        return false;
+    };
     const size_t ring_floats = size_t(cuda::kSealStagePositions) * size_t(c.n_head_kv) * size_t(c.hd);
     for (size_t l = 0; l < L.size(); ++l) {
         if (!L[l].full) continue;  // only full-attention layers have sealed planes
         kstage[l] = dalloc<float>(ring_floats);
         vstage[l] = dalloc<float>(ring_floats);
-        if (!kstage[l] || !vstage[l]) return false;
+        if (!kstage[l] || !vstage[l]) return fail_clear();
     }
     // The live slot's Limbus edge planes (LSP-08b): the sink [0, kSealSinkTokens) and the moving ring as
     // exact BF16 (K rows + transposed V), the F16 layout, one per full-attention layer. Allocated once
@@ -1275,16 +1283,16 @@ bool Gpu::Impl::ensure_seal_staging() {
             if (!L[l].full) continue;
             lek[l] = dalloc<__half>(sk_e);
             lev[l] = dalloc<__half>(sv_e);
-            if (!lek[l] || !lev[l]) return false;
+            if (!lek[l] || !lev[l]) return fail_clear();
         }
     }
     if (!d_seal_w) {
-        if (cudaMalloc(&d_seal_w, sizeof(int32_t)) != cudaSuccess) return false;
-        if (cudaMallocHost(reinterpret_cast<void**>(&seal_w_pin), sizeof(int32_t)) != cudaSuccess) return false;
+        if (cudaMalloc(&d_seal_w, sizeof(int32_t)) != cudaSuccess) return fail_clear();
+        if (cudaMallocHost(reinterpret_cast<void**>(&seal_w_pin), sizeof(int32_t)) != cudaSuccess) return fail_clear();
     }
     if (!d_pf_pos0) {
-        if (cudaMalloc(&d_pf_pos0, sizeof(int32_t)) != cudaSuccess) return false;
-        if (cudaMallocHost(reinterpret_cast<void**>(&pf_pos0_pin), sizeof(int32_t)) != cudaSuccess) return false;
+        if (cudaMalloc(&d_pf_pos0, sizeof(int32_t)) != cudaSuccess) return fail_clear();
+        if (cudaMallocHost(reinterpret_cast<void**>(&pf_pos0_pin), sizeof(int32_t)) != cudaSuccess) return fail_clear();
     }
     return true;
 }

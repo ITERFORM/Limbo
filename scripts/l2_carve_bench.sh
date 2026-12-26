@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 # Copyright (c) 2026 ITERFORM.
 # SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
@@ -95,11 +94,7 @@ ENGINE_PID=
 ENGINE_PGID=
 ACTIVE_LOG=
 
-cleanup() {
-    local rc=$?
-
-    trap - EXIT INT TERM
-
+stop_engine() {
     if [[ -n "${ENGINE_PID:-}" ]] && kill -0 "$ENGINE_PID" 2>/dev/null; then
         echo "Stopping engine PID $ENGINE_PID"
 
@@ -122,7 +117,12 @@ cleanup() {
 
     ENGINE_PID=
     ENGINE_PGID=
+}
 
+cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM
+    stop_engine
     return "$rc"
 }
 
@@ -196,7 +196,7 @@ for carve in "${carves[@]}"; do
 
     if (( ! up )); then
         echo "ERROR: engine failed to become healthy"
-        cleanup
+        stop_engine
         continue
     fi
 
@@ -222,7 +222,7 @@ for carve in "${carves[@]}"; do
         echo "ERROR: benchmark request failed (curl=$curl_rc)"
         echo "HTTP status: $http_code"
         tail -60 "$log"
-        cleanup
+        stop_engine
         continue
     fi
 
@@ -231,7 +231,7 @@ for carve in "${carves[@]}"; do
     if [[ "$http_code" != 200 ]]; then
         echo "ERROR: HTTP $http_code"
         cat "$response"
-        cleanup
+        stop_engine
         continue
     fi
 
@@ -241,14 +241,14 @@ for carve in "${carves[@]}"; do
     if ! kill -0 "$ENGINE_PID" 2>/dev/null; then
         echo "ERROR: engine exited after request"
         tail -60 "$log"
-        cleanup
+        stop_engine
         continue
     fi
 
     # Give asynchronous log flushing a moment.
     sleep 1
 
-    cleanup
+    stop_engine
 
     # Parse engine-owned prefill timings.
     python3 - "$log" "$carve" "$metrics" <<'PY'

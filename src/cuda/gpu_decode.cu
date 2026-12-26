@@ -278,12 +278,17 @@ bool Gpu::Impl::step_run(int32_t token, int pos, bool head) {
         // begins; the next one is captured (and then replayed, not run).
         if (I.warm[v]++ == 0) return I.launch_step(head);
         cudaGraph_t g = nullptr;
-        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            cudaGetLastError();
+            I.graphs = false;
+            return I.launch_step(head);
+        }
         const bool ok = I.launch_step(head);
         if (cudaStreamEndCapture(s, &g) != cudaSuccess || !ok || !g) {
             if (g) cudaGraphDestroy(g);
             cudaGetLastError();
-            return false;
+            I.graphs = false;
+            return I.launch_step(head);
         }
         const cudaError_t e = cudaGraphInstantiate(&I.gexec[v], g, 0);
         cudaGraphDestroy(g);

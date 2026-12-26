@@ -166,7 +166,10 @@ public:
     const std::string& cache_dir() const { return cache_dir_; }
 
     // Set maximum cache size (bytes); 0 = unlimited
-    void set_max_bytes(size_t max_bytes) { max_bytes_ = max_bytes; }
+    void set_max_bytes(size_t max_bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        max_bytes_ = max_bytes;
+    }
 
     // Get total cache size (bytes)
     size_t total_bytes() const;
@@ -189,7 +192,10 @@ public:
     bool init(const std::string& l3_cache_dir);
 
     // Set the L2 byte capacity (0 = unlimited). Enforced by L2HostCache::allocate eviction.
-    void set_l2_capacity(size_t bytes) { l2_.set_capacity(bytes); }
+    void set_l2_capacity(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        l2_.set_capacity(bytes);
+    }
 
     // Store a prefix: D2H the device KV data into a pinned L2 buffer (evicting as needed),
     // then persist the pinned copy to L3. Returns false if the D2H fails (never writes L3

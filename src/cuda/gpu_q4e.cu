@@ -48,6 +48,7 @@
 namespace limbo::cuda {
 
 namespace {
+static std::mutex& q4e_hp_mutex() { static std::mutex m; return m; }
 static std::unordered_set<void*>& q4e_hp_ptrs() { static std::unordered_set<void*> s; return s; }
 
 constexpr uint32_t F32 = static_cast<uint32_t>(Type::F32);
@@ -422,8 +423,6 @@ void touch_ahead(const uint8_t* p, uint64_t n) {
 bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::string* err) {
     Q4e& qq = q;
     if (const char* g = std::getenv("LIMBO_Q4E_GROUPED")) qq.grouped_probe = std::atoi(g) != 0;
-    // The execution mode is explicit and recorded in the run manifest; it must not change silently.
-    exec_plan.mode = execution_mode_from_env();
     const int nl = c.n_layer_main, ne = c.n_expert;
     qq.slab.assign(size_t(nl), Q4e::Slab());
     qq.ram_release.assign(size_t(nl), std::vector<int32_t>());
@@ -609,30 +608,31 @@ bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::s
         } else {
             carve(ram_budget, false);
         }
-    auto alloc_ram_slab = [&](uint64_t want, void** out_p) -> bool {
-        static const bool use_hp = []() {
-            const char* e = std::getenv("LIMBO_Q4E_HUGEPAGE");
-            return e && e[0] == 49;
-        }();
-        if (use_hp) {
-            constexpr size_t kHp = 2ull << 20;
-            const size_t n = (static_cast<size_t>(want) + kHp - 1) & ~(kHp - 1);
-            void* hp = nullptr;
-            if (::posix_memalign(&hp, kHp, n) == 0 && hp) {
-                (void)::madvise(hp, n, MADV_HUGEPAGE);
-                uint8_t* bp = static_cast<uint8_t*>(hp);
-                for (size_t off = 0; off < n; off += kHp) bp[off] = 0;
-                if (cudaHostRegister(hp, n, cudaHostRegisterDefault) == cudaSuccess) {
-                    q4e_hp_ptrs().insert(hp);
-                    *out_p = hp;
-                    return true;
+        auto alloc_ram_slab = [&](uint64_t want, void** out_p) -> bool {
+            static const bool use_hp = []() {
+                const char* e = std::getenv("LIMBO_Q4E_HUGEPAGE");
+                return e && e[0] == '1';
+            }();
+            if (use_hp) {
+                constexpr size_t kHp = 2ull << 20;
+                const size_t n = (static_cast<size_t>(want) + kHp - 1) & ~(kHp - 1);
+                void* hp = nullptr;
+                if (::posix_memalign(&hp, kHp, n) == 0 && hp) {
+                    (void)::madvise(hp, n, MADV_HUGEPAGE);
+                    uint8_t* bp = static_cast<uint8_t*>(hp);
+                    for (size_t off = 0; off < n; off += kHp) bp[off] = 0;
+                    if (cudaHostRegister(hp, n, cudaHostRegisterDefault) == cudaSuccess) {
+                        std::lock_guard<std::mutex> lk(q4e_hp_mutex());
+                        q4e_hp_ptrs().insert(hp);
+                        *out_p = hp;
+                        return true;
+                    }
+                    (void)cudaGetLastError();
+                    std::free(hp);
                 }
-                (void)cudaGetLastError();
-                std::free(hp);
             }
-        }
-        return cudaHostAlloc(out_p, static_cast<size_t>(want), cudaHostAllocDefault) == cudaSuccess;
-    };
+            return cudaHostAlloc(out_p, static_cast<size_t>(want), cudaHostAllocDefault) == cudaSuccess;
+        };
         uint64_t off = 0;
         for (int l = 0; l < nl; ++l) {
             Q4e::Slab& s = qq.slab[size_t(l)];
@@ -1064,13 +1064,26 @@ void Gpu::Impl::q4e_pr_drain() {
 
 void Gpu::Impl::q4e_cache_close() {
     Q4e& qq = q;
-    // The run's execution plan (mode + placement decisions), recorded for audit/reproduction.
-    std::fprintf(stderr, "q4e execution plan: %s\n", exec_plan.describe().c_str());
+    qpf.ple_job.join();
     qq.l2_pol.clear();   // the access-policy window goes with the stream that carried it (still alive here; ~Impl destroys it after)
     qq.profile_save();
     qq.ple_ahead.join();
     qq.fill_stop.store(true, std::memory_order_release);
     if (qq.filler.joinable()) qq.filler.join();
+    if (stream) (void)cudaStreamSynchronize(stream);
+    if (qq.dma_stream) {
+        (void)cudaStreamSynchronize(qq.dma_stream);
+        (void)cudaStreamDestroy(qq.dma_stream);
+        qq.dma_stream = nullptr;
+    }
+    if (qq.dma_ev) { (void)cudaEventDestroy(qq.dma_ev); qq.dma_ev = nullptr; }
+    if (qq.pf_stream) {
+        (void)cudaStreamSynchronize(qq.pf_stream);
+        (void)cudaStreamDestroy(qq.pf_stream);
+        qq.pf_stream = nullptr;
+    }
+    for (cudaEvent_t& ev : qq.pf_ev)
+        if (ev) { (void)cudaEventDestroy(ev); ev = nullptr; }
     if (qq.cstream) (void)cudaStreamSynchronize(qq.cstream);
     for (cudaEvent_t ev : qq.pr_ev)
         if (ev) (void)cudaEventDestroy(ev);
@@ -1084,9 +1097,16 @@ void Gpu::Impl::q4e_cache_close() {
     }
     for (Q4e::Slab& s : qq.slab)
         if (s.ram) {
-            auto it = q4e_hp_ptrs().find(s.ram);
-            if (it != q4e_hp_ptrs().end()) {
-                q4e_hp_ptrs().erase(it);
+            bool is_hp = false;
+            {
+                std::lock_guard<std::mutex> lk(q4e_hp_mutex());
+                auto it = q4e_hp_ptrs().find(s.ram);
+                if (it != q4e_hp_ptrs().end()) {
+                    q4e_hp_ptrs().erase(it);
+                    is_hp = true;
+                }
+            }
+            if (is_hp) {
                 (void)cudaHostUnregister(s.ram);
                 std::free(s.ram);
             } else {
@@ -1094,6 +1114,12 @@ void Gpu::Impl::q4e_cache_close() {
             }
             s.ram = nullptr;
         }
+    if (qq.dma_ids_h) { (void)cudaFreeHost(qq.dma_ids_h); qq.dma_ids_h = nullptr; }
+    for (auto*& p : qpf.emb_h) if (p) { (void)cudaFreeHost(p); p = nullptr; }
+    for (auto*& p : qpf.eptr_h) if (p) { (void)cudaFreeHost(p); p = nullptr; }
+    if (qpf.cnt_h) { (void)cudaFreeHost(qpf.cnt_h); qpf.cnt_h = nullptr; }
+    for (cudaEvent_t& ev : qpf.staged) if (ev) { (void)cudaEventDestroy(ev); ev = nullptr; }
+    for (cudaEvent_t& ev : qpf.done) if (ev) { (void)cudaEventDestroy(ev); ev = nullptr; }
     for (Q4e::Shard& sh : qq.shards)
         if (sh.fd >= 0) {
             ::close(sh.fd);
@@ -1143,9 +1169,7 @@ void Gpu::Impl::q4e_fill_loop() {
 }
 
 void Gpu::Impl::q4e_cache_decay() {
-    static const float dec = std::getenv("LIMBO_Q4E_DECAY") ? std::clamp(float(std::atof(std::getenv("LIMBO_Q4E_DECAY"))), 0.5f, 0.9999f) : 0.0f;
-    const float k = dec > 0.0f ? dec : q.decay;
-    for (float& h : q.eheat) h *= k;
+    for (float& h : q.eheat) h *= q.decay;
     // promotions a token (one in flight a layer): each is ~2 blobs over the bus, off the step's stream
     static const int per_token = std::getenv("LIMBO_Q4E_PROMOTE") ? std::max(0, std::atoi(std::getenv("LIMBO_Q4E_PROMOTE"))) : 48;
     q.pr_budget = per_token;
@@ -1321,18 +1345,11 @@ void Gpu::Impl::q4e_cache_admit(int l, const int32_t* sel, const int32_t* dslot,
             int vs = s.used < s.n_slots ? s.used++ : coldest_slot();
             int32_t v = vs >= 0 ? s.expert_of[size_t(vs)] : -1;
             (void)rt;
-            static const float hyst = std::getenv("LIMBO_Q4E_HYST") ? std::max(0.0f, float(std::atof(std::getenv("LIMBO_Q4E_HYST")))) : 0.5f;
-            if (v >= 0 && !(heat[static_cast<uint32_t>(e)] > heat[static_cast<uint32_t>(v)] + hyst)) vs = -1;
+            if (v >= 0 && !(heat[static_cast<uint32_t>(e)] > heat[static_cast<uint32_t>(v)] + 0.5f)) vs = -1;
             if (vs >= 0 && q4e_swap(l, e, vs, false)) {
                 (void)cudaEventRecord(qq.pr_ev[size_t(l)], qq.cstream);
                 --qq.pr_budget;
                 ++qq.promotions;
-                ++exec_plan.admissions;
-                exec_plan.record(uint32_t(l), e, PlacementAction::Admit);
-                if (v >= 0) {
-                    ++exec_plan.evictions;
-                    exec_plan.record(uint32_t(l), v, PlacementAction::Evict);
-                }
             }
         }
     }
@@ -1589,17 +1606,8 @@ void Gpu::Impl::q4e_prefetch(int l1) {
     const uint32_t want = qq.seq;
     const uint32_t* f = qq.flag_h + Q4e::kPred + l1;
     const auto t0 = std::chrono::steady_clock::now();
-    // Adaptive races the 300 us prediction window for throughput; deterministic waits a fixed,
-    // generous budget so the placement decision does not depend on whether the device finished in
-    // time. The prediction kernel raises its flag deterministically right behind the bell.
-    const bool det = exec_plan.mode == ExecutionMode::Deterministic;
-    const uint64_t budget_us = det ? kDeterministicPredictBudgetUs : 300;
     while (__atomic_load_n(f, __ATOMIC_ACQUIRE) != want)
-        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(budget_us)) return;
-    if (det)
-        ++exec_plan.prefetch_deterministic;
-    else
-        ++exec_plan.prefetch_adaptive;
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(300)) return;
     Q4e::Slab& sb = qq.slab[size_t(l1)];
     if (!sb.ram || !sb.slot_of) return;
     const int set = l1 & 1;
@@ -2320,6 +2328,8 @@ bool Gpu::Impl::ensure_q4e_rows() {
 }
 
 // gemv over T rows.
+void frag_aq_scope(cudaStream_t s, bool on);
+
 static bool q4e_gemv_rows(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride,
                           int n_out, int n_in, int T, cudaStream_t s) {
     return limbo::cuda::gemv_many(type, W, x, x_stride, y, y_stride, n_out, n_in, T, false, s);
@@ -2423,13 +2433,15 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
     // percentage that counted nothing (q4e_moe_rows did not add to cache_hits).
     Q4eClock& ck = Q4eClock::get();
     const auto t_wall = std::chrono::steady_clock::now();
-    uint64_t r0 = 0, f0 = 0;
+    uint64_t h0 = 0, l0 = 0, r0 = 0, f0 = 0;
     if (ck.on) {
         ck.begin_token();
         rusage ru{};
         getrusage(RUSAGE_SELF, &ru);
         ck.maj = ru.ru_majflt;
         ck.minf = ru.ru_minflt;
+        h0 = qq.cache_hits;
+        l0 = qq.cache_lookups;
         r0 = qq.miss_ram;
         f0 = qq.miss_file;
     }
@@ -2556,7 +2568,7 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
         std::snprintf(what, sizeof what, "w%d", T);
         ck.end_token(cc.n_layer_main,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wall).count(), what,
-                     pos0, qq.cache_hits, qq.cache_lookups, qq.miss_ram - r0, qq.miss_file - f0);
+                     pos0, qq.cache_hits - h0, qq.cache_lookups - l0, qq.miss_ram - r0, qq.miss_file - f0);
     }
     if (write_back) I.df_ingest(0, 0, T, pos0);  // a window that is not written back is ingested by commit(n), for the rows it keeps
     return cudaGetLastError() == cudaSuccess;
@@ -2987,8 +2999,7 @@ void Gpu::Impl::q4e_prep(int l, const float* qfull, const float* kbuf, const flo
     const size_t L = size_t(l);
     if (kv.fmt == KvFormat::Q8)
         dec::attn_prep_q8(qfull, kbuf, vsrc, qn, kn, qbuf, kv.kq[L], kv.ks[L], kv.vq[L], kv.vs[L], pos_dev, T, cc.eps, cc.rope_base,
-                          cc.rope_dim, cc.n_head, cc.n_head_kv, cc.hd, stream, pt(), rope3, rope_shift_,
-                          kv.resident_pages, kv.hkq[L], kv.hks[L], kv.hvq[L], kv.hvs[L]);
+                          cc.rope_dim, cc.n_head, cc.n_head_kv, cc.hd, stream, pt(), rope3, rope_shift_);
     else
         dec::attn_prep(qfull, kbuf, vsrc, qn, kn, qbuf, kc[L], vc[L], pos_dev, T, 0, cc.eps, cc.rope_base, cc.rope_dim, cc.n_head,
                        cc.n_head_kv, cc.hd, stream, pt(), rope3, rope_shift_);
@@ -3000,7 +3011,7 @@ bool Gpu::Impl::q4e_attend(int l, const float* qbuf, const float* qfull, float* 
     const float scale = static_cast<float>(1.0 / std::sqrt(double(cc.hd)));
     if (kv.fmt == KvFormat::Q8)
         return dec::attention_q8(qbuf, kv.kq[L], kv.ks[L], kv.vq[L], kv.vs[L], qfull, attn, scr, pos_dev, T, n_ctx, cc.n_head,
-                                 cc.n_head_kv, cc.hd, scale, stream, pt(), kv.resident_pages, kv.hkq[L], kv.hks[L], kv.hvq[L], kv.hvs[L]);
+                                 cc.n_head_kv, cc.hd, scale, stream, pt());
     return dec::attention(qbuf, kc[L], vc[L], qfull, attn, scr, pos_dev, T, n_ctx, 0, cc.n_head, cc.n_head_kv, cc.hd, scale, stream,
                           pt());
 }
@@ -3031,9 +3042,7 @@ bool Gpu::Impl::q4e_qsa(int l, const float* mixed, int x_stride, int T, int pos0
     const bool q8 = kv.fmt == KvFormat::Q8;
     if (!qsa::attention_rows(qbuf, q8 ? nullptr : kc[size_t(l)], q8 ? nullptr : vc[size_t(l)], qfull, attn, qsa.scr, qsa.sel, pos_dev,
                              pt(), 0, T, kp, n_top, cc.n_head, cc.n_head_kv, scale, s, q8 ? kv.kq[size_t(l)] : nullptr,
-                             q8 ? kv.ks[size_t(l)] : nullptr, q8 ? kv.vq[size_t(l)] : nullptr, q8 ? kv.vs[size_t(l)] : nullptr,
-                             q8 ? kv.resident_pages : 0, q8 ? kv.hkq[size_t(l)] : nullptr, q8 ? kv.hks[size_t(l)] : nullptr,
-                             q8 ? kv.hvq[size_t(l)] : nullptr, q8 ? kv.hvs[size_t(l)] : nullptr))
+                             q8 ? kv.ks[size_t(l)] : nullptr, q8 ? kv.vq[size_t(l)] : nullptr, q8 ? kv.vs[size_t(l)] : nullptr))
         return false;
     *sparse = true;
     return true;

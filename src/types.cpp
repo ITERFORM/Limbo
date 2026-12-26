@@ -40,7 +40,9 @@ const TypeInfo* type_info(uint32_t id) {
 uint64_t type_bytes(uint32_t id, uint64_t n) {
     const TypeInfo* t = type_info(id);
     if (!t || n % t->block_elems != 0) return 0;
-    return n / t->block_elems * t->block_bytes;
+    const uint64_t blocks = n / t->block_elems;
+    if (blocks > UINT64_MAX / t->block_bytes) return 0;
+    return blocks * t->block_bytes;
 }
 
 }  // namespace limbo

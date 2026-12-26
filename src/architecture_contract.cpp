@@ -9,16 +9,12 @@ namespace limbo {
 ArchitectureContractManager::~ArchitectureContractManager() = default;
 
 bool ArchitectureContractManager::load_from_table(const std::vector<LayerDescriptor>& layers) {
+    ArchitectureContract next;
+    next.layers = layers;
+    next.num_layers = static_cast<int>(layers.size());
+    if (!next.is_valid()) return false;
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    contract_.layers = layers;
-    contract_.num_layers = layers.size();
-    
-    // Validate the contract
-    if (!contract_.is_valid()) {
-        return false;
-    }
-    
+    contract_ = std::move(next);
     loaded_ = true;
     return true;
 }
@@ -80,27 +76,27 @@ AttentionKind ArchitectureContractManager::get_attention_kind(int layer_id) cons
 
 bool CanonicalArchitecture::derive(const CanonicalInput& in, CanonicalArchitecture* out, std::string* err) {
     if (out == nullptr) {
-        *err = "null output";
+        if (err) *err = "null output";
         return false;
     }
     if (in.n_layer <= 0) {
-        *err = "n_layer <= 0";
+        if (err) *err = "n_layer <= 0";
         return false;
     }
     if (!in.swa_pattern.empty() && int(in.swa_pattern.size()) != in.n_layer) {
-        *err = "swa_pattern has " + std::to_string(in.swa_pattern.size()) + " entries, expected " +
+        if (err) *err = "swa_pattern has " + std::to_string(in.swa_pattern.size()) + " entries, expected " +
                std::to_string(in.n_layer);
         return false;
     }
     if (!in.linear.empty() && int(in.linear.size()) != in.n_layer) {
-        *err = "linear mask has " + std::to_string(in.linear.size()) + " entries, expected " +
+        if (err) *err = "linear mask has " + std::to_string(in.linear.size()) + " entries, expected " +
                std::to_string(in.n_layer);
         return false;
     }
     const bool any_swa =
-        std::find(in.swa_pattern.begin(), in.swa_pattern.end(), uint8_t(1)) != in.swa_pattern.end();
+        std::any_of(in.swa_pattern.begin(), in.swa_pattern.end(), [](uint8_t v) { return v != 0; });
     if (any_swa && in.sliding_window <= 0) {
-        *err = "file declares sliding layers but no sliding window";
+        if (err) *err = "file declares sliding layers but no sliding window";
         return false;
     }
 
@@ -111,7 +107,7 @@ bool CanonicalArchitecture::derive(const CanonicalInput& in, CanonicalArchitectu
         const bool lin = !in.linear.empty() && in.linear[size_t(l)] != 0;
         const bool swa = !in.swa_pattern.empty() && in.swa_pattern[size_t(l)] != 0;
         if (lin && swa) {
-            *err = "layer " + std::to_string(l) + " is declared both linear and sliding";
+            if (err) *err = "layer " + std::to_string(l) + " is declared both linear and sliding";
             return false;
         }
         LayerKind k = LayerKind::Full;

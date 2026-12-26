@@ -556,12 +556,14 @@ void test_f32(const std::vector<std::unique_ptr<limbo::gguf::File>>& files) {
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        return limbo::test::cuda_skip("cuda_gemm_test", "no CUDA device");
+        std::printf("SKIP cuda_gemm_test: no CUDA device\n");
+        return 0;
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < (1ull << 30)) {
-        return limbo::test::cuda_skip("cuda_gemm_test", "insufficient VRAM");
+        std::printf("SKIP cuda_gemm_test: %.0f MB free of %.0f MB, need 1 GB\n", double(free_b) / 1e6, double(total_b) / 1e6);
+        return 0;
     }
     const char* env = std::getenv("LIMBO_TEST_GGUF");
     const std::string path = env && *env ? env : limbo::home_path(kRung1);
@@ -569,7 +571,8 @@ int main() {
     std::string err;
     auto f = limbo::gguf::File::open(path, &err);
     if (!f) {
-        return limbo::test::cuda_skip("cuda_gemm_test", "model file cannot be opened");
+        std::printf("SKIP cuda_gemm_test: cannot open %s: %s\n", path.c_str(), err.c_str());
+        return 0;
     }
     files.push_back(std::move(f));
 

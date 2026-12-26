@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "gemm_frag.cuh"
+#include "limbo/cuda/arch_caps.hpp"
 
 namespace limbo::cuda {
 
@@ -301,17 +302,8 @@ __global__ void __launch_bounds__(256 / MT) moe_kernel(const Args a) {
 template <uint32_t TY, int NT, int BM, int MODE, int NBUF, int MT>
 bool launch_moe(const Args& a, dim3 grid, cudaStream_t s) {
     constexpr size_t smem = moe_smem_bytes<TY, NT, BM, MODE, NBUF>();
-    static int configured = 0;
-    if (configured < 0) return false;
-    if (configured == 0) {
-        if (cudaFuncSetAttribute(moe_kernel<TY, NT, BM, MODE, NBUF, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem)) != cudaSuccess) {
-            cudaGetLastError();
-            configured = -1;
-            return false;
-        }
-        configured = 1;
-    }
+    static KernelSmemCache cfg;
+    if (!cfg.ensure(moe_kernel<TY, NT, BM, MODE, NBUF, MT>, smem)) return false;
     moe_kernel<TY, NT, BM, MODE, NBUF, MT><<<grid, 256 / MT, smem, s>>>(a);
     return cudaGetLastError() == cudaSuccess;
 }

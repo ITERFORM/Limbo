@@ -36,7 +36,7 @@ namespace {
         if (e_ != cudaSuccess) {                                                                     \
             std::printf("FAIL %s: %s (%s:%d)\n", #call, cudaGetErrorString(e_), __FILE__, __LINE__);  \
             ++limbo::test::failures();                                                               \
-            return 1;                                                                                \
+            return;                                                                                  \
         }                                                                                            \
     } while (0)
 
@@ -92,7 +92,8 @@ void ref_attn(const std::vector<float>& q, const std::vector<float>& kv_cache, c
 int main() {
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) {
-        return limbo::test::cuda_skip("cuda_ink_attn_test", "no CUDA device");
+        std::printf("cuda_ink_attn_test: SKIP (no GPU)\n");
+        return limbo::test::finish("cuda_ink_attn");
     }
 
     uint32_t seed = 1357924680u;

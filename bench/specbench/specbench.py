@@ -105,6 +105,12 @@ PROFILE_KEYS = {
     "--wide-horizon": "wide_horizon", "--ext-gate": "ext_gate", "--ext-max": "ext_max",
     "--bypass-min": "bypass_min",
     "--draft-model": "draft_model",
+    "--prefill-planes": "prefill_planes", "--draft-vocab": "draft_vocab",
+    "--draft-k": "draft_k", "--loopcd-omega": "loopcd_omega",
+    "--loopcd-ref-iter": "loopcd_ref_iter", "--min-free-gb": "min_free_gb",
+    "--max-ctx": "max_ctx", "--checkpoint-gap": "checkpoint_gap",
+    "--max-tokens": "max_tokens", "--vision-max-tokens": "vision_max_tokens",
+    "--vision-threads": "vision_threads", "--preserve-thinking": "preserve_thinking",
 }
 
 
@@ -800,6 +806,8 @@ def run_campaign(args, outdir: Path, header: dict) -> list[dict]:
                     row["oom"] = bool(re.search(r"out of (device )?memory|cudaMalloc", log, re.I))
                     if rc == 3:
                         row["status"] = "refused"
+                    last_line = next((ln.strip() for ln in reversed(log.splitlines()) if ln.strip()), "")
+                    row["error"] = f"{row['status']} rc={rc} oom={row['oom']}: {last_line[:160]}"
                     print(f"    server did not come up (rc={rc}, oom={row['oom']}) — recorded")
                     stop_server(proc)
                     rows.append(row)
@@ -1354,8 +1362,8 @@ def main() -> int:
     if args.launch and not args.model:
         sys.exit("--launch needs --model")
     if not args.launch and not args.report_only and (args.sweep or args.sweep_file or args.sweep_limbo
-                                                     or args.full_sweep):
-        sys.exit("--sweep / --sweep-file / --sweep-limbo / --full-sweep need --launch")
+                                                     or args.full_sweep or args.quick):
+        sys.exit("--sweep / --sweep-file / --sweep-limbo / --full-sweep / --quick need --launch")
     args.emit_profile = args.emit_profile or args.install_profile
     custom = args.sweep or args.sweep_file or args.sweep_limbo
     if args.full_sweep:

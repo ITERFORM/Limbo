@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <string>
 
+#include "limbo/cuda/arch_caps.hpp"
 #include "limbo/cuda/gemm.hpp"
 #include "limbo/types.hpp"
 
@@ -644,17 +645,8 @@ __global__ void __launch_bounds__(128) mmq_kernel(const Args a) {
 template <uint32_t TY, int NT, int BM, int MODE>
 bool launch_mmq(const Args& a, dim3 grid, cudaStream_t s) {
     constexpr size_t smem = smem_bytes<TY, NT>(BM);
-    static int configured = 0;
-    if (configured < 0) return false;
-    if (configured == 0) {
-        if (cudaFuncSetAttribute(mmq_kernel<TY, NT, BM, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem)) != cudaSuccess) {
-            cudaGetLastError();
-            configured = -1;
-            return false;
-        }
-        configured = 1;
-    }
+    static KernelSmemCache cfg;
+    if (!cfg.ensure(mmq_kernel<TY, NT, BM, MODE>, smem)) return false;
     mmq_kernel<TY, NT, BM, MODE><<<grid, 128, smem, s>>>(a);
     return cudaGetLastError() == cudaSuccess;
 }

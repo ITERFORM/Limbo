@@ -130,8 +130,7 @@ __global__ void ink_clip_k(float* v, const float* scale, int row, float threshol
 
 bool conv(int sconv, const float* cur, const float* dyn, const float* w, float* out, float* hist, int offset,
           int n_ch, int n_heads, int n_sconv_channels, int T, cudaStream_t s) {
-    (void)T;
-    if (sconv < 2 || n_ch <= 0 || (dyn && (n_ch % n_heads) != 0)) return false;
+    if (T != 1 || sconv < 2 || n_ch <= 0 || (dyn && (n_ch % n_heads) != 0)) return false;
     const float inv = float(1.0 / std::sqrt(double((dyn ? 2 : 1) * sconv + 1)));
     const int block = 256;
     ink_conv_k<<<(n_ch + block - 1) / block, block, 0, s>>>(cur, dyn, w, out, hist, offset, n_ch, n_heads,

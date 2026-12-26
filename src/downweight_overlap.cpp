@@ -6,6 +6,7 @@
 // See the header for the schedule, gating and failure semantics.
 #include "limbo/downweight_overlap.hpp"
 
+#include <atomic>
 #include <memory>
 
 namespace limbo {
@@ -22,8 +23,13 @@ public:
     void destroy_event(uint64_t) override {}
 
 private:
-    uint64_t counter_ = 0;
+    std::atomic<uint64_t> counter_{0};
 };
+
+std::mutex& slot_mutex() {
+    static std::mutex m;
+    return m;
+}
 
 std::unique_ptr<StreamFillBackend>& slot() {
     static std::unique_ptr<StreamFillBackend> backend;
@@ -33,11 +39,13 @@ std::unique_ptr<StreamFillBackend>& slot() {
 }  // namespace
 
 void register_stream_fill_backend(StreamFillBackend* backend) {
+    std::lock_guard<std::mutex> lock(slot_mutex());
     slot() = backend ? std::unique_ptr<StreamFillBackend>(backend)
                      : std::unique_ptr<StreamFillBackend>();
 }
 
 StreamFillBackend* stream_fill_backend() {
+    std::lock_guard<std::mutex> lock(slot_mutex());
     if (!slot()) slot() = std::make_unique<NoOpStreamFillBackend>();
     return slot().get();
 }

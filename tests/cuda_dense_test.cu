@@ -179,10 +179,10 @@ int argmax(const float* v, int n) { int k = 0; for (int i = 1; i < n; ++i) if (v
 
 int main() {
     int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return limbo::test::cuda_skip("cuda_dense_test", "no CUDA device");
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) { std::printf("SKIP: no CUDA device\n"); return 0; }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    if (free_b < (2ull << 30)) return limbo::test::cuda_skip("cuda_dense_test", "insufficient VRAM");
+    if (free_b < (2ull << 30)) { std::printf("SKIP: under 2 GB of VRAM free\n"); return 0; }
     const std::string path = build(limbo::test::tmp_dir("cuda_dense").string());
     std::string err;
     auto ref = limbo::step::Ref::open({path}, 64, 1, &err);

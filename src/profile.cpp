@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace limbo::serve {
@@ -34,13 +36,23 @@ bool parse_line(const std::string& line, std::string* key, std::string* val) {
     return !key->empty();
 }
 
-bool is_int(const std::string& s) {
+bool parse_i64(const std::string& s, int64_t* out) {
     if (s.empty()) return false;
-    size_t i = (s[0] == '-' || s[0] == '+') ? 1 : 0;
-    if (i >= s.size()) return false;
-    for (; i < s.size(); ++i)
-        if (!std::isdigit(static_cast<unsigned char>(s[i]))) return false;
-    return true;
+    const char* b = s.data();
+    const char* e = b + s.size();
+    auto [ptr, ec] = std::from_chars(b, e, *out);
+    return ec == std::errc{} && ptr == e;
+}
+
+std::string sanitize_arch(std::string_view arch) {
+    std::string out;
+    out.reserve(arch.size());
+    for (unsigned char c : arch) {
+        if (std::isalnum(c) || c == '_' || c == '-' || c == '.') out.push_back(static_cast<char>(c));
+    }
+    while (!out.empty() && out.front() == '.') out.erase(out.begin());
+    if (out.find("..") != std::string::npos) return {};
+    return out;
 }
 
 }  // namespace
@@ -66,7 +78,8 @@ bool load_profile(std::string_view arch, int64_t n_embd, int64_t n_vocab, MainOp
     // Gather the candidate files, sorted by name so the first match is deterministic.
     std::vector<std::filesystem::path> files;
     for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
-        if (e.is_regular_file()) files.push_back(e.path());
+        std::error_code fec;
+        if (e.is_regular_file(fec) && !fec) files.push_back(e.path());
     }
     if (files.empty()) return false;
     std::sort(files.begin(), files.end());
@@ -87,8 +100,14 @@ bool load_profile(std::string_view arch, int64_t n_embd, int64_t n_vocab, MainOp
         }
         // The zoo's matcher: arch equal; n_embd/n_vocab match when the profile names them.
         if (p_arch != arch) continue;
-        if (!p_embd_s.empty() && is_int(p_embd_s) && std::stoll(p_embd_s) != n_embd) continue;
-        if (!p_vocab_s.empty() && is_int(p_vocab_s) && std::stoll(p_vocab_s) != n_vocab) continue;
+        if (!p_embd_s.empty()) {
+            int64_t v = 0;
+            if (!parse_i64(p_embd_s, &v) || v != n_embd) continue;
+        }
+        if (!p_vocab_s.empty()) {
+            int64_t v = 0;
+            if (!parse_i64(p_vocab_s, &v) || v != n_vocab) continue;
+        }
 
         // A match. Apply it, skipping fields an explicit --flag already set.
         std::vector<std::string> did;
@@ -128,7 +147,9 @@ bool load_profile(std::string_view arch, int64_t n_embd, int64_t n_vocab, MainOp
             else if (k == "draft_k") set_if("draft_k", [&] { o.draft_k = std::atoi(v.c_str()); });
             else if (k == "loopcd_omega") set_if("loopcd_omega", [&] { o.loopcd_omega = std::atof(v.c_str()); });
             else if (k == "loopcd_ref_iter") set_if("loopcd_ref_iter", [&] { o.loopcd_ref_iter = std::atoi(v.c_str()); });
-            else if (k == "preserve_thinking") set_if("cfg.preserve_thinking", [&] { o.cfg.preserve_thinking = v != "off"; });
+            else if (k == "preserve_thinking") set_if("cfg.preserve_thinking", [&] {
+                o.cfg.preserve_thinking = (v != "off" && v != "false" && v != "0" && v != "no");
+            });
             else if (k == "checkpoint_gap") set_if("cfg.checkpoint_gap", [&] { o.cfg.checkpoint_gap = std::atoi(v.c_str()); });
             else if (k == "mmproj") set_if("cfg.mmproj", [&] { o.cfg.mmproj = v; });
             else if (k == "vision_max_tokens") set_if("cfg.vision_max_tokens", [&] { o.cfg.vision_max_tokens = std::atoi(v.c_str()); });
@@ -161,31 +182,38 @@ std::string settle_profile(std::string_view arch, int64_t n_embd, int64_t n_voca
         if (err) *err = "cannot create the profile directory " + dir + ": " + ec.message();
         return {};
     }
-    // A name derived from the architecture and geometry, so a fine-tune of a known base settles beside it.
-    std::string name = std::string(arch) + "-" + std::to_string(n_embd) + "-" + std::to_string(n_vocab) + ".conf";
+    // A name derived from the architecture and geometry, sanitized so untrusted GGUF metadata cannot traverse dirs.
+    const std::string safe_arch = sanitize_arch(arch);
+    if (safe_arch.empty()) {
+        if (err) *err = "invalid architecture name for profile file";
+        return {};
+    }
+    std::string name = safe_arch + "-" + std::to_string(n_embd) + "-" + std::to_string(n_vocab) + ".conf";
     const std::filesystem::path path = std::filesystem::path(dir) / name;
+    const std::filesystem::path tmp = std::filesystem::path(dir) / (name + ".tmp." + std::to_string(::getpid()));
     // The safe, measured-free defaults. NO corpus and NO corpus_build: the corpus input text is the
     // operator's to choose, so the wide tape stays off until a recipe is settled beside it. The context
     // the stack fits, the K/V the backend auto-picks, and the speculation the zoo's drafter implies.
-    std::ofstream f(path);
+    std::ofstream f(tmp);
     if (!f) {
         if (err) *err = "cannot write " + path.string();
         return {};
     }
-    f << "# settled profile — auto-settled by limbo for " << arch << " (n_embd=" << n_embd
+    f << "# settled profile — auto-settled by limbo for " << safe_arch << " (n_embd=" << n_embd
       << ", n_vocab=" << n_vocab << ")\n";
     f << "# written because no profile matched this model at boot. These are the safe defaults: the\n";
     f << "# context the stack fits, the K/V the backend auto-picks, the speculation the zoo implies.\n";
     f << "# No corpus / corpus_build: the wide tape stays off until you settle a build recipe beside it.\n";
     f << "# An explicit --flag always wins over this file. Re-measure and overwrite to tune it.\n";
-    f << "arch         = " << arch << "\n";
+    f << "arch         = " << safe_arch << "\n";
     f << "n_embd       = " << n_embd << "\n";
     f << "n_vocab      = " << n_vocab << "\n";
     f << "ctx          = auto\n";
     f << "kv           = auto\n";
     f << "spec         = auto\n";
     f.close();
-    if (!f) {
+    if (!f || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
         if (err) *err = "write failed for " + path.string();
         return {};
     }

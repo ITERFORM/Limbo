@@ -146,13 +146,19 @@ TEST(SwaRingOverlay, StashPlaneOffsets) {
     cfg.hd = 128;
     SwaRingOverlay ov(cfg);
 
-    const int64_t stash_plane_floats = kSwaRingStashRows * 2 * 128;
+    const int64_t one_plane_floats = kSwaRingStashRows * 2 * 128;
+    const int64_t kv_pair_floats = 2 * one_plane_floats;  // K + V consecutive per layer
     EXPECT_EQ(ov.stash_plane_offset(0), 0);
-    EXPECT_EQ(ov.stash_plane_offset(1), stash_plane_floats);
-    EXPECT_EQ(ov.stash_plane_offset(2), 2 * stash_plane_floats);
+    EXPECT_EQ(ov.stash_plane_offset(1), kv_pair_floats);
+    EXPECT_EQ(ov.stash_plane_offset(2), 2 * kv_pair_floats);
 
-    const int64_t total_stash_floats = ov.meta().total_stash_bytes / sizeof(float) / 2;
-    EXPECT_EQ(3 * stash_plane_floats, total_stash_floats);
+    EXPECT_EQ(ov.stash_k_offset(0), 0);
+    EXPECT_EQ(ov.stash_v_offset(0), one_plane_floats);
+    EXPECT_EQ(ov.stash_k_offset(1), kv_pair_floats);
+    EXPECT_EQ(ov.stash_v_offset(1), kv_pair_floats + one_plane_floats);
+
+    const int64_t total_stash_floats = ov.meta().total_stash_bytes / sizeof(float);
+    EXPECT_EQ(3 * kv_pair_floats, total_stash_floats);
 }
 
 // ---- SwaRingOverlay: write-head tracking -------------------------------------------------------

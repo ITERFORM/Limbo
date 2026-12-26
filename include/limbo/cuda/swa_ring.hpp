@@ -106,9 +106,10 @@ struct SwaRingStash {
 //
 //   ring_k / ring_v: [n_slots][n_swa_layers][ring_size][n_head_kv][hd]
 //     — one allocation each, slot-major, then layer, then the circular ring.
-//   stash_k / stash_v: [n_swa_layers][kSwaRingStashRows][n_head_kv][hd]
-//     — one allocation each; the stash is linear, not circular, and one branch at a time
-//     per layer (a second stash_begin on the same layer fails while one is active).
+//   stash: [n_swa_layers][2 (K,V)][kSwaRingStashRows][n_head_kv][hd]
+//     — linear, not circular, and one branch at a time per layer (a second stash_begin on the
+//     same layer fails while one is active). Separate stash_k / stash_v allocations sized with
+//     meta().total_stash_bytes are also safe because stash_plane_offset steps by K+V per layer.
 //
 // Indices: slot in [0, n_slots), layer in [0, n_swa_layers). Out-of-range indices are UB
 // (the engine validates at construction; tests validate the arithmetic).
@@ -154,14 +155,13 @@ public:
                static_cast<int64_t>(ring_index(logical_pos)) * cfg_.n_head_kv * cfg_.hd;
     }
 
-    // Float offset of one layer's stash plane within a K (or V) stash allocation.
+    // Float offset of one layer's stash plane within a K (or V) stash allocation (K+V = 2 planes per layer).
     int64_t stash_plane_offset(int layer) const {
-        return static_cast<int64_t>(layer) * kSwaRingStashRows * cfg_.n_head_kv * cfg_.hd;
+        return static_cast<int64_t>(layer) * 2 * kSwaRingStashRows * cfg_.n_head_kv * cfg_.hd;
     }
-    // Float offset of one slot-layer's stash plane within a per-slot stash allocation. The stash
-    // travels with its slot (like the ring planes), so each slot gets its own stash allocation.
+    // Float offset of one slot-layer's stash plane within a per-slot stash allocation (K+V = 2 planes per layer).
     int64_t slot_stash_offset(int slot, int layer) const {
-        return (static_cast<int64_t>(slot) * cfg_.n_swa_layers + layer) * kSwaRingStashRows * cfg_.n_head_kv * cfg_.hd;
+        return (static_cast<int64_t>(slot) * cfg_.n_swa_layers + layer) * 2 * kSwaRingStashRows * cfg_.n_head_kv * cfg_.hd;
     }
     // Float offsets of one slot-layer's stash K and V planes within a per-slot stash allocation.
     // The stash travels with its slot (like the ring planes); K and V are consecutive planes.

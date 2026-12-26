@@ -9,6 +9,7 @@
 # never a --spec of the bench's choosing. Env passes through (LIMBO_Q4E_*); CTX and BIN override; THINK=0 sends enable_thinking false.
 set -u
 cd "$(dirname "$0")/.."
+[ $# -ge 2 ] || { echo "usage: q4e_bench.sh <tag> <max-tokens> <prompt-file>... [-- extra serve flags...]" >&2; exit 2; }
 tag="$1"; mtok="$2"; shift 2
 prompts=()
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do prompts+=("$1"); shift; done
@@ -41,7 +42,7 @@ n=0
 for p in "${prompts[@]}"; do
     n=$((n + 1))
     from=$(wc -l <"$LOG")
-    curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
+    if ! curl -sf -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
         -d "$(python3 - "$p" "$mtok" <<'PY'
 import json,os,sys
 p=open(sys.argv[1]).read()
@@ -49,7 +50,10 @@ b={"messages":[{"role":"user","content":p}],"max_tokens":int(sys.argv[2]),"tempe
 if os.environ.get("THINK") == "0": b["enable_thinking"]=False
 print(json.dumps(b))
 PY
-)" >"$ROOT/$tag.$n.json" 2>/dev/null || echo "request $n failed"
+)" >"$ROOT/$tag.$n.json" 2>/dev/null; then
+        echo "request $n failed"
+        continue
+    fi
     python3 - "$ROOT/$tag.$n.json" "$LOG" "$from" "$(basename "$p")" <<'PY'
 import json,re,sys
 r=json.load(open(sys.argv[1])); t=r.get("timings",{})

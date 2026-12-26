@@ -9,7 +9,7 @@
 #  the Ariadne agent backend), runs the bench, then restarts :8080 with the
 #  EXACT original cmdline. Safe to run headless; fully logged.
 set -u
-cd "$(dirname "$(readlink -f "$0")")/.."
+cd "$(dirname "$(readlink -f "$0")")/../.."
 MODEL=~/.cache/huggingface/hub/models--agentionai--Qwen4-35B-A3B-AP-GGUF/snapshots/37c3df2adccf05845f1791ac0e4bee9c0fecd1f6/Qwen4-35B-A3B-AP-Q4_K_XL.gguf
 
 echo "[script] $(date -Is) giving the in-flight turn 120 s before touching :8080"

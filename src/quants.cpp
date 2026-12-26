@@ -1061,6 +1061,8 @@ bool dequant_row(uint32_t type, const uint8_t* src, float* dst, uint64_t n) {
 }
 
 bool dequant_row_ref(uint32_t type, const uint8_t* src, float* dst, uint64_t n) {
+    const TypeInfo* ti = type_info(type);
+    if (!ti || (n % ti->block_elems) != 0) return false;
     switch (static_cast<Type>(type)) {
         case Type::F32: deq_f32(src, dst, n); return true;
         case Type::F16: deq_f16(src, dst, n); return true;
@@ -1127,7 +1129,11 @@ void quantize_q8_0(const float* src, uint8_t* dst, uint64_t n) {
         const float id = d != 0.0f ? 1.0f / d : 0.0f;
         uint8_t* o = dst + b * 34;
         std::memcpy(o, &dh, 2);
-        for (int i = 0; i < 32; ++i) o[2 + i] = uint8_t(int8_t(std::lround(x[i] * id)));
+        for (int i = 0; i < 32; ++i) {
+            const float v = x[i] * id;
+            const long r = std::isfinite(v) ? std::clamp(std::lround(v), -127L, 127L) : 0L;
+            o[2 + i] = uint8_t(int8_t(r));
+        }
     }
 }
 

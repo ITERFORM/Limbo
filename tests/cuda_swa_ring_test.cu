@@ -168,12 +168,19 @@ void test_stash_commit_flow() {
     CHECK(f.overlay.stash_begin(0, 200, 4), "stash_begin(0, 200, 4)");
 
     f.fill_scratch();
+    const int n_stash_rows = 4;
+    const size_t row_elems = RingFixtures::kNHeadKv * RingFixtures::kHd;
+    float* branch = nullptr;
+    ASSERT_TRUE_MSG(cudaMalloc(&branch, n_stash_rows * row_elems * sizeof(float)) == cudaSuccess, "alloc 4-row branch");
+    for (int r = 0; r < n_stash_rows; ++r)
+        cudaMemcpy(branch + r * row_elems, f.scratch, row_elems * sizeof(float), cudaMemcpyDeviceToDevice);
     const int64_t stash_base = f.overlay.stash_plane_offset(0);
-    swa_ring::stash_k(nullptr, f.stash_k + stash_base, f.scratch, 4,
+    swa_ring::stash_k(nullptr, f.stash_k + stash_base, branch, n_stash_rows,
                       RingFixtures::kNHeadKv, RingFixtures::kHd);
-    swa_ring::stash_v(nullptr, f.stash_v + stash_base, f.scratch, 4,
+    swa_ring::stash_v(nullptr, f.stash_v + stash_base, branch, n_stash_rows,
                       RingFixtures::kNHeadKv, RingFixtures::kHd);
     cudaDeviceSynchronize();
+    cudaFree(branch);
 
     // Accept: commit the stash into the ring at the recorded position.
     int commit_pos = -1;

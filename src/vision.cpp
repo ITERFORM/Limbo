@@ -149,13 +149,13 @@ bool target_size(int w, int h, const Hparams& hp, const Limits& lim, int* tw, in
     auto floor_u = [&](double x) { return int(std::floor(x / u)) * u; };
     int wb = std::max(u, round_u(w)), hb = std::max(u, round_u(h));
     if (int64_t(wb) * hb > hi) {
-        const float beta = std::sqrt(float(h) * float(w) / float(hi));
-        hb = std::max(u, floor_u(float(h) / beta));
-        wb = std::max(u, floor_u(float(w) / beta));
+        const double beta = std::sqrt(double(h) * double(w) / double(hi));
+        hb = std::max(u, floor_u(double(h) / beta));
+        wb = std::max(u, floor_u(double(w) / beta));
     } else if (int64_t(wb) * hb < lo) {
-        const float beta = std::sqrt(float(lo) / (float(h) * float(w)));
-        hb = ceil_u(float(h) * beta);
-        wb = ceil_u(float(w) * beta);
+        const double beta = std::sqrt(double(lo) / (double(h) * double(w)));
+        hb = std::max(u, ceil_u(double(h) * beta));
+        wb = std::max(u, ceil_u(double(w) * beta));
     }
     *tw = wb;
     *th = hb;

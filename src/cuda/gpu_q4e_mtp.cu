@@ -429,7 +429,7 @@ bool Gpu::Impl::q4e_mtp_rows(const int32_t* tokens, int T, int q0, bool h_from_m
     const Cfg& cc = c;
     cudaStream_t s = stream;
     const int e = cc.n_embd, hc = q.hc, pitch = hc * e;
-    if (!M.ready || T < 1 || T > kQ4eRows || q0 < 0 || q0 + T > M.cap || (h_from_mtp && T != 1)) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
+    if (!M.ready || T < 1 || T > kQ4eRows || q0 < 0 || q0 + T > M.cap || (h_from_mtp && (T != 1 || M.last_T < 1))) { std::fprintf(stderr, "q4e MTP: failed at line %d (%s)\n", __LINE__, cudaGetErrorString(cudaPeekAtLastError())); return false; }
     // the hidden state: the main model's final stack of the last window's rows, or the block's own last output row
     if (h_from_mtp) {
         if (cudaMemcpyAsync(M.hin, M.st + size_t(M.last_T - 1) * pitch, sizeof(float) * pitch, cudaMemcpyDeviceToDevice, s) !=

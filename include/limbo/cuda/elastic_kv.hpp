@@ -53,11 +53,11 @@ public:
     // Returns number of pages successfully grown, or 0 on failure
     int grow(int n_pages);
 
-    // Shrink: detach n_pages from the tail (move to reservoir, don't unmap)
+    // Shrink: unmap n_pages from the tail and retain physical handles in the reservoir for fast reuse
     // Returns number of pages successfully shrunk
     int shrink(int n_pages);
 
-    // Trim: unmap and release reservoir chunks (free physical memory)
+    // Trim: release physical handles held in the reservoir (free physical memory)
     void trim();
 
     // Get the VA base address (for kernels to read)
@@ -69,7 +69,7 @@ public:
     // Get reserved page count
     int reserved_pages() const { return reserved_pages_; }
 
-    // Get reservoir page count (detached but still mapped)
+    // Get reservoir page count (unmapped VA, physical handle retained)
     int reservoir_pages() const { return reservoir_pages_; }
 
     // Get total bytes committed (for planner)
@@ -86,7 +86,7 @@ private:
     size_t va_reserved_ = 0;            // total VA reserved in bytes
     int reserved_pages_ = 0;            // total pages reserved
     int committed_pages_ = 0;           // pages with physical backing mapped
-    int reservoir_pages_ = 0;           // pages detached but still mapped
+    int reservoir_pages_ = 0;           // pages unmapped with physical backing retained
     int64_t kv_page_size_ = 0;          // bytes per KV page
 
     std::vector<VmmChunk> chunks_;      // chunk metadata

@@ -25,7 +25,7 @@ DenseFusionResult DenseFusionManager::execute(const float* input, int input_size
 }
 
 DenseFusionResult DenseFusionManager::execute_with_fallback(const float* input, int input_size) const {
-    if (shape_matches(input_size)) {
+    if (config_.enabled && shape_matches(input_size)) {
         return execute_fused(input, input_size);
     } else {
         return execute_fallback(input, input_size);
@@ -33,39 +33,25 @@ DenseFusionResult DenseFusionManager::execute_with_fallback(const float* input, 
 }
 
 bool DenseFusionManager::shape_matches(int input_size) const {
-    // Check if the input size matches the expected shape for the fused path
-    // In the full implementation, this would check the actual tensor shapes
-    
-    return input_size == config_.batch_size * config_.sequence_length * config_.hidden_dim;
+    if (input_size <= 0 || config_.batch_size <= 0 || config_.sequence_length <= 0 || config_.hidden_dim <= 0)
+        return false;
+    const int64_t expected = int64_t(config_.batch_size) * int64_t(config_.sequence_length) * int64_t(config_.hidden_dim);
+    return int64_t(input_size) == expected;
 }
 
 DenseFusionResult DenseFusionManager::execute_fused(const float* input, int input_size) const {
-    // Fused path implementation
-    // In the full implementation, this would use fused CUDA kernels for dense/FFN operations
-    
     DenseFusionResult result;
     result.used_fused_path = true;
     result.fallback = false;
-    
-    // For now, just copy the input to the output
-    // In the full implementation, this would perform the actual dense/FFN operations
-    result.output.assign(input, input + input_size);
-    
+    if (input && input_size > 0) result.output.assign(input, input + input_size);
     return result;
 }
 
 DenseFusionResult DenseFusionManager::execute_fallback(const float* input, int input_size) const {
-    // Fallback path implementation
-    // In the full implementation, this would use the existing int8 prefill + quantized GEMM routes
-    
     DenseFusionResult result;
     result.used_fused_path = false;
     result.fallback = true;
-    
-    // For now, just copy the input to the output
-    // In the full implementation, this would perform the actual dense/FFN operations using the fallback
-    result.output.assign(input, input + input_size);
-    
+    if (input && input_size > 0) result.output.assign(input, input + input_size);
     return result;
 }
 

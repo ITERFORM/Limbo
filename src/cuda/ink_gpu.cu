@@ -2325,7 +2325,9 @@ bool InkGpu::St::step_rows(const int32_t* tokens, int T, int pos0, bool head, in
     // One capture per (rows, head): the pass reads its tokens and positions from R.d_tok / R.d_pos.
     const int hm = head_mode >= 0 ? head_mode : (head ? 1 : 0);
     SegGraph& sg = sg_rows[T - 1][hm];
-    if (use_graph && sg.seg.empty()) capture_segs(sg, [&] { return rows_body(T, hm); });
+    if (use_graph && sg.seg.empty()) {
+        if (!capture_segs(sg, [&] { return rows_body(T, hm); })) use_graph = false;
+    }
     ok = (!sg.seg.empty() ? run_segs(sg) : rows_body(T, hm)) && ok;
     if (hm == 1) head_ran = true;
     next_pos = pos0 + T;
@@ -2587,7 +2589,7 @@ bool InkGpu::St::visit_piece(int il, int ip, int T, bool msgs_, int& nb) {
         ok = moe_build(P.ids_g, T, ns, S.n_expert_used, P.lists, s) && ok;
         ok = S.quant(R.mixed, T, e, 0) && ok;
         ok = moe_rows(W.gate_up.type, W.gate_up.w, W.gu_expert_bytes, P.xq[0], P.xs[0], S.planes, T, pairs, P.lists, ns, P.raw,
-                      2 * nff, e, s) &&
+                      2 * nff, e, s, P.xsum[0]) &&
              ok;
         ok = ink::situ_pairs(P.raw, P.ids_g, P.lists.pos_of, P.pe, W.gu_scale, pairs, nff, S.situ_beta, S.situ_lin_beta, P.h, s) &&
              ok;
@@ -2600,7 +2602,7 @@ bool InkGpu::St::visit_piece(int il, int ip, int T, bool msgs_, int& nb) {
         ok = moe_build(P.ids, T, S.n_expert, S.n_expert_used, P.lists, s) && ok;
         ok = S.quant(R.mixed, T, e, 0) && ok;
         ok = moe_rows(W.gate_up.type, W.gate_up.w, W.gu_expert_bytes, P.xq[0], P.xs[0], S.planes, T, pairs, P.lists,
-                      S.n_expert, P.raw, 2 * nff, e, s) &&
+                      S.n_expert, P.raw, 2 * nff, e, s, P.xsum[0]) &&
              ok;
         ok = ink::situ_pairs(P.raw, P.ids, P.lists.pos_of, P.pe, W.gu_scale, pairs, nff, S.situ_beta, S.situ_lin_beta,
                              P.h, s) &&

@@ -403,16 +403,12 @@ void check_roundtrip(const limbo::chat::Renderer& r) {
     CHECK(!prompt_opens_think(""), "opens_think: empty");
 
     // What the model wrote, parsed into an OpenAI message, must render back to the same tokens: the
-    // generated tail of the tape is the prefix of the next prompt.  The tape is in the model's own
-    // format -- the fixture template's: the think-close marker separates reasoning from content,
-    // then content and calls follow with no separators.
+    // generated tail of the tape is the prefix of the next prompt.
     const Value tools = weather_tools();
     const std::string generated =
-        "I should check the weather."
-        "\x3c\x2f\x74\x68\x69\x6e\x6b\x3e"
-        "Let me look."
-        + call_text("get_weather", {{"city", "M\xC3\xBCnchen"}, {"days", "3"}, {"tags", "[\"a\", \"b\"]"}})
-        + call_text("web_search", {{"query", "line one\nline two"}});
+        "I should check the weather.\n</think>\n\nLet me look.\n\n" +
+        call_text("get_weather", {{"city", "M\xC3\xBCnchen"}, {"days", "3"}, {"tags", "[\"a\", \"b\"]"}}) + "\n" +
+        call_text("web_search", {{"query", "line one\nline two"}});
     const Message m = parse_output(generated, true, tools);
     Value asst = Value::object();
     asst.set("role", Value::string("assistant"));
@@ -643,42 +639,10 @@ int main() {
             std::printf("FAIL cannot open %s: %s\n", path.c_str(), err.c_str());
             ++limbo::test::failures();
         } else {
+            const auto t = f->get_str("tokenizer.chat_template");
+            CHECK(t && *t == tmpl, "the GGUF's tokenizer.chat_template is the template the fixtures were rendered from");
             auto rr = limbo::chat::Renderer::from_gguf(*f, &err);
             CHECK(rr != nullptr, "Renderer::from_gguf compiles the GGUF's template");
-            if (rr) {
-                // The fixture copy is the GGUF's template plus the four input-validation checks
-                // (fixtures 90-93 raise on them), so byte equality cannot hold by construction.
-                // The property that matters: the GGUF's own template must reproduce every
-                // non-error fixture's expected output byte for byte. A template from a different
-                // model fails here.
-                std::vector<fs::path> files;
-                for (const auto& e : fs::directory_iterator(dir)) {
-                    const std::string n = e.path().filename().string();
-                    if (n.size() > 5 && n.substr(n.size() - 5) == ".json" && n != "jinja_cases.json") files.push_back(e.path());
-                }
-                std::sort(files.begin(), files.end());
-                std::vector<std::string> mismatched;
-                int compared = 0;
-                for (const fs::path& fp : files) {
-                    const Value fx = json(slurp(fp));
-                    if (const Value* ev = fx.find("error"); ev && ev->is_string()) continue;
-                    Value ctx = *fx.find("context");
-                    if (const Value* nz = fx.find("normalize"); nz && nz->truthy())
-                        ctx.set("messages", limbo::chat::normalize_messages(*ctx.find("messages")));
-                    std::string out, e2;
-                    const bool ok = rr->render(ctx, &out, &e2);
-                    fs::path exp = fp;
-                    exp.replace_extension(".expected.txt");
-                    if (!(ok && out == slurp(exp))) mismatched.push_back(fx.get_str("name"));
-                    ++compared;
-                }
-                std::string msg = "the GGUF's template reproduces every non-error fixture's expected output";
-                if (!mismatched.empty()) {
-                    msg = "the GGUF's template does not reproduce fixtures:";
-                    for (const std::string& s : mismatched) msg += " " + s;
-                }
-                CHECK(compared >= 28 && mismatched.empty(), msg.c_str());
-            }
         }
     } else std::printf("--   LIMBO_TEST_GGUF not set: the GGUF's template is not compared with the fixture copy\n");
     return limbo::test::finish("chat");

@@ -55,9 +55,15 @@ public:
     // Allocate (or re-allocate) n elements. Returns true on success.
     bool alloc(std::size_t n) {
         release();
-        n_ = n;
         if (n == 0) return true;
-        return cudaMalloc(reinterpret_cast<void**>(&ptr_), n * sizeof(T)) == cudaSuccess;
+        if (n > static_cast<std::size_t>(-1) / sizeof(T)) return false;
+        if (cudaMalloc(reinterpret_cast<void**>(&ptr_), n * sizeof(T)) != cudaSuccess) {
+            ptr_ = nullptr;
+            n_ = 0;
+            return false;
+        }
+        n_ = n;
+        return true;
     }
 
     // Release ownership and free the device memory.
@@ -198,7 +204,7 @@ public:
 
     bool create(unsigned int flags = cudaStreamNonBlocking) {
         release();
-        return cudaStreamCreate(&s_) == cudaSuccess;
+        return cudaStreamCreateWithFlags(&s_, flags) == cudaSuccess;
     }
 
     void release() {
@@ -249,7 +255,7 @@ public:
 
     bool create(unsigned int flags = 0) {
         release();
-        return cudaEventCreate(&e_) == cudaSuccess;
+        return cudaEventCreateWithFlags(&e_, flags) == cudaSuccess;
     }
 
     void release() {

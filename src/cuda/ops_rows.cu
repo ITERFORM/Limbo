@@ -2,6 +2,7 @@
 // src/cuda/ops_rows.cu — the batched (prompt prefill) forms of ops.hpp: the same arithmetic over T rows.
 // Owner: the prefill agent. Decode kernels live in ops.cu.
 #include "ops.hpp"
+#include "limbo/cuda/arch_caps.hpp"
 
 #include <cfloat>
 #include <type_traits>
@@ -19,17 +20,17 @@ namespace {
 
 // ---- batched kernels (prefill) ----------------------------------------------------------------------
 __global__ void rmsnorm_rows_kernel(const float* x, const float* w, float* y, int n, float eps) {
-    __shared__ float sm[32];
+    __shared__ double sm[32];
     const float* xr = x + static_cast<int64_t>(blockIdx.x) * n;
     float* yr = y + static_cast<int64_t>(blockIdx.x) * n;
-    float ss = 0.f;
+    double ss = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = xr[i];
-        ss = fmaf(v, v, ss);
+        const double v = xr[i];
+        ss += v * v;
     }
     ss = block_sum(ss, sm);
     __shared__ float s_inv;
-    if (threadIdx.x == 0) s_inv = rsqrtf(ss / static_cast<float>(n) + eps);
+    if (threadIdx.x == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / n + static_cast<double>(eps)));
     __syncthreads();
     const float inv = s_inv;
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * inv * w[i];
@@ -71,10 +72,12 @@ __global__ void head_norm_rows_kernel(const float* in, int in_stride, float* out
     if (w >= n_heads * T) return;
     const int t = w / n_heads, h = w % n_heads;
     const float4 v = *reinterpret_cast<const float4*>(in + static_cast<int64_t>(t) * in_stride + static_cast<int64_t>(h) * 128 + lane * 4);
-    float ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-    const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps) * scale;
+    double ss = static_cast<double>(v.x) * v.x + static_cast<double>(v.y) * v.y + static_cast<double>(v.z) * v.z +
+                static_cast<double>(v.w) * v.w;
+    ss = warp_sum(ss);
+    float inv = 0.f;
+    if (lane == 0) inv = static_cast<float>(1.0 / sqrt(ss / 128 + static_cast<double>(eps))) * scale;  // double sqrt: once per row
+    inv = __shfl_sync(0xffffffffu, inv, 0);
     *reinterpret_cast<float4*>(out + static_cast<int64_t>(t) * out_stride + static_cast<int64_t>(h) * 128 + lane * 4) =
         make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
 }
@@ -87,10 +90,12 @@ __global__ void gdn_gate_rows_kernel(const float* o, const float* z, const float
     const int64_t base = static_cast<int64_t>(w) * 128 + lane * 4;
     const float4 ov = *reinterpret_cast<const float4*>(o + base), zv = *reinterpret_cast<const float4*>(z + base);
     const float4 sv = *reinterpret_cast<const float4*>(sn + lane * 4);
-    float ss = fmaf(ov.x, ov.x, fmaf(ov.y, ov.y, fmaf(ov.z, ov.z, ov.w * ov.w)));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-    const float inv = rsqrtf(ss * (1.0f / 128.0f) + static_cast<float>(eps));
+    double ss = static_cast<double>(ov.x) * ov.x + static_cast<double>(ov.y) * ov.y + static_cast<double>(ov.z) * ov.z +
+                static_cast<double>(ov.w) * ov.w;
+    ss = warp_sum(ss);
+    float inv = 0.f;
+    if (lane == 0) inv = static_cast<float>(1.0 / sqrt(ss / 128 + eps));
+    inv = __shfl_sync(0xffffffffu, inv, 0);
     float4 r;
     r.x = (ov.x * inv * sv.x) * (sigmoid_z ? sigmoid_f(zv.x) : silu_f(zv.x));
     r.y = (ov.y * inv * sv.y) * (sigmoid_z ? sigmoid_f(zv.y) : silu_f(zv.y));
@@ -222,6 +227,7 @@ __global__ void __launch_bounds__(128) gdn_scan_runs_kernel(const ops::RunState*
                                                             int ab_stride, float* o, int o_stride, int n_k_head, int hd, int dt_rank,
                                                             float scale) {
     const ops::RunState u = runs[blockIdx.y];
+    if (u.n <= 0) return;
     const int64_t r = u.r0;
     gdn_scan_body(u.S, qk + r * qk_stride, qk_stride, v + r * v_stride, v_stride, alpha + r * ab_stride, beta + r * ab_stride, ab_stride,
                   o + r * o_stride, o_stride, u.n, n_k_head, hd, dt_rank, scale, u.wb != 0, nullptr);
@@ -251,12 +257,13 @@ __global__ void conv_silu_runs_kernel(const ops::RunState* __restrict__ runs, co
 // cos/sin of the NEOX partial RoPE for positions pos0 .. pos0+T-1: theta in double, rounded to float, exactly as
 // rope_elem computes them.
 __global__ void rope_table_kernel(float* cs, int pos0, int T, double base, int rope_dim) {
-    const int i = threadIdx.x, t = blockIdx.x;
+    const int t = blockIdx.x;
     const int pairs = rope_dim / 2;
-    if (i >= pairs) return;
-    const double theta = static_cast<double>(pos0 + t) / pow(base, 2.0 * i / static_cast<double>(rope_dim));
-    cs[(static_cast<int64_t>(t) * 2) * pairs + i] = static_cast<float>(cos(theta));
-    cs[(static_cast<int64_t>(t) * 2 + 1) * pairs + i] = static_cast<float>(sin(theta));
+    for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
+        const double theta = static_cast<double>(pos0 + t) / pow(base, 2.0 * i / static_cast<double>(rope_dim));
+        cs[(static_cast<int64_t>(t) * 2) * pairs + i] = static_cast<float>(cos(theta));
+        cs[(static_cast<int64_t>(t) * 2 + 1) * pairs + i] = static_cast<float>(sin(theta));
+    }
     (void)T;
 }
 
@@ -280,7 +287,7 @@ __global__ void attn_prep_rows_kernel(const float* qfull, const float* kbuf, con
                                       const float* kn, float* q_out, __half* kc, __half* vc, int8_t* kq, uint16_t* ks, int8_t* vq,
                                       uint16_t* vs, const float* cs, int pos0, const int* pt, int vpg, int vst, double eps, int rope_dim,
                                       int n_head, int n_head_kv, int hd) {
-    __shared__ float sm[32];
+    __shared__ double sm[32];
     __shared__ float sv[256];
     __shared__ float s_rot[256];
     const int b = blockIdx.x, d = threadIdx.x, t = blockIdx.y;  // blockDim.x == hd == 256
@@ -289,26 +296,26 @@ __global__ void attn_prep_rows_kernel(const float* qfull, const float* kbuf, con
     const int64_t qw = static_cast<int64_t>(n_head) * hd;
     if (b < n_head) {
         const float* src = qfull + static_cast<int64_t>(t) * 2 * qw + static_cast<int64_t>(b) * 2 * hd;
-        const float v = src[d];
-        const float ss = block_sum(v * v, sm);
+        const double v = src[d];
+        const double ss = block_sum(v * v, sm);
         __shared__ float s_inv;
-        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
+        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = v * inv * qn[d];
+        sv[d] = src[d] * inv * qn[d];
         __syncthreads();
         const float qr = rope_elem_tab(sv, d, cs + static_cast<int64_t>(t) * rope_dim, rope_dim);
         q_out[static_cast<int64_t>(t) * qw + static_cast<int64_t>(b) * hd + d] = F == 2 ? kv_rotate256(qr, s_rot) : qr;
     } else if (b < n_head + n_head_kv) {
         const int kh = b - n_head;
         const float* src = kbuf + static_cast<int64_t>(t) * kvw + static_cast<int64_t>(kh) * hd;
-        const float v = src[d];
-        const float ss = block_sum(v * v, sm);
+        const double v = src[d];
+        const double ss = block_sum(v * v, sm);
         __shared__ float s_inv;
-        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
+        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = v * (inv * kn[d]);
+        sv[d] = src[d] * (inv * kn[d]);
         __syncthreads();
         const float kr = rope_elem_tab(sv, d, cs + static_cast<int64_t>(t) * rope_dim, rope_dim);
         if constexpr (F == 2) {
@@ -626,9 +633,9 @@ __global__ void router_topk_rows_kernel(const float* logits, int n, int k, int32
             }
         block_argmax(bv, bi, sv, si);
         if (threadIdx.x == 0) {
-            idt[r] = bi;
-            chosen[r] = bv;
-            p[bi] = -1.0f;
+            idt[r] = bi < n ? bi : 0;
+            chosen[r] = bi < n ? bv : 0.f;
+            if (bi < n) p[bi] = -1.0f;
         }
         __syncthreads();
     }
@@ -650,13 +657,16 @@ __global__ void shexp_gate_rows_kernel(const float* gw, const float* post, float
 }
 
 __global__ void moe_combine_rows_kernel(float* x, const float* dn, const int32_t* pos_of, const float* wts,
-                                        const float* shared, const float* sg, int n, int n_used) {
+                                        const float* shared, const float* sg, int n, int n_used, bool overwrite) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (j >= n) return;
     float acc = 0.f;
     for (int i = 0; i < n_used; ++i) acc += dn[static_cast<int64_t>(pos_of[t * n_used + i]) * n + j] * wts[t * n_used + i];
-    x[static_cast<int64_t>(t) * n + j] += acc + shared[static_cast<int64_t>(t) * n + j] * sg[t];
+    const float v = acc + shared[static_cast<int64_t>(t) * n + j] * sg[t];
+    const int64_t xo = static_cast<int64_t>(t) * n + j;
+    if (overwrite) x[xo] = v;
+    else x[xo] += v;
 }
 
 // Q8 -> f16 for a window of positions [k0, k0 + W): K as [row][kv head][256], V transposed [kv head][256][wp]. Position >= valid_end
@@ -667,15 +677,10 @@ __global__ void moe_combine_rows_kernel(float* x, const float* dn, const int32_t
 // rotated back).
 template <bool Q4>
 __global__ void kv_expand_kernel(const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, __half* kw, __half* vw,
-                                 int k0, int valid_end, int n_head_kv, int wp, const int* pt,
-                                 int res_pages = 0, const int8_t* hkq = nullptr, const uint16_t* hks = nullptr,
-                                 const int8_t* hvq = nullptr, const uint16_t* hvs = nullptr) {
+                                 int k0, int valid_end, int n_head_kv, int wp, const int* pt) {
     __shared__ float s_rot[256];
     const int d = threadIdx.x, kh = blockIdx.y, p0 = blockIdx.x * 32;
-    const int pg = pt ? pt[(k0 + p0) >> 8] : ((k0 + p0) >> 8);
-    const bool oh = (!Q4 && res_pages > 0 && pg >= res_pages && hkq != nullptr);
-    if constexpr (!Q4) { if (oh) { kq = hkq; ks = hks; vq = hvq; vs = hvs; } }
-    const int64_t pb = static_cast<int64_t>(oh ? (pg - res_pages) : pg) * 256 + ((k0 + p0) & 255);  // the 32 positions of a block share a page (k0 and p0 are multiples of 32)
+    const int64_t pb = pool_pos(pt, k0 + p0);  // the 32 positions of a block share a page (k0 and p0 are multiples of 32)
     __half h[32];
 #pragma unroll
     for (int p = 0; p < 32; ++p) {
@@ -798,16 +803,17 @@ static size_t attn_smem(int nw) { return static_cast<size_t>(nw) * 2 * 16 * kQP 
 // query rows and nothing crosses warps, so both give the same bits. LIMBO_ATTN_WARPS=2 forces the small block (the tests' lever: it
 // runs the sm_61 launch on any card); =4 is honoured only where the device allows it.
 static int attn_warps() {
-    static int nw = 0;
+    static PerDeviceSlot<int> cache(0);
+    int nw = cache.get();
     if (!nw) {
-        int dev = 0, lim = 49152;
-        if (cudaGetDevice(&dev) == cudaSuccess) cudaDeviceGetAttribute(&lim, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        const bool four = lim >= static_cast<int>(attn_smem(4));
+        const DeviceCaps caps = DeviceCaps::current();
+        const bool four = caps.can_fit_smem(attn_smem(4));
         nw = four ? 4 : 2;
         if (const char* e = std::getenv("LIMBO_ATTN_WARPS")) {
             const int v = std::atoi(e);
             if (v == 2 || (v == 4 && four)) nw = v;
         }
+        cache.set(nw);
     }
     return nw;
 }
@@ -816,20 +822,26 @@ void attention_rows_window(const float* q, const __half* kwin, const __half* vwi
                            int kbase, int n_rows, int vpitch, int n_head, int n_head_kv, int hd, float scale, int flags, float* ml,
                            cudaStream_t s, bool exact, const int* pt) {
     (void)hd;  // 256
-    const int nw = attn_warps();
-    static int configured_nw = 0;
-    if (configured_nw != nw) {
-        const auto set = [](auto nwc) {
-            constexpr int NW = decltype(nwc)::value;
-            const int sm = static_cast<int>(attn_smem(NW));
-            cudaFuncSetAttribute(attention_tc_kernel<true, false, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
-            cudaFuncSetAttribute(attention_tc_kernel<false, false, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
-            cudaFuncSetAttribute(attention_tc_kernel<true, true, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
-            cudaFuncSetAttribute(attention_tc_kernel<false, true, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
-        };
-        if (nw == 4) set(std::integral_constant<int, 4>{});
-        else set(std::integral_constant<int, 2>{});
-        configured_nw = nw;
+    if (n_head <= 0 || n_head_kv <= 0 || (n_head % n_head_kv) != 0 || T <= 0) return;
+    int nw = attn_warps();
+    static KernelSmemCache c_tt4, c_ft4, c_tf4, c_ff4;
+    static KernelSmemCache c_tt2, c_ft2, c_tf2, c_ff2;
+    auto ensure_nw = [&](int n) {
+        const size_t sm = attn_smem(n);
+        if (n == 4) {
+            return c_tf4.ensure(attention_tc_kernel<true, false, 4>, sm) &&
+                   c_ff4.ensure(attention_tc_kernel<false, false, 4>, sm) &&
+                   c_tt4.ensure(attention_tc_kernel<true, true, 4>, sm) &&
+                   c_ft4.ensure(attention_tc_kernel<false, true, 4>, sm);
+        }
+        return c_tf2.ensure(attention_tc_kernel<true, false, 2>, sm) &&
+               c_ff2.ensure(attention_tc_kernel<false, false, 2>, sm) &&
+               c_tt2.ensure(attention_tc_kernel<true, true, 2>, sm) &&
+               c_ft2.ensure(attention_tc_kernel<false, true, 2>, sm);
+    };
+    if (!ensure_nw(nw)) {
+        if (nw == 4 && ensure_nw(2)) nw = 2;
+        else return;
     }
     const dim3 grid(static_cast<unsigned>((T + nw * 16 - 1) / (nw * 16)), static_cast<unsigned>(n_head));
     const int vpg = n_head_kv * 256 * 256;
@@ -849,11 +861,9 @@ void attention_rows_window(const float* q, const __half* kwin, const __half* vwi
 }
 
 void kv_expand_window(const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, __half* kw, __half* vw, int k0,
-                      int n_rows, int valid_end, int n_head_kv, int wp, cudaStream_t s, const int* pt,
-                      int res_pages, const int8_t* hkq, const uint16_t* hks, const int8_t* hvq, const uint16_t* hvs) {
+                      int n_rows, int valid_end, int n_head_kv, int wp, cudaStream_t s, const int* pt) {
     kv_expand_kernel<false><<<dim3(static_cast<unsigned>(n_rows / 32), static_cast<unsigned>(n_head_kv)), 256, 0, s>>>(kq, ks, vq, vs, kw, vw, k0,
-                                                                                                                 valid_end, n_head_kv, wp, pt,
-                                                                                                                 res_pages, hkq, hks, hvq, hvs);
+                                                                                                                 valid_end, n_head_kv, wp, pt);
 }
 
 void kv_expand_window_q4(const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, __half* kw, __half* vw, int k0,
@@ -920,7 +930,7 @@ void moe_combine_rows(float* x, const float* dn, const int32_t* pos_of, const fl
         return;
     }
     moe_combine_rows_kernel<<<dim3(static_cast<unsigned>((n + 255) / 256), static_cast<unsigned>(T)), 256, 0, s>>>(
-        x, dn, pos_of, wts, shared, sg, n, n_used);
+        x, dn, pos_of, wts, shared, sg, n, n_used, overwrite);
 }
 
 }  // namespace limbo::cuda::ops

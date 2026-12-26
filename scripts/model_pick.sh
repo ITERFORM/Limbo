@@ -117,7 +117,7 @@ if env:
 
 argv = m.get("argv") or []
 if m.get("engine") and argv:
-    binp = f"$root/build-gpuserve/bin/tools/{m['engine']}" if m["engine"].startswith("limbo_serve") else m["engine"]
+    binp = f"$root/build/bin/tools/{m['engine']}" if m["engine"].startswith("limbo_serve") else m["engine"]
     prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in real.items())
     argv = [resolved if a == "{path}" else home(a) for a in argv]
     print("\ncommand:")

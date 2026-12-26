@@ -75,28 +75,15 @@ void AnswerReserveGuard::clear_request(int request_id) {
 }
 
 bool AnswerReserveGuard::detect_repeated_ngrams(const std::string& text, int ngram_size, int threshold) const {
-    // Simple n-gram detection
-    // In the full implementation, this would use more sophisticated algorithms
+    if (ngram_size <= 0 || threshold <= 0) return false;
+    const size_t n = static_cast<size_t>(ngram_size);
+    const size_t t = static_cast<size_t>(threshold);
+    if (text.size() < n || text.size() < n * t) return false;
     
-    if (text.size() < static_cast<size_t>(ngram_size) * static_cast<size_t>(threshold)) {
-        return false;
-    }
-    
-    // Count n-gram occurrences
     std::unordered_map<std::string, int> ngram_counts;
-    
-    for (size_t i = 0; i <= text.size() - ngram_size; ++i) {
-        std::string ngram = text.substr(i, ngram_size);
-        ngram_counts[ngram]++;
+    for (size_t i = 0; i <= text.size() - n; ++i) {
+        if (++ngram_counts[text.substr(i, n)] >= threshold) return true;
     }
-    
-    // Check if any n-gram appears more than the threshold
-    for (const auto& pair : ngram_counts) {
-        if (pair.second >= threshold) {
-            return true;
-        }
-    }
-    
     return false;
 }
 

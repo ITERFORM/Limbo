@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 
 namespace limbo {
@@ -46,13 +47,20 @@ std::string human_bytes(uint64_t bytes) {
     return buf;
 }
 
+std::mutex& vision_slot_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 }  // namespace
 
 void register_vision_backend(VisionTowerBackend* backend) {
+    std::lock_guard<std::mutex> lock(vision_slot_mutex());
     slot() = backend ? std::unique_ptr<VisionTowerBackend>(backend) : std::unique_ptr<VisionTowerBackend>();
 }
 
 VisionTowerBackend* vision_backend() {
+    std::lock_guard<std::mutex> lock(vision_slot_mutex());
     if (!slot()) slot() = std::make_unique<CpuRefVisionBackend>();
     return slot().get();
 }

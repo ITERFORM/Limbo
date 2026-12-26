@@ -828,9 +828,11 @@ int act_block(uint32_t type) {
 
 bool gemv_cols(Isa isa, uint32_t type, const uint8_t* W, uint64_t row_bytes, int nrows, const ActQ& a,
                const int* cols, int ncols, float* y, int ldy) {
-    if (!lane_supports(type) || ncols < 1 || ncols > kMaxCols) return false;
+    if (!lane_supports(type) || ncols < 1 || ncols > kMaxCols || nrows < 0 || !cols || !W || !y) return false;
     const int be = weight_block_elems(type);
-    if (a.blk != act_block(type) || a.K % be != 0) return false;
+    if (a.K <= 0 || a.K > 16384 || a.blk != act_block(type) || a.K % be != 0) return false;
+    for (int c = 0; c < ncols; ++c)
+        if (cols[c] < 0 || cols[c] >= a.ncols) return false;
     if (isa == Isa::Scalar) {
         gemv_scalar(type, be, W, row_bytes, nrows, a, cols, ncols, y, ldy);
         return true;
@@ -870,7 +872,8 @@ void quant_plane_scalar(const float* in, float* res, int K, int blk, int8_t* q, 
         d[b] = dd;
         for (int i = 0; i < blk; ++i) {
             const float x = in[b * blk + i];
-            const long v = std::lrintf(x * inv);
+            const float s = x * inv;
+            const long v = std::isfinite(s) ? std::clamp(std::lrintf(s), -127L, 127L) : 0L;
             q[b * blk + i] = int8_t(v);
             res[b * blk + i] = x - dd * float(v);
         }
@@ -900,9 +903,14 @@ LIMBO_AVX2 void quant_plane_avx2(const float* in, float* res, int K, int blk, in
         const __m256 vinv = _mm256_set1_ps(inv), vd = _mm256_set1_ps(dd);
         for (int i = 0; i < blk; i += 32) {
             __m256i v[4];
+            const __m256 v_lo = _mm256_set1_ps(-127.0f), v_hi = _mm256_set1_ps(127.0f);
             for (int t = 0; t < 4; ++t) {
                 const __m256 xv = _mm256_loadu_ps(x + i + 8 * t);
-                v[t] = _mm256_cvtps_epi32(_mm256_mul_ps(xv, vinv));
+                __m256 sv = _mm256_mul_ps(xv, vinv);
+                // Replace NaNs with 0 and clamp to [-127, 127] so psign never sees -128.
+                sv = _mm256_and_ps(sv, _mm256_cmp_ps(sv, sv, _CMP_ORD_Q));
+                sv = _mm256_max_ps(v_lo, _mm256_min_ps(v_hi, sv));
+                v[t] = _mm256_cvtps_epi32(sv);
                 _mm256_storeu_ps(res + b * blk + i + 8 * t, _mm256_fnmadd_ps(_mm256_cvtepi32_ps(v[t]), vd, xv));
             }
             const __m256i p01 = _mm256_packs_epi32(v[0], v[1]), p23 = _mm256_packs_epi32(v[2], v[3]);

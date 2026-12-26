@@ -178,7 +178,9 @@ void pick_r(const uint8_t* W, const uint8_t* W2, uint64_t rb, const float* x, co
 
 bool q6k_launch(const void* W, const void* W2, const float* x, const float* x2, int x_stride, float* y, float* y2, int y_stride, int n_out,
                 int n_in, int C, bool accumulate, int n_z, cudaStream_t s) {
-    if (n_in % 512 != 0 || n_out <= 0 || C < 1 || C > 8 || n_z < 1 || n_z > 2) return false;
+    if (!x || n_in % 512 != 0 || n_out <= 0 || C < 1 || C > 8 || n_z < 1 || n_z > 2) return false;
+    if ((x_stride & 3) != 0 || ((reinterpret_cast<uintptr_t>(x)) & 15u) != 0) return false;
+    if (x2 && ((reinterpret_cast<uintptr_t>(x2)) & 15u) != 0) return false;
     const uint64_t rb = static_cast<uint64_t>(n_in / 256) * 210;
     const int nsb = n_in / 256;
     const uint8_t* w = static_cast<const uint8_t*>(W);

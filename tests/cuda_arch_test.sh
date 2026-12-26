@@ -35,6 +35,7 @@ EOF
     chmod +x "$1/nvcc"
 }
 mknvcc "$T/n134" 13.4
+mknvcc "$T/n134_real" 13.4 "75 80 86 89 90 100 120"  # CUDA 13 dropped sm_61/sm_70
 mknvcc "$T/n124" 12.4 "75 80 86 89 90"       # no Blackwell yet
 mknvcc "$T/n120" 12.0
 mknvcc "$T/n118" 11.8
@@ -88,7 +89,13 @@ check "has f 'code=sm_89' && ! has f 'sm_52'" "5.2 beside 8.9: only 8.9 is built
 check "has i 'ignoring sm_52'" "5.2 beside 8.9: the ignored GPU is named"
 SMI="6.1"; f=$(flags); i=$(info)
 check "has f 'code=sm_61' && has f 'code=compute_61'" "6.1 (Pascal): SASS and PTX for sm_61"
-SMI="7.5"; f=$(flags); i=$(info)
+NV=n134_real; SMI="6.1"; i=$(info); out=$(mk cuda); rc=$?
+check "has i 'limbo cuda: off' && has i 'dropped by nvcc 13.4' && ! has i 'newer than'" "6.1 under CUDA 13 (no sm_61): off as dropped, not newer"
+check "[ $rc -ne 0 ] && has out 'dropped by nvcc 13.4'" "6.1 under CUDA 13: make cuda fails with CUDA 12.x hint"
+SMI=$(printf '6.1\n8.9'); f=$(flags); i=$(info)
+check "has f 'code=sm_89' && has f 'code=compute_89' && ! has f 'sm_61'" "6.1 beside 8.9 under CUDA 13: builds 8.9 only"
+check "has i 'ignoring sm_61' && has i 'dropped by nvcc 13.4'" "6.1 beside 8.9 under CUDA 13: explains sm_61 was dropped"
+NV=n134; SMI="7.5"; f=$(flags); i=$(info)
 check "has f 'code=sm_75' && has f 'code=compute_75'" "7.5 (Turing): SASS and PTX for sm_75"
 
 echo "== no GPU visible (a CI box, a container)"

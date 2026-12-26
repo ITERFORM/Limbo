@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #include "limbo/qsa_multi_cta.hpp"
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 
 namespace limbo {
@@ -18,7 +19,7 @@ QsaMultiCtaResult QsaMultiCtaTopK::compute_top_k_single_cta(const float* scores,
     QsaMultiCtaResult result;
     result.is_multi_cta = false;
     
-    if (num_scores <= 0) {
+    if (!scores || num_scores <= 0 || config_.top_k <= 0) {
         return result;
     }
     
@@ -26,9 +27,12 @@ QsaMultiCtaResult QsaMultiCtaTopK::compute_top_k_single_cta(const float* scores,
     std::vector<int> indices(num_scores);
     std::iota(indices.begin(), indices.end(), 0);
     
-    // Sort by score in descending order
+    // NaN-safe strict weak ordering: finite/larger scores first, NaNs last, lower index on tie.
     std::sort(indices.begin(), indices.end(), [&](int a, int b) {
-        return scores[a] > scores[b];
+        const bool na = std::isnan(scores[a]), nb = std::isnan(scores[b]);
+        if (na != nb) return !na;
+        if (scores[a] != scores[b]) return scores[a] > scores[b];
+        return a < b;
     });
     
     // Take top-k
@@ -82,7 +86,9 @@ QsaMultiCtaResult QsaMultiCtaTopK::compute_top_k_warp_aggregation(const float* s
     
     // For now, just use the single-CTA implementation
     // In the full implementation, this would use warp-level aggregation
-    return compute_top_k_single_cta(scores, num_scores);
+    QsaMultiCtaResult single_result = compute_top_k_single_cta(scores, num_scores);
+    single_result.is_multi_cta = true;
+    return single_result;
 }
 
 bool QsaMultiCtaTopK::should_use_multi_cta(int num_scores) const {

@@ -14,7 +14,9 @@ ORACLE="${2:-$HOME/projects/llama.cpp/build/bin/llama-tokenize}"
 CORPUS="${3:-$(dirname "$0")/../bench/corpus}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LIMBO="${TOK_DUMP:-$ROOT/build/bin/tools/tok_dump}"
-JOBS="${TOK_JOBS:-$(( $(nproc) / 2 ))}"
+_half_cores=$(( $(nproc) / 2 ))
+[ "$_half_cores" -ge 1 ] || _half_cores=1
+JOBS="${TOK_JOBS:-$_half_cores}"
 
 [ -x "$LIMBO" ] || { echo "tok_compare: build first: make tools (or set TOK_DUMP)" >&2; exit 2; }
 [ -x "$ORACLE" ] || { echo "tok_compare: no oracle at $ORACLE" >&2; exit 2; }

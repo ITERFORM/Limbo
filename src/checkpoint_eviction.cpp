@@ -39,6 +39,8 @@ void CheckpointEviction::set_status(uint64_t checkpoint_id, CheckpointStatus sta
     auto it = checkpoints_.find(checkpoint_id);
     if (it != checkpoints_.end()) {
         it->second.status = status;
+        it->second.is_active = (status == CheckpointStatus::Active);
+        it->second.is_pinned = (status == CheckpointStatus::Pinned);
     }
 }
 
@@ -48,7 +50,11 @@ void CheckpointEviction::pin(uint64_t checkpoint_id, bool pinned) {
     auto it = checkpoints_.find(checkpoint_id);
     if (it != checkpoints_.end()) {
         it->second.is_pinned = pinned;
-        it->second.status = pinned ? CheckpointStatus::Pinned : CheckpointStatus::Idle;
+        if (it->second.status != CheckpointStatus::Parked) {
+            it->second.status = it->second.is_pinned ? CheckpointStatus::Pinned
+                              : it->second.is_active ? CheckpointStatus::Active
+                                                     : CheckpointStatus::Idle;
+        }
     }
 }
 
@@ -58,7 +64,11 @@ void CheckpointEviction::activate(uint64_t checkpoint_id, bool active) {
     auto it = checkpoints_.find(checkpoint_id);
     if (it != checkpoints_.end()) {
         it->second.is_active = active;
-        it->second.status = active ? CheckpointStatus::Active : CheckpointStatus::Idle;
+        if (it->second.status != CheckpointStatus::Parked) {
+            it->second.status = it->second.is_pinned ? CheckpointStatus::Pinned
+                              : it->second.is_active ? CheckpointStatus::Active
+                                                     : CheckpointStatus::Idle;
+        }
     }
 }
 
@@ -75,6 +85,7 @@ EvictionResult CheckpointEviction::evict_one() {
     // 2. Never evict active prompt-end checkpoints if alternatives exist
     // 3. Prefer smaller checkpoints to minimize impact
     
+    bool found = false;
     uint64_t best_victim = 0;
     size_t best_bytes = 0;
     CheckpointType best_type = CheckpointType::Decode;
@@ -88,7 +99,8 @@ EvictionResult CheckpointEviction::evict_one() {
         
         // Prefer non-prompt-end checkpoints
         if (meta.type != CheckpointType::PromptEnd) {
-            if (best_victim == 0 || meta.bytes < best_bytes) {
+            if (!found || meta.bytes < best_bytes) {
+                found = true;
                 best_victim = id;
                 best_bytes = meta.bytes;
                 best_type = meta.type;
@@ -97,7 +109,7 @@ EvictionResult CheckpointEviction::evict_one() {
     }
     
     // If no non-prompt-end alternative, try prompt-end (but only if no active prompt-end exists)
-    if (best_victim == 0) {
+    if (!found) {
         bool has_active_prompt_end = false;
         for (const auto& [id, meta] : checkpoints_) {
             if (meta.type == CheckpointType::PromptEnd && meta.is_active) {
@@ -111,7 +123,8 @@ EvictionResult CheckpointEviction::evict_one() {
                 if (meta.is_pinned || meta.is_active) continue;
                 if (meta.status == CheckpointStatus::Parked) continue;
                 
-                if (best_victim == 0 || meta.bytes < best_bytes) {
+                if (!found || meta.bytes < best_bytes) {
+                    found = true;
                     best_victim = id;
                     best_bytes = meta.bytes;
                     best_type = meta.type;
@@ -120,7 +133,7 @@ EvictionResult CheckpointEviction::evict_one() {
         }
     }
     
-    if (best_victim != 0) {
+    if (found) {
         auto it = checkpoints_.find(best_victim);
         if (it != checkpoints_.end()) {
             result.success = true;
@@ -219,6 +232,7 @@ AsyncParkManager::~AsyncParkManager() {
 }
 
 void AsyncParkManager::start() {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
     if (running_) return;
     
     running_ = true;
@@ -226,9 +240,11 @@ void AsyncParkManager::start() {
 }
 
 void AsyncParkManager::stop() {
-    if (!running_) return;
-    
-    running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_ && !worker_.joinable()) return;
+        running_ = false;
+    }
     queue_cv_.notify_all();
     
     if (worker_.joinable()) {
@@ -302,7 +318,7 @@ void AsyncParkManager::wait_idle() {
 }
 
 void AsyncParkManager::worker_thread() {
-    while (running_) {
+    while (true) {
         ParkJob job;
         
         {

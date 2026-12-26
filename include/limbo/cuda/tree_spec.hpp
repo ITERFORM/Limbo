@@ -130,8 +130,8 @@ inline int ctz64(uint64_t x) noexcept {
 // of the first rejection.
 LIMBO_TREE_HD inline TreeCommit tree_accept_path(const TreeSpec& ts, const char* kept, int* count_out) noexcept {
     TreeCommit c{};
-    if (ts.num_nodes < 1) {
-        *count_out = 0;
+    if (!kept || !count_out || ts.num_nodes < 1 || ts.num_nodes > kMaxTreeNodes) {
+        if (count_out) *count_out = 0;
         return c;
     }
     // The root is the first node with no parent. In a well-formed tree there is exactly one.
@@ -142,10 +142,16 @@ LIMBO_TREE_HD inline TreeCommit tree_accept_path(const TreeSpec& ts, const char*
 
     int n = 0;
     int cur = root;
+    uint64_t visited = 0;
     // Walk: keep the root if it was kept, then descend into the unique kept child while children were kept.
-    if (kept[cur]) c.path[n++] = cur;
-    else { *count_out = 0; return c; }
-    for (;;) {
+    if (kept[cur]) {
+        c.path[n++] = cur;
+        visited |= uint64_t(1) << cur;
+    } else {
+        *count_out = 0;
+        return c;
+    }
+    while (n < kMaxCommitTokens) {
         // Find the kept child of cur. A tree node has at most one kept child on the accepted path (the target is greedy:
         // at most one continuation is kept), so the first kept child wins and ties break to the lower node index.
         int next = -1;
@@ -153,10 +159,11 @@ LIMBO_TREE_HD inline TreeCommit tree_accept_path(const TreeSpec& ts, const char*
         while (m) {
             int j = ctz64(m);
             m &= m - 1;
-            if (j < ts.num_nodes && kept[j]) { next = j; break; }
+            if (j < ts.num_nodes && !(visited & (uint64_t(1) << j)) && kept[j]) { next = j; break; }
         }
         if (next < 0) break;
         c.path[n++] = next;
+        visited |= uint64_t(1) << next;
         cur = next;
     }
     c.count = n;

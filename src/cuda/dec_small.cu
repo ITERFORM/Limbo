@@ -22,12 +22,12 @@ __device__ __forceinline__ T wsum(T v) {
 }
 __device__ __forceinline__ bool better_s(float v1, int i1, float v2, int i2) { return v1 > v2 || (v1 == v2 && i1 < i2); }
 
-// y = x * inv(rms(x)) * w with the sum of squares in double, as the reference. grid T, block 256, n <= NI * 1024 floats per
+// y = x * inv(rms(x)) * w with the sum of squares in double, matching ops::rmsnorm so step_rows stays bit-identical to step. grid T, block 256, n <= NI * 1024 floats per
 // row: every thread owns NI float4 (elements 4t.. and 1024 + 4t.. for NI = 2) and its weight values are loaded before the reduction.
 template <int NI>
 __global__ void __launch_bounds__(256) rmsnorm_k(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int n,
                                                  float eps, int y_stride, int x_stride) {
-    __shared__ float sm[8];
+    __shared__ double sm[8];
     const int t = threadIdx.x;
     // blockIdx.y: the segment of the row (a hyper-connection stack's stream), each with its own weights
     x += static_cast<int64_t>(blockIdx.x) * x_stride + static_cast<int64_t>(blockIdx.y) * n;
@@ -41,21 +41,21 @@ __global__ void __launch_bounds__(256) rmsnorm_k(const float* __restrict__ x, co
         xv[i] = j < nv ? *reinterpret_cast<const float4*>(x + 4 * j) : make_float4(0.f, 0.f, 0.f, 0.f);
         wv[i] = j < nv ? __ldg(reinterpret_cast<const float4*>(w + 4 * j)) : make_float4(0.f, 0.f, 0.f, 0.f);
     }
-    float ss = 0.f;
+    double ss = 0;
 #pragma unroll
     for (int i = 0; i < NI; ++i) {
-        ss = fmaf(xv[i].x, xv[i].x, ss);
-        ss = fmaf(xv[i].y, xv[i].y, ss);
-        ss = fmaf(xv[i].z, xv[i].z, ss);
-        ss = fmaf(xv[i].w, xv[i].w, ss);
+        ss += static_cast<double>(xv[i].x) * xv[i].x;
+        ss += static_cast<double>(xv[i].y) * xv[i].y;
+        ss += static_cast<double>(xv[i].z) * xv[i].z;
+        ss += static_cast<double>(xv[i].w) * xv[i].w;
     }
     ss = wsum(ss);
     if ((t & 31) == 0) sm[t >> 5] = ss;
     __syncthreads();
-    float tot = 0.f;
+    double tot = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) tot += sm[i];
-    const float inv = rsqrtf(tot / static_cast<float>(n) + eps);
+    const float inv = static_cast<float>(1.0 / sqrt(tot / n + static_cast<double>(eps)));
 #pragma unroll
     for (int i = 0; i < NI; ++i) {
         const int j = t + i * 256;
@@ -181,17 +181,16 @@ __global__ void __launch_bounds__(32) topk_k(const float* __restrict__ logits, i
 
 bool rmsnorm(const float* x, const float* w, float* y, int n, float eps, int T, cudaStream_t s, int y_stride,
              int x_stride, int segs) {
-    if (n % 4 != 0 || n > 16384 || T < 1 || segs < 1) return false;
+    if (n <= 0 || n % 4 != 0 || n > 16384 || T < 1 || segs < 1) return false;
     const int ys = y_stride > 0 ? y_stride : n;
-    // x_stride 0 keeps the rows contiguous (every existing caller); a qwen4exp hyper-connection read passes the
-    // stack's row pitch, because its 4 residual streams are interleaved inside each row.
     const int xs = x_stride > 0 ? x_stride : n;
+    if ((ys & 3) != 0 || (xs & 3) != 0) return false;
     const dim3 g(static_cast<unsigned>(T), static_cast<unsigned>(segs));
     if (n <= 2048) rmsnorm_k<2><<<g, 256, 0, s>>>(x, w, y, n, eps, ys, xs);
     else if (n <= 4096) rmsnorm_k<4><<<g, 256, 0, s>>>(x, w, y, n, eps, ys, xs);
     else if (n <= 8192) rmsnorm_k<8><<<g, 256, 0, s>>>(x, w, y, n, eps, ys, xs);
     else rmsnorm_k<16><<<g, 256, 0, s>>>(x, w, y, n, eps, ys, xs);
-    return true;
+    return cudaGetLastError() == cudaSuccess;
 }
 
 namespace {
@@ -213,7 +212,7 @@ void f32_cols_launch(int C, dim3 grid, const float* W0, const float* W1, const f
 
 bool f32_cols(const float* W0, const float* W1, const float* x, int x_stride, float* y0, float* y1, int y_stride, int n_out, int n_in, int C,
               int n_z, cudaStream_t s) {
-    if (n_in % 4 != 0 || n_in > 8192 || C < 1 || C > kMaxRows || n_z < 1 || n_z > 2) return false;
+    if (n_in <= 0 || n_in % 4 != 0 || n_in > 8192 || (x_stride & 3) != 0 || n_out < 1 || C < 1 || C > kMaxRows || n_z < 1 || n_z > 2) return false;
     const dim3 grid(static_cast<unsigned>(n_out), static_cast<unsigned>(n_z));
     if (n_in <= 2048) f32_cols_launch<4>(C, grid, W0, W1, x, x_stride, y0, y1, y_stride, n_in, s);
     else if (n_in <= 4096) f32_cols_launch<8>(C, grid, W0, W1, x, x_stride, y0, y1, y_stride, n_in, s);
@@ -222,7 +221,7 @@ bool f32_cols(const float* W0, const float* W1, const float* x, int x_stride, fl
 }
 
 bool topk(const float* logits, int n, int k, int T, int32_t* ids, float* wts, cudaStream_t s) {
-    if (n > 512 || k < 1 || k > 32 || T < 1) return false;
+    if (n <= 0 || n > 512 || k < 1 || k > 32 || k > n || T < 1) return false;
     if (n <= 256) topk_k<8><<<T, 32, 0, s>>>(logits, n, k, ids, wts);
     else topk_k<16><<<T, 32, 0, s>>>(logits, n, k, ids, wts);   // qwen4exp's MTP layer routes over 512
     return cudaGetLastError() == cudaSuccess;

@@ -96,7 +96,7 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
         return nullptr;
     }
     // a two-page pool: the real one is sized once the budget is known; the q4e slab leaves the MTP block's room only if it loads
-    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots), plan.max_ctx, plan.kv_resident);
+    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots), plan.max_ctx);
     if (!b->gpu_) return nullptr;
     b->n_ctx_ = n_ctx;
     {
@@ -136,12 +136,7 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
         const int ck = std::max(0, plan.checkpoints);
         const int want = std::max(1, plan.slots);
         const int want_pages = (n_ctx + 255) / 256 + want;
-        const bool kv_spill = (plan.kv_resident > 0 && q4e && q4e_fmt == KvFormat::Q8);
-        const int res_pages_cap = kv_spill ? std::min(want_pages, (plan.kv_resident + 255) / 256 + want) : 0;
-        auto pool_b = [&](KvFormat f, int pages) {
-            const int vp = (kv_spill && f == KvFormat::Q8) ? std::min(pages, res_pages_cap) : pages;
-            return g.kv_pool_bytes(f, vp);
-        };
+        auto pool_b = [&](KvFormat f, int pages) { return g.kv_pool_bytes(f, pages); };
         auto others = [&](int slots) { return uint64_t(slots - 1) * slot_b + uint64_t(slots) * uint64_t(ck) * snap; };
         const uint64_t mtp = use_mtp ? mtp_bytes_estimate(*b->model_, n_ctx) : 0;
         const bool batched = want > 1 && !g.is_q4e();
@@ -223,8 +218,7 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
             }
             slots = 1;
         }
-        const int res_pg = (kv_spill && pick == KvFormat::Q8 && res_pages_cap < pages) ? res_pages_cap : 0;
-        if ((pick != g.kv_format() || pages != g.pool_pages() || res_pg != (g.resident_pages() < g.pool_pages() ? g.resident_pages() : 0)) && !g.set_pool(pick, pages, res_pg)) {
+        if ((pick != g.kv_format() || pages != g.pool_pages()) && !g.set_pool(pick, pages)) {
             if (err) *err = "cannot allocate the K/V pool";
             cudaGetLastError();
             return nullptr;
@@ -1543,8 +1537,7 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
                         }
                         const double cost_ext = spec_.t_df + spec_.t_win[k + n + 1] + 0.3;
                         if (ext_rate_ok(base_rate, e_ext / cost_ext, spec_.ext_gate_)) {
-                            src = Dflash;  // stays Dflash: the window is extended, the learn path is the same
-                            k = k + n;     // the window now checks k neural + n suffix drafts
+                            src = Dflash;  // stays Dflash: the window is extended via kw = k + ext_n below
                         } else {
                             ext_n = 0;
                         }
@@ -1575,9 +1568,9 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     int32_t w[9];
     w[0] = fed;
     for (int j = 1; j <= k; ++j) w[j] = d[j];
-    // LSP-03: the tail extension's tokens join the window after the neural drafts. The window is now k + ext_n rows; the
-    // check loop below walks all of them, and the learn path records the extension's acceptance on the long-match class.
+    // LSP-03: the tail extension's tokens join the window after the neural drafts. Clamp so kw <= 8 (d/w have 9 slots).
     if (ext_n > 0) {
+        if (k + ext_n > 8) ext_n = std::max(0, 8 - k);
         for (int j = 1; j <= ext_n; ++j) d[k + j] = ext_t[j - 1];
         for (int j = 1; j <= ext_n; ++j) w[k + j] = ext_t[j - 1];
     }
@@ -1615,18 +1608,13 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         df_learn(k, m, dconf);
         ++spec_.df_cycles;
         spec_.df_drafted += k;
-        spec_.df_accepted += m;
+        spec_.df_accepted += std::min(m, k);
         if (!q4e) spec_.base = pos;
-        learn(spec_.s_dfw, spec_.t_df + spec_.t_win[k + 1] + 0.3, 0.15);
-        // LSP-03: the tail extension's acceptance is recorded on the long-match class (the same class the wide cycle
-        // prices on), so the corpus's continuation gets its own EMA rather than polluting the neural one. ext_fires counts
-        // only extensions the check actually kept a token of: a tail that was all rejected moved nothing and is not a fire.
+        learn(spec_.s_dfw, spec_.t_df + spec_.t_win[kw + 1] + 0.3, 0.15);
         if (ext_n > 0) {
-            const int ext_kept = std::min(ext_n, std::max(0, m - (k - ext_n)));  // k grew with the tail: the tail is drafts k - ext_n + 1..k
+            const int ext_kept = std::min(ext_n, std::max(0, m - k));
             if (ext_kept > 0) {
                 ++spec_.ext_fires;
-                // the tail's first position is draft k - ext_n + 1, i.e. acc_ng[3][1]; the kept prefix is ext_kept, so
-                // positions 1..ext_kept are hits and the next one (if any) is the single negative example, as df_learn does.
                 for (int j = 1; j <= std::min(ext_n, ext_kept + 1); ++j)
                     spec_.acc_ng[3][j] = 0.85 * spec_.acc_ng[3][j] + 0.15 * (j <= ext_kept ? 1.0 : 0.0);
             }
@@ -1646,7 +1634,7 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     }
     spec_.tokens += m + 1;
     if (ix && m > 0) ix->put(pos + 1, d + 1, m, true);  // the sampled token goes in as the next call's `fed`
-    spec_.prev.assign(w, w + k + 1);
+    spec_.prev.assign(w, w + kw + 1);
     spec_.R = m + 1;
     spec_.c = next;
     spec_.next_pos = pos + m + 1;

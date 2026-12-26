@@ -26,6 +26,7 @@ bool PrefillStaging::init(size_t buffer_size, bool use_vmm) {
         banks_[i].done_event = 0;
     }
     
+    if (buffer_size > static_cast<size_t>(-1) / 2) return false;
     total_capacity_ = buffer_size * 2;
     initialized_ = true;
     

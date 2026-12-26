@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "limbo/cuda/arch_caps.hpp"
 #include "limbo/cuda/backends.hpp"
 #include "limbo/downweight_overlap.hpp"
 #include "limbo/l2_cache_policy.hpp"
@@ -34,21 +35,28 @@ class CudaL2WindowBackend : public L2WindowBackend {
 public:
     bool set_window(void* stream, void* base, size_t bytes, float hit_ratio) override {
         if (!stream || !base || bytes == 0) return false;
+        if (!DeviceCaps::current().has_l2_persist()) return false;
         cudaStreamAttrValue attr{};
         attr.accessPolicyWindow.base_ptr = base;
         attr.accessPolicyWindow.num_bytes = bytes;
         attr.accessPolicyWindow.hitRatio = std::clamp(hit_ratio, 0.0f, 1.0f);
         attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
         attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
-        return cudaStreamSetAttribute(reinterpret_cast<cudaStream_t>(stream),
-                                      cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess;
+        if (cudaStreamSetAttribute(reinterpret_cast<cudaStream_t>(stream),
+                                   cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return true;
     }
 
     void clear_window(void* stream) override {
-        if (!stream) return;
+        if (!stream || !DeviceCaps::current().has_l2_persist()) return;
         cudaStreamAttrValue attr{};  // zeroed: normal hit/miss, empty range
-        (void)cudaStreamSetAttribute(reinterpret_cast<cudaStream_t>(stream),
-                                     cudaStreamAttributeAccessPolicyWindow, &attr);
+        if (cudaStreamSetAttribute(reinterpret_cast<cudaStream_t>(stream),
+                                   cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
     }
 };
 
@@ -127,13 +135,14 @@ bool register_pipeline_backends() {
     // per start (scripts/l2_carve_bench.sh): off 1067 tok/s, 0.5 MiB 1068 (+0.1%), 1 MiB 981
     // (-8.1%), 16 MiB 972 (-8.9%). The old l2/2 default (16 MiB here) cost ~9% of prefill.
     constexpr size_t kDefaultCarve = 512u * 1024u;
-    int l2_bytes = 0, max_persist = 0;
-    (void)cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, 0);
-    (void)cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, 0);
+    const DeviceCaps caps = DeviceCaps::current();
+    int l2_bytes = 0;
+    if (cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, caps.device_id) != cudaSuccess) (void)cudaGetLastError();
+    const int max_persist = caps.max_persist_l2;
     size_t carve = std::min<size_t>(size_t(max_persist), kDefaultCarve);
     if (const char* e = std::getenv("LIMBO_L2_CARVE_MIB")) {
         const long mib = std::atol(e);
-        carve = mib <= 0 ? 0 : size_t(mib) * (1024u * 1024u);
+        carve = mib <= 0 ? 0 : std::min<size_t>(size_t(max_persist), size_t(mib) * (1024u * 1024u));
     }
     if (max_persist > 0 && l2_bytes > 0 && carve > 0) {
         if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, carve) != cudaSuccess)

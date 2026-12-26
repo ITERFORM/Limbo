@@ -81,7 +81,7 @@ public:
     std::vector<std::string> explain() const;
     
     // Get the memory configuration
-    const MemoryConfig& get_config() const;
+    MemoryConfig get_config() const;
 
 private:
     MemoryConfig config_;
@@ -91,7 +91,7 @@ private:
     int64_t estimate_weight_bytes() const;
     int64_t estimate_kv_bytes(KVLayersKind kind, KVFormat format, int sequence_length) const;
     int64_t estimate_activation_bytes(int batch_size, int sequence_length) const;
-    MemoryTier select_residency_tier(int bytes) const;
+    MemoryTier select_residency_tier(int64_t bytes) const;
 };
 
 // Memory doctor

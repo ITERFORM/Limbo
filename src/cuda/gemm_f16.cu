@@ -14,6 +14,7 @@
 #include "sm61_ptx.cuh"
 #include <cuda_runtime.h>
 
+#include "limbo/cuda/arch_caps.hpp"
 #include "limbo/cuda/gemm.hpp"
 
 namespace limbo::cuda {
@@ -132,6 +133,7 @@ __global__ void __launch_bounds__(128) f16_kernel(const __half* W, const int8_t*
 
 bool gemm_f16(const void* W, const int8_t* xq, const float* xs, int nt, int T, float* y, int n_out, int n_in, bool accumulate,
               cudaStream_t s) {
+    if (!DeviceCaps::current().ptx_mma_is_safe()) return false;
     if (n_in % 32 != 0 || n_out <= 0 || T <= 0 || nt < 1 || nt > 3) return false;
     const dim3 grid(static_cast<unsigned>((n_out + kRows - 1) / kRows), static_cast<unsigned>((T + kTok - 1) / kTok));
     const __half* w = static_cast<const __half*>(W);

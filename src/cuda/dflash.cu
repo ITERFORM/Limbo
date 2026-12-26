@@ -17,6 +17,7 @@
 #include <sstream>
 
 #include "dec_ops.hpp"
+#include "limbo/cuda/arch_caps.hpp"
 #include "limbo/cuda/gemv.hpp"
 #include "limbo/gguf.hpp"
 #include "limbo/jinja.hpp"
@@ -43,7 +44,41 @@ struct DArgs {
     uint64_t ring;                      // the slot's context cache (device pointer)
 };
 
-__device__ __forceinline__ float bf2f(__nv_bfloat16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ float bf2f(__nv_bfloat16 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __bfloat162float(v);
+#else
+    const uint16_t u = *reinterpret_cast<const uint16_t*>(&v);
+    return __uint_as_float(static_cast<uint32_t>(u) << 16);
+#endif
+}
+
+__device__ __forceinline__ __nv_bfloat16 f2bf(float f) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __float2bfloat16(f);
+#else
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0) {
+        u = 0x7fc00000u;
+    } else {
+        u += 0x7fffu + ((u >> 16) & 1u);
+    }
+    const uint16_t h = static_cast<uint16_t>(u >> 16);
+    return *reinterpret_cast<const __nv_bfloat16*>(&h);
+#endif
+}
+
+__device__ __forceinline__ void bf2_load2(const __nv_bfloat16* p, float& lo, float& hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(p);
+    lo = __low2float(v);
+    hi = __high2float(v);
+#else
+    const uint32_t w = *reinterpret_cast<const uint32_t*>(p);
+    lo = __uint_as_float((w & 0xffffu) << 16);
+    hi = __uint_as_float(w & 0xffff0000u);
+#endif
+}
 
 __device__ __forceinline__ float warp_sum_f(float v) {
 #pragma unroll
@@ -92,7 +127,7 @@ __device__ __forceinline__ void block_argmax_vi(float& v, int& idx, float* sv, i
 // the features of a layer's input: fp32 residual rows -> BF16 columns col0.. of the stage
 __global__ void df_capture_k(const float* __restrict__ x, int E, __nv_bfloat16* __restrict__ stage, int stride, int col0) {
     const int t = blockIdx.x;
-    for (int d = threadIdx.x; d < E; d += blockDim.x) stage[size_t(t) * stride + col0 + d] = __float2bfloat16(x[size_t(t) * E + d]);
+    for (int d = threadIdx.x; d < E; d += blockDim.x) stage[size_t(t) * stride + col0 + d] = f2bf(x[size_t(t) * E + d]);
 }
 
 // stage rows r0 .. r0 + n -> fp32 rows of `stride` columns
@@ -360,13 +395,9 @@ __global__ void df_scores_k(const float* __restrict__ tv, const int32_t* __restr
     for (int idx = threadIdx.x; idx < top_k * words; idx += blockDim.x) {
         const int j = idx / words, w = idx % words;
         const int32_t tok = ti[row * top_k + j];
-        const __nv_bfloat162 s2 = *reinterpret_cast<const __nv_bfloat162*>(succ_cb + size_t(tok) * rank + 2 * w);
-        succ[j * (rank + 1) + 2 * w] = __low2float(s2);
-        succ[j * (rank + 1) + 2 * w + 1] = __high2float(s2);
+        bf2_load2(succ_cb + size_t(tok) * rank + 2 * w, succ[j * (rank + 1) + 2 * w], succ[j * (rank + 1) + 2 * w + 1]);
         const int32_t ptok = row == 0 ? anchor : ti[(row - 1) * top_k + j];
-        const __nv_bfloat162 p2 = *reinterpret_cast<const __nv_bfloat162*>(pred_cb + size_t(ptok) * rank + 2 * w);
-        pred[j * (rank + 1) + 2 * w] = __low2float(p2);
-        pred[j * (rank + 1) + 2 * w + 1] = __high2float(p2);
+        bf2_load2(pred_cb + size_t(ptok) * rank + 2 * w, pred[j * (rank + 1) + 2 * w], pred[j * (rank + 1) + 2 * w + 1]);
     }
     for (int d = threadIdx.x; d < rank; d += blockDim.x) g[d] = gate[size_t(row) * rank + d];
     __syncthreads();
@@ -375,6 +406,30 @@ __global__ void df_scores_k(const float* __restrict__ tv, const int32_t* __restr
     const int kk = row == 0 ? 0 : k;  // position 1 has a single predecessor, the anchor
     float s = 0.0f;
     for (int d = 0; d < rank; ++d) s += succ[j * (rank + 1) + d] * (pred[kk * (rank + 1) + d] * g[d]);
+    scores[(size_t(row) * top_k + k) * top_k + j] = s + tv[row * top_k + j];
+}
+
+// Low-shared-memory fallback for df_scores_k on sm_61 (48 KB) / sm_75 (64 KB) when rank is large.
+__global__ void df_scores_glob_k(const float* __restrict__ tv, const int32_t* __restrict__ ti, const float* __restrict__ gate,
+                                 const __nv_bfloat16* __restrict__ pred_cb, const __nv_bfloat16* __restrict__ succ_cb,
+                                 const DArgs* __restrict__ args, int top_k, int rank, float* __restrict__ scores) {
+    extern __shared__ float g[];  // [rank]
+    const int row = blockIdx.x;
+    for (int d = threadIdx.x; d < rank; d += blockDim.x) g[d] = gate[size_t(row) * rank + d];
+    __syncthreads();
+    const int k = threadIdx.x / top_k, j = threadIdx.x % top_k;
+    if (k >= top_k) return;
+    const int32_t tok = ti[row * top_k + j];
+    const int32_t ptok = row == 0 ? args->anchor : ti[(row - 1) * top_k + k];
+    const __nv_bfloat16* sr = succ_cb + size_t(tok) * rank;
+    const __nv_bfloat16* pr = pred_cb + size_t(ptok) * rank;
+    float s = 0.0f;
+    for (int d = 0; d < rank; d += 2) {
+        float s0, s1, p0, p1;
+        bf2_load2(sr + d, s0, s1);
+        bf2_load2(pr + d, p0, p1);
+        s += s0 * (p0 * g[d]) + s1 * (p1 * g[d + 1]);
+    }
     scores[(size_t(row) * top_k + k) * top_k + j] = s + tv[row * top_k + j];
 }
 
@@ -1303,7 +1358,7 @@ bool Dflash::bind(uint32_t embd_type, const void* embd, uint32_t head_type, cons
         I.stage0 = nullptr;
         return false;
     }
-    I.stage_b = R * FC * sizeof(__nv_bfloat16);
+    I.stage_b = kStageRows * FC * sizeof(__nv_bfloat16);
     I.is_bound = true;
     return true;
 }
@@ -1491,10 +1546,21 @@ bool Dflash::Impl::body() {
     mark("head");
     ok &= gemv_cols(hproj.t, hproj.p, hn + H, H, gate, cc.rank, cc.rank, H, kMaxDraftRows, false, s);
     const int chunk = (nvd + kTopParts - 1) / kTopParts;
-    df_top_part_k<<<dim3(kTopParts, kMaxDraftRows), 256, size_t(chunk) * sizeof(float), s>>>(logits, nvd, chunk, cc.top_k, pv, pi);
+    const size_t top_sh = size_t(chunk) * sizeof(float);
+    static KernelSmemCache df_top_smem;
+    if (!df_top_smem.ensure(df_top_part_k, top_sh)) return false;
+    df_top_part_k<<<dim3(kTopParts, kMaxDraftRows), 256, top_sh, s>>>(logits, nvd, chunk, cc.top_k, pv, pi);
     df_top_merge_k<<<kMaxDraftRows, 256, 0, s>>>(pv, pi, cc.top_k, tv, ti);
     const size_t sh = size_t(2 * cc.top_k * (cc.rank + 1) + cc.rank) * sizeof(float);
-    df_scores_k<<<kMaxDraftRows, 256, sh, s>>>(tv, ti, gate, pred_cb, succ_cb, d_args, cc.top_k, cc.rank, scores);
+    static KernelSmemCache df_scores_smem;
+    if (df_scores_smem.ensure(df_scores_k, sh)) {
+        df_scores_k<<<kMaxDraftRows, 256, sh, s>>>(tv, ti, gate, pred_cb, succ_cb, d_args, cc.top_k, cc.rank, scores);
+    } else {
+        const size_t gsh = size_t(cc.rank) * sizeof(float);
+        static KernelSmemCache df_scores_glob_smem;
+        if (!df_scores_glob_smem.ensure(df_scores_glob_k, gsh)) return false;
+        df_scores_glob_k<<<kMaxDraftRows, 256, gsh, s>>>(tv, ti, gate, pred_cb, succ_cb, d_args, cc.top_k, cc.rank, scores);
+    }
     df_walk_k<<<1, 32, 0, s>>>(scores, ti, cc.top_k, kMaxDraftRows, res, conf);
     if (prof_on && !evs.empty()) {
         mark("select");

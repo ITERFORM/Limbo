@@ -101,22 +101,20 @@ LayerResidencyPlan ResidencyPlanner::analyze_layer(const LayerTrace& trace, int 
     LayerResidencyPlan plan;
     plan.layer_id = trace.layer_id;
     
-    // Analyze each expert
-    for (const auto& expert_pair : trace.expert_hit_count) {
-        int expert_id = expert_pair.first;
+    // Analyze every expert seen in either hit or miss counts
+    std::set<int> all_experts;
+    for (const auto& p : trace.expert_hit_count) all_experts.insert(p.first);
+    for (const auto& p : trace.expert_miss_count) all_experts.insert(p.first);
+    for (int expert_id : all_experts) {
         ExpertResidencyPlan expert_plan;
         expert_plan.expert_id = expert_id;
-        expert_plan.hit_count = expert_pair.second;
-        
+        auto hit_it = trace.expert_hit_count.find(expert_id);
+        if (hit_it != trace.expert_hit_count.end()) expert_plan.hit_count = hit_it->second;
         auto miss_it = trace.expert_miss_count.find(expert_id);
-        if (miss_it != trace.expert_miss_count.end()) {
-            expert_plan.miss_count = miss_it->second;
-        }
-        
+        if (miss_it != trace.expert_miss_count.end()) expert_plan.miss_count = miss_it->second;
         expert_plan.access_count = expert_plan.hit_count + expert_plan.miss_count;
         expert_plan.marginal_value = calculate_marginal_value(expert_id, trace);
-        expert_plan.recommend_resident = expert_plan.marginal_value > 0.0;
-        
+        expert_plan.recommend_resident = false;
         plan.experts.push_back(expert_plan);
     }
     
@@ -126,14 +124,16 @@ LayerResidencyPlan ResidencyPlanner::analyze_layer(const LayerTrace& trace, int 
                   return a.marginal_value > b.marginal_value;
               });
     
-    // Recommend number of slots based on positive marginal value experts
-    int positive_count = 0;
-    for (const auto& expert : plan.experts) {
-        if (expert.recommend_resident) {
-            ++positive_count;
+    // Recommend residency only for the top max_slots experts with positive marginal value
+    const int cap = std::max(0, max_slots);
+    int recommended = 0;
+    for (auto& expert : plan.experts) {
+        if (recommended < cap && expert.marginal_value > 0.0) {
+            expert.recommend_resident = true;
+            ++recommended;
         }
     }
-    plan.recommended_slots = std::min(positive_count, max_slots);
+    plan.recommended_slots = recommended;
     
     // Estimate expected hit rate
     uint64_t total_hits = 0;

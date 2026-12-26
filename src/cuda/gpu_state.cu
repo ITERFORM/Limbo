@@ -107,11 +107,12 @@ bool Gpu::Impl::state_ready() {
         // A pool change (set_pool / set_kv_format) freed the ring and re-allocated it (alloc_kv ->
         // alloc_swa_ring) with a fresh overlay; slot 0's ring planes went with it. Re-carve them into
         // slot 0's blob, which survived (it holds the S/hist/qsa state, not the pool).
-        if (n_swa_layers > 0 && ring_ov && st.slots[0].rk.empty()) {
+        if (n_swa_layers > 0 && ring_ov && st.slots[0].rk.empty() && st.slots[0].blob != nullptr) {
             const Sizes z = sizes_of(*this);
             if (!z.swa_ring_layer.empty()) {
-                uint8_t* at = nullptr;
-                carve_slot_ring(st.slots[0], at, st.slots[0].bytes, z.swa_ring_layer, L.size());
+                uint8_t* base = static_cast<uint8_t*>(st.slots[0].blob);
+                uint8_t* at = base;
+                carve_slot_ring(st.slots[0], base, at, st.slots[0].bytes, z.swa_ring_layer, L.size());
             }
         }
         return true;
@@ -140,9 +141,10 @@ bool Gpu::Impl::state_ready() {
         if (cudaMalloc(&blob, ring_b) == cudaSuccess) {
             st.slots[0].blob = blob;
             st.slots[0].bytes = ring_b;
-            uint8_t* at = static_cast<uint8_t*>(blob);
+            uint8_t* base = static_cast<uint8_t*>(blob);
+            uint8_t* at = base;
             cudaMemsetAsync(blob, 0, ring_b, stream);
-            carve_slot_ring(st.slots[0], at, ring_b, z.swa_ring_layer, L.size());
+            carve_slot_ring(st.slots[0], base, at, ring_b, z.swa_ring_layer, L.size());
             // The write heads of slot 0 start at 0 (alloc_swa_ring left them there).
         } else {
             cudaGetLastError();
@@ -244,11 +246,15 @@ bool Gpu::snapshot(int slot) {
         ok &= cudaMemcpyAsync(at, I.q.phist, z.phist, cudaMemcpyDeviceToDevice, I.stream) == cudaSuccess;
         at += up(z.phist);
     }
-    if (z.qring && I.ensure_qsa()) {
-        for (__half* r : I.qsa.ring) {
-            if (!r) continue;
-            ok &= cudaMemcpyAsync(at, r, z.qring, cudaMemcpyDeviceToDevice, I.stream) == cudaSuccess;
-            at += up(z.qring);
+    if (z.qring) {
+        if (!I.ensure_qsa()) {
+            ok = false;
+        } else {
+            for (__half* r : I.qsa.ring) {
+                if (!r) continue;
+                ok &= cudaMemcpyAsync(at, r, z.qring, cudaMemcpyDeviceToDevice, I.stream) == cudaSuccess;
+                at += up(z.qring);
+            }
         }
     }
     if (size_t(slot) < I.st.snap_tok.size() && !I.q.tok_hist.empty()) I.st.snap_tok[size_t(slot)] = I.q.tok_hist;
@@ -362,10 +368,10 @@ int Gpu::set_slots(int want, uint64_t keep_free_bytes) {
         // SWA ring + stash planes (LSP-09): carved from the blob after the qpool section by
         // carve_slot_ring (gpu_kv.cu), which guards the blob's room and leaves the slot without a
         // ring when it ran out. The widths are the file's per-layer KV geometry.
-        I.carve_slot_ring(h, at, blob_b, z.swa_ring_layer, n);
+        I.carve_slot_ring(h, static_cast<uint8_t*>(h.blob), at, blob_b, z.swa_ring_layer, n);
         // Limbus edge planes (LSP-08b): carved from the blob after the ring+stash, one K + transposed V
         // per full-attention layer. A no-op when the format is not Limbus.
-        I.carve_slot_edges(h, at, blob_b, n);
+        I.carve_slot_edges(h, static_cast<uint8_t*>(h.blob), at, blob_b, n);
         if (I.q4e) h.tok_hist.assign(size_t(I.n_ctx), int32_t(-1));
         if (I.df && !I.df->ensure_slot(int(I.st.slots.size()))) {  // the slot's context cache beside its state
             cudaGetLastError();
@@ -409,7 +415,9 @@ bool Gpu::Impl::select(int h) {
     // (they are per-slot, but the swap logic is complex; TODO: implement per-slot stash swap).
     if (I.ring_ov) {
         a.rk.swap(I.rk);
+        I.rk.swap(b.rk);
         a.rv.swap(I.rv);
+        I.rv.swap(b.rv);
         // Write heads: save the outgoing slot's row, load the incoming slot's.
         const int n_sl = I.ring_ov->config().n_swa_layers;
         const int cur = I.st.cur;
@@ -417,8 +425,10 @@ bool Gpu::Impl::select(int h) {
         for (int ri = 0; ri < n_sl; ++ri)
             a.ring_write_pos[ri] = I.ring_ov->write_pos(cur, ri);
         b.ring_write_pos.resize(n_sl, 0);
-        for (int ri = 0; ri < n_sl; ++ri)
-            I.ring_ov->set_write_pos(cur, ri, b.ring_write_pos[ri]);
+        for (int ri = 0; ri < n_sl; ++ri) {
+            I.ring_ov->set_write_pos(h, ri, b.ring_write_pos[ri]);
+            I.ring_ov->set_write_pos(cur, ri, a.ring_write_pos[ri]);
+        }
     }
     // the PLE chain's state travels with the slot like S and hist do (a model without a PLE has neither)
     std::swap(a.phist, I.q.phist);

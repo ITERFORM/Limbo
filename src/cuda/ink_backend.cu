@@ -183,8 +183,10 @@ int InkBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     // a sampling request needs the server's sampler on every checked row: the rows' logits cross over
     if (!pick.greedy && !S.rows &&
         cudaMallocHost(reinterpret_cast<void**>(&S.rows), size_t(InkGpu::kRows) * size_t(S.vocab) * sizeof(float)) !=
-            cudaSuccess)
+            cudaSuccess) {
+        (void)cudaGetLastError();
         S.rows = nullptr;
+    }
     const bool can = S.draft && k >= 1 && (pick.greedy || (S.rows && pick.row));
     int nd = can ? S.draft->draft(fed, pos, k, d, conf) : 0;
     // check only the drafts the drafter is sure enough of: a checked row costs about a third of a step

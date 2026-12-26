@@ -7,10 +7,13 @@
 #include "limbo/prefix_cache.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#include <unistd.h>
 
 namespace limbo {
 
@@ -22,7 +25,7 @@ namespace {
 class DefaultGpuMemBackend : public GpuMemBackend {
 public:
     bool host_alloc(void** ptr, size_t bytes) override {
-        if (bytes == 0 || ptr == nullptr) return false;
+        if (bytes == 0 || ptr == nullptr || bytes > SIZE_MAX - 4095) return false;
         const size_t rounded = (bytes + 4095) / 4096 * 4096;
         *ptr = std::aligned_alloc(4096, rounded);
         return *ptr != nullptr;
@@ -38,19 +41,34 @@ public:
     }
 };
 
+std::mutex& backend_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 std::unique_ptr<GpuMemBackend>& backend_slot() {
     static std::unique_ptr<GpuMemBackend> backend;
     return backend;
 }
 
-// Simple hash function for fingerprint fields
-uint64_t hash_string(const std::string& s) {
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    for (char c : s) {
-        hash ^= static_cast<uint64_t>(c);
-        hash *= 0x100000001b3ULL;
+bool checked_mul3(size_t a, size_t b, size_t c, size_t* out) {
+    size_t ab = 0;
+    if (__builtin_mul_overflow(a, b, &ab) || __builtin_mul_overflow(ab, c, out)) return false;
+    return true;
+}
+
+// Length-framed sequential 64-bit FNV-1a (order-sensitive, no XOR cancellation, unsigned char).
+uint64_t mix_string(uint64_t h, const std::string& s) {
+    const uint64_t len = s.size();
+    for (int i = 0; i < 8; ++i) {
+        h ^= (len >> (8 * i)) & 0xFFu;
+        h *= 0x100000001b3ULL;
     }
-    return hash;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
 }
 
 // Chunked 64-bit FNV-1a over the payload: 8 bytes at a time (unaligned u64 read via memcpy),
@@ -77,29 +95,38 @@ uint64_t chunked_fnv1a(const void* data, size_t bytes) {
 }  // namespace
 
 void register_gpu_mem_backend(GpuMemBackend* backend) {
+    std::lock_guard<std::mutex> lock(backend_mutex());
     backend_slot() = backend ? std::unique_ptr<GpuMemBackend>(backend) : std::unique_ptr<GpuMemBackend>();
 }
 
 GpuMemBackend* gpu_mem_backend() {
+    std::lock_guard<std::mutex> lock(backend_mutex());
     if (!backend_slot()) backend_slot() = std::make_unique<DefaultGpuMemBackend>();
     return backend_slot().get();
 }
 
 uint64_t PrefixFingerprint::hash() const {
-    uint64_t h = 0;
-    h ^= hash_string(model_revision);
-    h ^= hash_string(tokenizer_version);
-    h ^= hash_string(arch_config_hash);
-    h ^= hash_string(kv_format);
-    h ^= hash_string(rope_settings_hash);
-    h ^= hash_string(adapter_state_hash);
-    h ^= hash_string(vision_inputs_hash);
-    h ^= hash_string(cache_schema_version);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = mix_string(h, model_revision);
+    h = mix_string(h, tokenizer_version);
+    h = mix_string(h, arch_config_hash);
+    h = mix_string(h, kv_format);
+    h = mix_string(h, rope_settings_hash);
+    h = mix_string(h, adapter_state_hash);
+    h = mix_string(h, vision_inputs_hash);
+    h = mix_string(h, cache_schema_version);
     return h;
 }
 
 bool PrefixFingerprint::matches(const PrefixFingerprint& other) const {
-    return hash() == other.hash();
+    return model_revision == other.model_revision &&
+           tokenizer_version == other.tokenizer_version &&
+           arch_config_hash == other.arch_config_hash &&
+           kv_format == other.kv_format &&
+           rope_settings_hash == other.rope_settings_hash &&
+           adapter_state_hash == other.adapter_state_hash &&
+           vision_inputs_hash == other.vision_inputs_hash &&
+           cache_schema_version == other.cache_schema_version;
 }
 
 // L2HostCache implementation. Not internally synchronized: PrefixCache calls these under its mutex.
@@ -111,14 +138,23 @@ L2HostCache::~L2HostCache() {
 }
 
 bool L2HostCache::allocate(uint64_t prefix_hash, size_t bytes) {
-    auto it = entries_.find(prefix_hash);
-    if (it != entries_.end()) return true;
     if (bytes == 0) return false;
+    auto it = entries_.find(prefix_hash);
+    if (it != entries_.end()) {
+        if (it->second.bytes == bytes) {
+            it->second.seq = next_seq_++;
+            return true;
+        }
+        // Size changed (or hash reused with larger payload): drop the old allocation first.
+        if (it->second.ptr) gpu_mem_backend()->host_free(it->second.ptr);
+        total_bytes_ -= it->second.bytes;
+        entries_.erase(it);
+    }
 
     // Evict oldest (lowest seq) until the new allocation fits the capacity. L2 is a cache:
     // eviction just frees the pinned buffer — the data is still in L3.
     while (capacity_ > 0 && !entries_.empty()) {
-        if (total_bytes_ + bytes <= capacity_) break;
+        if (total_bytes_ <= capacity_ && bytes <= capacity_ - total_bytes_) break;
         auto oldest = entries_.begin();
         for (auto j = std::next(entries_.begin()); j != entries_.end(); ++j) {
             if (j->second.seq < oldest->second.seq) oldest = j;
@@ -128,7 +164,7 @@ bool L2HostCache::allocate(uint64_t prefix_hash, size_t bytes) {
         entries_.erase(oldest);
     }
     // A single entry larger than the whole capacity can never fit.
-    if (capacity_ > 0 && total_bytes_ + bytes > capacity_) return false;
+    if (capacity_ > 0 && (total_bytes_ > capacity_ || bytes > capacity_ - total_bytes_)) return false;
 
     void* ptr = nullptr;
     if (!gpu_mem_backend()->host_alloc(&ptr, bytes)) return false;
@@ -178,15 +214,17 @@ bool L3NvmeCache::store(const PrefixMetadata& meta, const void* data, size_t byt
 
     if (cache_dir_.empty()) return false;
 
-    // Check cache size limit
+    // Check cache size limit (overflow-safe, subtracting replaced entry if present).
     if (max_bytes_ > 0) {
         size_t current_total = 0;
         for (const auto& kv : metadata_) {
-            current_total += kv.second.num_tokens * kv.second.num_layers * kv.second.bytes_per_layer;
+            if (kv.first == meta.prefix_hash) continue;
+            size_t ebytes = 0;
+            if (!checked_mul3(kv.second.num_tokens, kv.second.num_layers, kv.second.bytes_per_layer, &ebytes)) return false;
+            if (current_total > max_bytes_ || ebytes > max_bytes_ - current_total) return false;
+            current_total += ebytes;
         }
-        if (current_total + bytes > max_bytes_) {
-            // Evict old entries (simple LRU: remove oldest)
-            // For now, just refuse
+        if (current_total > max_bytes_ || bytes > max_bytes_ - current_total) {
             return false;
         }
     }
@@ -194,8 +232,10 @@ bool L3NvmeCache::store(const PrefixMetadata& meta, const void* data, size_t byt
     // Compute checksum (chunked 64-bit FNV-1a; see header comment)
     uint64_t checksum = chunked_fnv1a(data, bytes);
 
-    // Write to temp file
-    std::string temp_path = cache_dir_ + "/tmp_" + std::to_string(meta.prefix_hash);
+    // Write to a unique temp file
+    static std::atomic<uint32_t> tmp_seq{0};
+    std::string temp_path = cache_dir_ + "/tmp_" + std::to_string(meta.prefix_hash) + "." +
+                            std::to_string(::getpid()) + "." + std::to_string(tmp_seq.fetch_add(1) + 1);
     std::string final_path = cache_dir_ + "/prefix_" + std::to_string(meta.prefix_hash);
 
     std::ofstream temp_file(temp_path, std::ios::binary);
@@ -257,8 +297,15 @@ void* L3NvmeCache::load(const PrefixMetadata& meta, size_t* out_bytes) {
         return nullptr;
     }
 
-    // Read the payload into a scratch buffer, then verify the checksum
-    size_t bytes = num_tokens * num_layers * bytes_per_layer;
+    // Validate the payload size against the file size before allocating (prevents overflow / OOM).
+    constexpr size_t kHeaderSize = sizeof(prefix_hash) + sizeof(num_tokens) + sizeof(num_layers) +
+                                   sizeof(bytes_per_layer) + sizeof(checksum);
+    size_t bytes = 0;
+    if (!checked_mul3(num_tokens, num_layers, bytes_per_layer, &bytes) || bytes == 0) return nullptr;
+    std::error_code ec;
+    const auto fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize != kHeaderSize + bytes) return nullptr;
+
     std::vector<uint8_t> data(bytes);
     file.read(reinterpret_cast<char*>(data.data()), bytes);
 
@@ -304,7 +351,8 @@ size_t L3NvmeCache::total_bytes() const {
 
     size_t total = 0;
     for (const auto& kv : metadata_) {
-        total += kv.second.num_tokens * kv.second.num_layers * kv.second.bytes_per_layer;
+        size_t eb = 0;
+        if (checked_mul3(kv.second.num_tokens, kv.second.num_layers, kv.second.bytes_per_layer, &eb)) total += eb;
     }
     return total;
 }
@@ -329,8 +377,8 @@ bool PrefixCache::store(const PrefixFingerprint& fp, size_t num_tokens, size_t n
     std::lock_guard<std::mutex> lock(mutex_);
 
     uint64_t prefix_hash = fp.hash();
-    size_t bytes = num_tokens * num_layers * bytes_per_layer;
-    if (bytes == 0 || gpu_data == nullptr) return false;
+    size_t bytes = 0;
+    if (!checked_mul3(num_tokens, num_layers, bytes_per_layer, &bytes) || bytes == 0 || gpu_data == nullptr) return false;
 
     // D2H the device KV data into a pinned L2 buffer (evicting as needed). L2 is a cache;
     // L3 is authoritative. Never write L3 straight from device memory.
@@ -349,7 +397,10 @@ bool PrefixCache::store(const PrefixFingerprint& fp, size_t num_tokens, size_t n
     meta.bytes_per_layer = bytes_per_layer;
     meta.is_complete = true;
 
-    if (!l3_.store(meta, host_ptr, bytes)) return false;
+    if (!l3_.store(meta, host_ptr, bytes)) {
+        l2_.release(prefix_hash);
+        return false;
+    }
 
     meta.l3_path = l3_.cache_dir() + "/prefix_" + std::to_string(prefix_hash);
     return true;

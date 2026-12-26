@@ -1118,12 +1118,15 @@ void test_narrow() {
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        return limbo::test::cuda_skip("cuda_gemv_test", "no CUDA device");
+        std::printf("SKIP cuda_gemv_test: no CUDA device\n");
+        return 0;
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < (1ull << 30)) {
-        return limbo::test::cuda_skip("cuda_gemv_test", "insufficient VRAM");
+        std::printf("SKIP cuda_gemv_test: %.0f MB free of %.0f MB, need 1 GB (the desktop holds the rest)\n",
+                    double(free_b) / 1e6, double(total_b) / 1e6);
+        return 0;
     }
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, 0);

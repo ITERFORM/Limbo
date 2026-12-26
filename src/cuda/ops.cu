@@ -2,6 +2,7 @@
 // src/cuda/ops.cu — the small kernels of the forward pass. See ops.hpp; every one mirrors a step of
 // src/step.cpp, including where it sums in double and the association of its float products.
 #include "ops.hpp"
+#include "limbo/cuda/arch_caps.hpp"
 
 #include <cfloat>
 #include <climits>
@@ -14,15 +15,15 @@ namespace {
 
 // ---- RMS norm ---------------------------------------------------------------------------------------
 __global__ void rmsnorm_kernel(const float* x, const float* w, float* y, int n, float eps) {
-    __shared__ float sm[32];
-    float ss = 0.f;
+    __shared__ double sm[32];
+    double ss = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = x[i];
-        ss = fmaf(v, v, ss);
+        const double v = x[i];
+        ss += v * v;
     }
     ss = block_sum(ss, sm);
     __shared__ float s_inv;
-    if (threadIdx.x == 0) s_inv = rsqrtf(ss / static_cast<float>(n) + eps);
+    if (threadIdx.x == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / n + static_cast<double>(eps)));  // one double sqrt
     __syncthreads();
     const float inv = s_inv;
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = x[i] * inv * w[i];
@@ -46,17 +47,17 @@ __global__ void conv_silu_kernel(const float* qkv, float* hist, const float* w, 
 }
 
 __global__ void head_norm_kernel(const float* in, float* out, int hd, float eps, float scale) {
-    __shared__ float sm[32];
+    __shared__ double sm[32];
     const float* src = in + static_cast<int64_t>(blockIdx.x) * hd;
     float* dst = out + static_cast<int64_t>(blockIdx.x) * hd;
-    float ss = 0.f;
+    double ss = 0;
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
-        const float v = src[d];
-        ss = fmaf(v, v, ss);
+        const double v = src[d];
+        ss += v * v;
     }
     ss = block_sum(ss, sm);
     __shared__ float s_inv;
-    if (threadIdx.x == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + eps) * scale;
+    if (threadIdx.x == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + static_cast<double>(eps))) * scale;
     __syncthreads();
     const float inv = s_inv;
     for (int d = threadIdx.x; d < hd; d += blockDim.x) dst[d] = src[d] * inv;
@@ -106,16 +107,16 @@ __global__ void __launch_bounds__(128) gdn_scan_kernel(float* S, const float* qk
 
 __global__ void gdn_gate_kernel(const float* o, const float* z, const float* sn, float* gated, int hd, double eps,
                                 bool sigmoid_z) {
-    __shared__ float sm[32];
+    __shared__ double sm[32];
     const float* oh = o + static_cast<int64_t>(blockIdx.x) * hd;
-    float ss = 0.f;
+    double ss = 0;
     for (int j = threadIdx.x; j < hd; j += blockDim.x) {
-        const float v = oh[j];
-        ss = fmaf(v, v, ss);
+        const double v = oh[j];
+        ss += v * v;
     }
     ss = block_sum(ss, sm);
     __shared__ float s_inv;
-    if (threadIdx.x == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
+    if (threadIdx.x == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
     __syncthreads();
     const float inv = s_inv;
     for (int j = threadIdx.x; j < hd; j += blockDim.x) {
@@ -142,32 +143,32 @@ __device__ __forceinline__ float rope_elem(const float* sv, int d, int pos, doub
 __global__ void attn_prep_kernel(const float* qfull, const float* kbuf, const float* vbuf, const float* qn,
                                  const float* kn, float* q_out, __half* kc, __half* vc, const int* pos_dev, int vpitch,
                                  double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd) {
-    __shared__ float sm[32];
+    __shared__ double sm[32];
     __shared__ float sv[256];
     const int b = blockIdx.x, d = threadIdx.x;  // blockDim.x == hd == 256
     const int pos = *pos_dev;
     const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
     if (b < n_head) {
         const float* src = qfull + static_cast<int64_t>(b) * 2 * hd;
-        const float v = src[d];
-        const float ss = block_sum(v * v, sm);
+        const double v = src[d];
+        const double ss = block_sum(v * v, sm);
         __shared__ float s_inv;
-        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
+        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = v * inv * qn[d];
+        sv[d] = src[d] * inv * qn[d];
         __syncthreads();
         q_out[static_cast<int64_t>(b) * hd + d] = rope_elem(sv, d, pos, base, rope_dim);
     } else if (b < n_head + n_head_kv) {
         const int kh = b - n_head;
         const float* src = kbuf + static_cast<int64_t>(kh) * hd;
-        const float v = src[d];
-        const float ss = block_sum(v * v, sm);
+        const double v = src[d];
+        const double ss = block_sum(v * v, sm);
         __shared__ float s_inv;
-        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
+        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = v * (inv * kn[d]);
+        sv[d] = src[d] * (inv * kn[d]);
         __syncthreads();
         kc[pos * kvw + static_cast<int64_t>(kh) * hd + d] = __float2half_rn(rope_elem(sv, d, pos, base, rope_dim));
     } else {
@@ -261,9 +262,9 @@ __global__ void router_topk_kernel(const float* logits, int n, int k, int32_t* i
             }
         block_argmax(bv, bi, sv, si);
         if (threadIdx.x == 0) {
-            ids[r] = bi;
-            chosen[r] = bv;
-            p[bi] = -1.0f;
+            ids[r] = bi < n ? bi : 0;
+            chosen[r] = bi < n ? bv : 0.f;
+            if (bi < n) p[bi] = -1.0f;
         }
         __syncthreads();
     }
@@ -488,16 +489,16 @@ __global__ void argmax_kernel(const float* logits, int n, int32_t* tok) {
     __shared__ float sv[32];
     __shared__ int si[32];
     float bv = -INFINITY;
-    int bi = INT_MAX;
+    int bi = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float v = logits[i];
-        if (v > bv) {
+        if (i == threadIdx.x || v > bv) {
             bv = v;
             bi = i;
         }
     }
     block_argmax(bv, bi, sv, si);
-    if (threadIdx.x == 0) *tok = bi;
+    if (threadIdx.x == 0) *tok = bi < n ? bi : 0;
 }
 
 // One row a block: the same reduction as argmax_kernel, on row blockIdx.x of a [T][n] tile.
@@ -506,16 +507,16 @@ __global__ void argmax_rows_kernel(const float* logits, int n, int32_t* out) {
     __shared__ int si[32];
     const float* row = logits + static_cast<int64_t>(blockIdx.x) * n;
     float bv = -INFINITY;
-    int bi = INT_MAX;
+    int bi = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float v = row[i];
-        if (v > bv) {
+        if (i == threadIdx.x || v > bv) {
             bv = v;
             bi = i;
         }
     }
     block_argmax(bv, bi, sv, si);
-    if (threadIdx.x == 0) out[blockIdx.x] = bi;
+    if (threadIdx.x == 0) out[blockIdx.x] = bi < n ? bi : 0;
 }
 
 
@@ -554,7 +555,13 @@ void attn_prep(const float* qfull, const float* kbuf, const float* vbuf, const f
 void attention(const float* q, const __half* kcache, const __half* vcache, const float* qfull, float* out,
                const int* pos, int max_ctx, int vpitch, int n_head, int n_head_kv, int hd, float scale, cudaStream_t s) {
     (void)hd;  // 256: the kernel is written for the rung-1 head size
-    attention_kernel<<<n_head, 256, static_cast<size_t>(max_ctx) * sizeof(float), s>>>(
+    if (max_ctx <= 0 || n_head <= 0 || n_head_kv <= 0 || (n_head % n_head_kv) != 0) return;
+    constexpr size_t kAttnStaticSmem = 1152;  // s_q[256] + sm[32]
+    const size_t smem = static_cast<size_t>(max_ctx) * sizeof(float);
+    if (!DeviceCaps::current().can_fit_smem(smem + kAttnStaticSmem)) return;
+    static KernelSmemCache attn_smem_cfg;
+    if (!attn_smem_cfg.ensure(attention_kernel, smem)) return;
+    attention_kernel<<<n_head, 256, smem, s>>>(
         q, kcache, vcache, qfull, out, pos, vpitch, n_head_kv, n_head / n_head_kv, scale);
 }
 

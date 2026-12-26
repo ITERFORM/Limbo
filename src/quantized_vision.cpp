@@ -103,7 +103,7 @@ TimedMeasures measure_timed(QuantizedVisionBackend* backend, const vision::Proje
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) {
         for (int b = 0; b < batch; ++b) {
-            const auto& img = *samples[size_t(i * batch + b) % samples.size()];
+            const auto& img = *samples[(size_t(i) * size_t(batch) + size_t(b)) % samples.size()];
             if (!backend->encode(pj, img, fmt, &out)) return m;
         }
     }

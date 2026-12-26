@@ -65,21 +65,25 @@ int main() {
     const char* name = "cuda_batch_test";
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        return limbo::test::cuda_skip(name, "no CUDA device");
+        std::printf("SKIP %s: no CUDA device\n", name);
+        return 0;
     }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (free_b < static_cast<size_t>(14.6e9)) {
-        return limbo::test::cuda_skip(name, "insufficient VRAM");
+        std::printf("SKIP %s: %.2f GB free of %.2f GB\n", name, double(free_b) / 1e9, double(total_b) / 1e9);
+        return 0;
     }
     const char* env = std::getenv("LIMBO_TEST_GGUF");
     if (!env || !*env) {
-        return limbo::test::cuda_skip(name, "LIMBO_TEST_GGUF not set");
+        std::printf("SKIP %s: LIMBO_TEST_GGUF is not set\n", name);
+        return 0;
     }
     std::string err;
     auto model = limbo::model::Model::open(split(env), &err);
     if (!model) {
-        return limbo::test::cuda_skip(name, "model file cannot be opened");
+        std::printf("SKIP %s: cannot open the model: %s\n", name, err.c_str());
+        return 0;
     }
     const char* es = std::getenv("LIMBO_TEST_SLOTS");
     const bool q4e = model->geometry().arch == "qwen4exp";

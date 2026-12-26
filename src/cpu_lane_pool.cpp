@@ -63,6 +63,7 @@ struct AlignedBuf {
     ~AlignedBuf() { std::free(p); }
     void* ensure(size_t n) {
         if (n > cap) {
+            if (n > SIZE_MAX - 4095) std::abort();
             std::free(p);
             cap = (n + 4095) & ~size_t(4095);
             p = std::aligned_alloc(64, cap);
@@ -89,18 +90,12 @@ int first_cpu_of(const std::string& list) {   // "0,8" "0-3,8-11" -> 0
 std::vector<int> default_cpus(int max_workers, bool reserve_os) {
     const int n = int(std::thread::hardware_concurrency());
     // physical core = lowest cpu among SMT siblings; L3 domain = lowest cpu sharing the L3
-    // LIMBO_Q4E_SMT=1: append SMT siblings after physical cores so worker-count sweeps can test > physical cores.
-    const bool use_smt = std::getenv("LIMBO_Q4E_SMT") != nullptr && std::atoi(std::getenv("LIMBO_Q4E_SMT")) != 0;
     std::map<int, std::vector<int>> domains;   // L3 id -> physical cores (lowest sibling), ascending
-    std::vector<int> smt_sibs;
     std::vector<int> seen;
     for (int c = 0; c < n; ++c) {
         const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c);
         const int sib = first_cpu_of(slurp(base + "/topology/thread_siblings_list"));
-        if (sib != c) {
-            if (use_smt && sib != 0) smt_sibs.push_back(c);   // skip sibling of core 0 (GPU feeder)
-            continue;
-        }
+        if (sib != c) continue;   // an SMT sibling of a lower cpu
         int l3 = first_cpu_of(slurp(base + "/cache/index3/shared_cpu_list"));
         if (l3 < 0) l3 = 0;
         domains[l3].push_back(c);
@@ -127,7 +122,6 @@ std::vector<int> default_cpus(int max_workers, bool reserve_os) {
             }
         if (!any) break;
     }
-    if (use_smt) out.insert(out.end(), smt_sibs.begin(), smt_sibs.end());
     if (max_workers > 0 && int(out.size()) > max_workers) out.resize(size_t(max_workers));
     return out;
 }
@@ -205,10 +199,13 @@ private:
 
     void worker_main(int wid) {
         if (pin_) {
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(cpus_[size_t(wid)], &set);
-            pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+            const int cpu = cpus_[size_t(wid)];
+            if (cpu >= 0 && cpu < CPU_SETSIZE) {
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                CPU_SET(cpu, &set);
+                pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+            }
         }
         uint32_t seen = 0;   // the epoch this worker has already drained
         double idle_since = now_us();
@@ -439,11 +436,13 @@ bool Lane::submit(const float* x, int T, const ExpertJob* jobs, int njobs, std::
         const ExpertJob& j = jobs[i];
         if (j.nrows < 1 || j.nrows > kMaxRows || j.nrows * P > kMaxCols) return fail("job rows out of range");
         if (!lane_supports(j.w.gate_type) || !lane_supports(j.w.up_type) || !lane_supports(j.w.down_type)) return fail("unsupported expert type");
-        if (j.w.n_embd != K || K > 8192 || j.w.n_ff > 8192) return fail("n_embd differs between jobs or is too large");
+        if (j.w.n_embd != K || K <= 0 || K > 8192 || j.w.n_ff <= 0 || j.w.n_ff > 8192) return fail("n_embd/n_ff out of range or differs between jobs");
         if (K % weight_block_elems(j.w.gate_type) || K % weight_block_elems(j.w.up_type) || j.w.n_ff % weight_block_elems(j.w.down_type)) return fail("dimension not a multiple of the weight block");
         if (K % 32 || j.w.n_ff % 32) return fail("dimension not a multiple of 32");
-        for (int r = 0; r < j.nrows; ++r)
-            if ((j.act_row ? j.act_row[r] : r) >= T) return fail("act_row out of range");
+        for (int r = 0; r < j.nrows; ++r) {
+            const int ar = j.act_row ? j.act_row[r] : r;
+            if (ar < 0 || ar >= T) return fail("act_row out of range");
+        }
         kinds |= 1u << (act_block(j.w.gate_type) == 256 ? 0 : 1);
         kinds |= 1u << (act_block(j.w.up_type) == 256 ? 0 : 1);
     }

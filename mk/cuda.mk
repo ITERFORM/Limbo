@@ -47,6 +47,7 @@ endif
 _user_flags := $(origin NVCCFLAGS)
 _cuda_off :=
 _note_old :=
+_note_drop :=
 _note_newer :=
 _nvcc_found := $(if $(NVCC),$(shell command -v $(NVCC) 2>/dev/null))
 
@@ -83,11 +84,15 @@ endif
 _arch_bad   := $(foreach a,$(_arch_req),$(if $(shell echo '$(a)' | grep -E '^[0-9]+$$'),,$(a)))
 _arch_old   := $(foreach a,$(filter-out $(_arch_bad),$(_arch_req)),$(shell [ $(a) -lt $(CUDA_ARCH_MIN) ] && echo $(a)))
 _arch_ok    := $(filter-out $(_arch_bad) $(_arch_old),$(_arch_req))
-_arch_sass  := $(filter $(NVCC_SM),$(_arch_ok))
-# Wanted, and not in this nvcc's list: newer than it knows. The PTX comes from the newest architecture it does know below.
-_arch_newer := $(filter-out $(NVCC_SM),$(_arch_ok))
-_arch_fall  := $(foreach a,$(_arch_newer),$(lastword $(shell for s in $(NVCC_SM); do [ $$s -le $(a) ] && echo $$s; done)))
-_arch_ptx   := $(shell printf '%s\n' $(_arch_sass) $(_arch_fall) | sort -n | tail -n 1)
+_arch_sm_min := $(firstword $(NVCC_SM))
+_arch_sm_max := $(lastword $(NVCC_SM))
+_arch_sass   := $(filter $(NVCC_SM),$(_arch_ok))
+_arch_missing := $(filter-out $(NVCC_SM),$(_arch_ok))
+# Split missing architectures: older than this nvcc supports (e.g. sm_61/sm_70 on CUDA 13) vs newer than it knows (e.g. sm_120 on CUDA 12.4).
+_arch_dropped := $(if $(_arch_sm_min),$(foreach a,$(_arch_missing),$(shell [ $(a) -lt $(_arch_sm_min) ] && echo $(a))))
+_arch_newer   := $(if $(_arch_sm_max),$(foreach a,$(_arch_missing),$(shell [ $(a) -gt $(_arch_sm_max) ] && echo $(a))))
+_arch_fall    := $(foreach a,$(_arch_newer),$(lastword $(shell for s in $(NVCC_SM); do [ $$s -le $(a) ] && echo $$s; done)))
+_arch_ptx     := $(if $(strip $(_arch_sass) $(_arch_fall)),$(shell printf '%s\n' $(_arch_sass) $(_arch_fall) | sort -n | tail -n 1))
 
 CUDA_GENCODE := $(foreach a,$(_arch_sass),-gencode arch=compute_$(a)$(_comma)code=sm_$(a)) \
                 $(if $(_arch_ptx),-gencode arch=compute_$(_arch_ptx)$(_comma)code=compute_$(_arch_ptx))
@@ -107,9 +112,12 @@ ifeq ($(_user_flags),undefined)
     _cuda_off := $(if $(filter native,$(CUDA_ARCH)),CUDA_ARCH=native$(_comma) and nvidia-smi reports no GPU,none of $(CUDA_ARCH_DEFAULT) is an architecture this nvcc builds for)
   else ifeq ($(strip $(_arch_ok)),)
     _cuda_off := $(addprefix sm_,$(_arch_req)) ($(_arch_from)) is below sm_$(CUDA_ARCH_MIN), the oldest the kernels build for
+  else ifeq ($(strip $(_arch_sass) $(_arch_fall)),)
+    _cuda_off := $(addprefix sm_,$(_arch_dropped)) ($(_arch_from)) was dropped by nvcc $(NVCC_VERSION) (oldest supported: sm_$(_arch_sm_min); use CUDA 12.x for Pascal/Volta)
   endif
   ifeq ($(_cuda_off),)
     _note_old   := $(if $(strip $(_arch_old)),ignoring $(addprefix sm_,$(_arch_old)): below sm_$(CUDA_ARCH_MIN)$(_comma) the oldest the kernels build for)
+    _note_drop  := $(if $(strip $(_arch_dropped)),ignoring $(addprefix sm_,$(_arch_dropped)): dropped by nvcc $(NVCC_VERSION) (oldest supported: sm_$(_arch_sm_min); use CUDA 12.x for Pascal/Volta))
     _note_newer := $(if $(strip $(_arch_newer)),$(addprefix sm_,$(_arch_newer)) is newer than nvcc $(NVCC_VERSION) knows: PTX for compute_$(_arch_ptx)$(_comma) which the driver compiles for it at first use)
   endif
 endif
@@ -145,6 +153,9 @@ else
 ifneq ($(strip $(_note_old)),)
 	@echo "limbo cuda: note — $(_note_old)"
 endif
+ifneq ($(strip $(_note_drop)),)
+	@echo "limbo cuda: note — $(_note_drop)"
+endif
 ifneq ($(strip $(_note_newer)),)
 	@echo "limbo cuda: note — $(_note_newer)"
 endif
@@ -164,6 +175,7 @@ else
 # Notes are worth a line wherever the build runs, but not every time `make clean` or `make cuda-info` does.
 ifneq ($(filter-out clean cuda-info cuda-flags,$(or $(MAKECMDGOALS),all)),)
 $(if $(strip $(_note_old)),$(info limbo cuda: note — $(_note_old)))
+$(if $(strip $(_note_drop)),$(info limbo cuda: note — $(_note_drop)))
 $(if $(strip $(_note_newer)),$(info limbo cuda: note — $(_note_newer)))
 endif
 
@@ -182,7 +194,7 @@ TEST_BINS += $(CUDA_TEST_BINS)
 # Every tools/*.cu is a CUDA tool (an explicit rule elsewhere, e.g. mk/serve_gpu.mk, wins over the pattern).
 CUDA_TOOL_SRCS := $(wildcard tools/*.cu)
 CUDA_TOOL_BINS := $(patsubst tools/%.cu,$(BIN)/tools/%,$(CUDA_TOOL_SRCS))
-TOOL_BINS += $(CUDA_TOOL_BINS)
+TOOL_BINS += $(filter-out $(BIN)/tools/limbo_serve_gpu $(BIN)/tools/limbo_kld,$(CUDA_TOOL_BINS))
 
 .PHONY: cuda
 cuda: $(CUDA_LIB) $(CUDA_TEST_BINS) $(CUDA_TOOL_BINS)
@@ -201,15 +213,15 @@ $(OBJ)/cuda/%.o: src/cuda/%.cu $(wildcard include/limbo/*.hpp) $(wildcard includ
 
 $(OBJ)/cuda/%.o: src/cuda/%.cpp $(wildcard include/limbo/*.hpp) $(wildcard include/limbo/cuda/*.hpp) $(wildcard src/cuda/*.hpp src/cuda/*.cuh) $(CUDA_STAMP)
 	@mkdir -p $(dir $@)
-	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) -x c++ -c $< -o $@
+	$(NVCC) -std=c++20 -O2 -Xcompiler -Wall,-Wextra,-Werror $(CPPFLAGS) -x c++ -c $< -o $@
 
 $(CUDA_LIB): $(CUDA_OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
+# -lcuda: driver API symbols (VMM etc.) pulled in by host-side companions in the archive.
 $(BIN)/tests/cuda_%_test: tests/cuda_%_test.cu $(CUDA_LIB) $(LIB) $(wildcard include/limbo/cuda/*.hpp)
 	@mkdir -p $(dir $@)
-	# -lcuda: driver API symbols (VMM etc.) pulled in by host-side companions in the archive.
 	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) $< $(CUDA_LIB) $(LIB) -lcuda -o $@
 
 $(BIN)/tools/%: tools/%.cu $(CUDA_LIB) $(LIB) $(wildcard include/limbo/cuda/*.hpp)

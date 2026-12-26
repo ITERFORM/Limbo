@@ -20,6 +20,8 @@ GTEST_PREFIX ?= $(CURDIR)/deps/gtest-install
 ifneq ($(wildcard $(GTEST_PREFIX)/include/gtest/gtest.h),)
 # Only libgtest, never libgtest_main: suites that use gtest bring their own main() (InitGoogleTest).
 GTESTFLAGS := -I$(GTEST_PREFIX)/include -L$(GTEST_PREFIX)/lib -lgtest -pthread
+else
+GTESTFLAGS := -lgtest -pthread
 endif
 
 CXX      ?= g++
@@ -111,9 +113,13 @@ $(BIN)/tests/%: tests/%.cpp $(LIB)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LIB) $(GTESTFLAGS) -o $@
 
 # Its own rule: the TQ parity suite links the vendored reference next to liblimbo, which the generic rule does not.
-$(BIN)/tests/tq_parity_test: tests/tq_parity_test.cpp $(TQ_REF_DIR)/tq_ref.c $(LIB)
+$(OBJ)/tq_ref.o: $(TQ_REF_DIR)/tq_ref.c
 	@mkdir -p $(dir $@)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(TQ_REF_DIR) $< $(TQ_REF_DIR)/tq_ref.c $(LIB) -o $@
+	$(CC) -O2 -g -I$(TQ_REF_DIR) -c $< -o $@
+
+$(BIN)/tests/tq_parity_test: tests/tq_parity_test.cpp $(OBJ)/tq_ref.o $(LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(TQ_REF_DIR) $< $(OBJ)/tq_ref.o $(LIB) -o $@
 
 $(BIN)/tools/%: tools/%.cpp $(LIB)
 	@mkdir -p $(dir $@)
@@ -125,9 +131,6 @@ $(BIN)/tools/%: tools/%.cpp $(LIB)
 # all pass). Run it on demand with `make lane-test` when the lane is resumed.
 GATED_TESTS := $(filter-out $(BIN)/tests/cpu_lane_test,$(TEST_BINS))
 
-# Build every gated test binary without running anything. CI uses this to compile the suite while the
-# GPU may still be busy, then wait for a free card and only then run `test` (whose $(TEST_BINS)
-# prerequisite is already up to date, so it goes straight to execution).
 build-tests: $(TEST_BINS)
 
 test: $(TEST_BINS)

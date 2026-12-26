@@ -4,7 +4,7 @@
 # Frees the GPU (stops the :8080 server — it IS the Ariadne agent backend),
 # runs bench/inception.py alone+undertow with --kv f16, restarts :8080.
 set -u
-cd "$(dirname "$(readlink -f "$0")")/.."
+cd "$(dirname "$(readlink -f "$0")")/../.."
 MODEL=$PWD/data/nvfp4/Cyber-Frost-35B-NVFP4-Q8-ple.gguf
 
 echo "[script] $(date -Is) giving the in-flight turn 120 s before touching :8080"

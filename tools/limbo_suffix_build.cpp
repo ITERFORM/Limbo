@@ -7,8 +7,10 @@
 // node_modules, binary files and files over --max-file-bytes, and writes the corpus atomically (temp file + rename).
 // Deterministic: the output depends only on the inputs in the order given. The corpus is read-only at serve time.
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -29,28 +31,74 @@ struct Options {
     uint64_t max_file_bytes = 32 * 1024 * 1024;
 };
 
-bool parse_args(int argc, char** argv, Options& o) {
+int parse_args(int argc, char** argv, Options& o) {
+    auto parse_u64 = [](const char* s, uint64_t* out) {
+        if (!s || !*s || *s == '-') return false;
+        errno = 0;
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0') return false;
+        *out = static_cast<uint64_t>(v);
+        return true;
+    };
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
-        auto val = [&](const char* flag) -> const char* {
+        auto need_val = [&](const char* flag, const char** out) -> bool {
             size_t fl = std::strlen(flag);
-            if (a == flag && i + 1 < argc) return argv[++i];
-            if (a.starts_with(std::string(flag) + "=")) return argv[i] + fl + 1;
-            return nullptr;
+            if (a == flag) {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "limbo_suffix_build: %s requires a value\n", flag);
+                    return false;
+                }
+                *out = argv[++i];
+                return true;
+            }
+            if (a.starts_with(std::string(flag) + "=")) {
+                *out = argv[i] + fl + 1;
+                return true;
+            }
+            return false;
         };
-        if (const char* v = val("--model")) o.model = v;
-        else if (const char* v = val("--out")) o.out = v;
-        else if (const char* v = val("--depth")) o.depth = static_cast<uint16_t>(std::atoi(v));
-        else if (const char* v = val("--max-tokens")) o.max_tokens = std::strtoull(v, nullptr, 10);
-        else if (const char* v = val("--max-file-bytes")) o.max_file_bytes = std::strtoull(v, nullptr, 10);
-        else if (a == "-h" || a == "--help") {
+        const char* v = nullptr;
+        if (a == "-h" || a == "--help") {
             std::printf(
                 "usage: limbo_suffix_build --model MODEL.gguf --depth D --out CORPUS [--max-tokens N] [--max-file-bytes N] FILE|DIR...\n"
                 "  builds the read-only suffix corpus for speculation (LSP-01). Deterministic; the serve reads it with --suffix-corpus.\n");
-            return false;
-        } else o.inputs.push_back(a);
+            return 1;
+        } else if (a == "--model" || a.starts_with("--model=")) {
+            if (!need_val("--model", &v)) return -1;
+            o.model = v;
+        } else if (a == "--out" || a.starts_with("--out=")) {
+            if (!need_val("--out", &v)) return -1;
+            o.out = v;
+        } else if (a == "--depth" || a.starts_with("--depth=")) {
+            uint64_t d = 0;
+            if (!need_val("--depth", &v) || !parse_u64(v, &d) || d < 1 || d > 65535) {
+                std::fprintf(stderr, "limbo_suffix_build: invalid --depth\n");
+                return -1;
+            }
+            o.depth = static_cast<uint16_t>(d);
+        } else if (a == "--max-tokens" || a.starts_with("--max-tokens=")) {
+            if (!need_val("--max-tokens", &v) || !parse_u64(v, &o.max_tokens) || o.max_tokens == 0) {
+                std::fprintf(stderr, "limbo_suffix_build: invalid --max-tokens\n");
+                return -1;
+            }
+        } else if (a == "--max-file-bytes" || a.starts_with("--max-file-bytes=")) {
+            if (!need_val("--max-file-bytes", &v) || !parse_u64(v, &o.max_file_bytes) || o.max_file_bytes == 0) {
+                std::fprintf(stderr, "limbo_suffix_build: invalid --max-file-bytes\n");
+                return -1;
+            }
+        } else if (a == "--") {
+            for (int j = i + 1; j < argc; ++j) o.inputs.push_back(argv[j]);
+            break;
+        } else if (a.starts_with("-")) {
+            std::fprintf(stderr, "limbo_suffix_build: unknown flag: %s\n", a.c_str());
+            return -1;
+        } else {
+            o.inputs.push_back(a);
+        }
     }
-    return !o.model.empty() && !o.out.empty() && !o.inputs.empty();
+    return (!o.model.empty() && !o.out.empty() && !o.inputs.empty()) ? 0 : -1;
 }
 
 // True when the file looks like text: no NUL byte in the first 8 KiB.
@@ -70,11 +118,11 @@ bool looks_text(const std::string& path) {
 
 int main(int argc, char** argv) {
     Options o;
-    if (!parse_args(argc, argv, o)) {
-        if (o.model.empty() || o.out.empty() || o.inputs.empty()) {
+    const int prc = parse_args(argc, argv, o);
+    if (prc == 1) return 0;
+    if (prc != 0) {
+        if (o.model.empty() || o.out.empty() || o.inputs.empty())
             std::fprintf(stderr, "limbo_suffix_build: --model, --out and at least one input are required\n");
-            return 2;
-        }
         return 2;
     }
 

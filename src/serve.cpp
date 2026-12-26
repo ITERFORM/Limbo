@@ -403,6 +403,7 @@ int32_t Sampler::sample(const float* lg, int n) {
         c += weight(idx_[r]);
         if (c > u) return finish(idx_[r]);
     }
+    if (kept == 0) return finish(best);
     return finish(idx_[kept - 1]);
 }
 
@@ -495,7 +496,7 @@ int32_t Sampler::sample_draft(const float* lg, int n, int32_t draft, bool* kept)
         return finish(draft);
     }
     // the same distribution without the draft
-    const double u = uniform() * (z - wd);
+    const double u = uniform() * std::max(0.0, z - wd);
     if (!truncate) return finish(draw(lg, n, lmax, u, draft, wd, best != draft ? best : (draft == 0 ? 1 : 0)));
     double c = 0;
     int32_t last = -1;
@@ -1268,23 +1269,23 @@ bool Service::parse_request(const Value& body, ChatRequest* out, std::string* er
     out->sampling = cfg_.sampling;
     double d;
     if (const Value* v = body.find("temperature"); v && !v->is_null()) {
-        if (!as_number(v, &d) || d < 0 || d > 10) return bad("'temperature' must be a number in [0, 10]");
+        if (!as_number(v, &d) || !(d >= 0 && d <= 10)) return bad("'temperature' must be a number in [0, 10]");
         out->sampling.temperature = d;
     }
     if (const Value* v = body.find("top_p"); v && !v->is_null()) {
-        if (!as_number(v, &d) || d < 0 || d > 1) return bad("'top_p' must be a number in [0, 1]");
+        if (!as_number(v, &d) || !(d >= 0 && d <= 1)) return bad("'top_p' must be a number in [0, 1]");
         out->sampling.top_p = d;
     }
     if (const Value* v = body.find("min_p"); v && !v->is_null()) {
-        if (!as_number(v, &d) || d < 0 || d > 1) return bad("'min_p' must be a number in [0, 1]");
+        if (!as_number(v, &d) || !(d >= 0 && d <= 1)) return bad("'min_p' must be a number in [0, 1]");
         out->sampling.min_p = d;
     }
     if (const Value* v = body.find("top_k"); v && !v->is_null()) {
-        if (!as_number(v, &d) || d < 0 || d != std::floor(d) || d > 1e9) return bad("'top_k' must be a non-negative integer");
+        if (!as_number(v, &d) || !(d >= 0 && d <= 1e9) || d != std::floor(d)) return bad("'top_k' must be a non-negative integer");
         out->sampling.top_k = int(d);
     }
     if (const Value* v = body.find("presence_penalty"); v && !v->is_null()) {
-        if (!as_number(v, &d) || d < -2 || d > 2) return bad("'presence_penalty' must be a number in [-2, 2]");
+        if (!as_number(v, &d) || !(d >= -2 && d <= 2)) return bad("'presence_penalty' must be a number in [-2, 2]");
         out->sampling.presence_penalty = d;
     }
     if (const Value* v = body.find("seed"); v && !v->is_null()) {
@@ -1486,7 +1487,7 @@ bool Service::expand_images(const jinja::Value& messages, Prompt* out, std::stri
             vstore_->put_embeddings(prep->key, emb);
         }
         // emb is the whole projection: n_tokens rows of e floats -- the rows below stride the buffer by e.
-        if (e > 0 && (emb->size() % size_t(e) != 0 || emb->size() / size_t(e) != size_t(prep->n_tokens()))) {
+        if (e <= 0 || emb->size() % size_t(e) != 0 || emb->size() / size_t(e) != size_t(prep->n_tokens())) {
             *err = "image " + std::to_string(k) + ": the projector returned " + std::to_string(emb->size()) + " floats for " +
                    std::to_string(prep->n_tokens()) + " token(s); the model wants " + std::to_string(e) + " per token";
             return false;
@@ -1497,7 +1498,6 @@ bool Service::expand_images(const jinja::Value& messages, Prompt* out, std::stri
     // the deltas of the images before them); image rows carry the triple of docs/vision.md §5.
     std::vector<int32_t> toks;
     std::vector<Backend::RowInfo> rows;
-    std::vector<int32_t> rope3;
     toks.reserve(out->tokens.size() + 64);
     int64_t delta = 0;  // rope positions consumed minus rows, over the images seen so far
     size_t k = 0;       // the next image's placeholder
@@ -1509,27 +1509,19 @@ bool Service::expand_images(const jinja::Value& messages, Prompt* out, std::stri
             const size_t base = toks.size();
             toks.insert(toks.end(), im.ids.begin(), im.ids.end());
             rows.resize(toks.size());
-            rope3.resize(toks.size() * 3);
             for (int r = 0; r < n; ++r) {
-                rows[base + size_t(r)] = Backend::RowInfo{im.embd->data() + size_t(r) * size_t(e), 0, 0, 0};
                 int32_t pos3[3];
                 vision::image_positions(int(p0), im.nx, r, pos3);
-                rope3[(base + size_t(r)) * 3] = pos3[0];
-                rope3[(base + size_t(r)) * 3 + 1] = pos3[1];
-                rope3[(base + size_t(r)) * 3 + 2] = pos3[2];
+                rows[base + size_t(r)] = Backend::RowInfo{im.embd->data() + size_t(r) * size_t(e),
+                                                          pos3[0], pos3[1], pos3[2]};
             }
             delta += vision::rope_delta_of(im.nx, im.ny);
             ++k;
             continue;
         }
-        const int32_t p = int32_t(int64_t(i) + delta);
+        const int32_t p = int32_t(int64_t(toks.size()) + delta);
         toks.push_back(out->tokens[i]);
-        rows.resize(toks.size());
-        rope3.resize(toks.size() * 3);
-        rows.back() = Backend::RowInfo{nullptr, p, p, p};
-        rope3[(toks.size() - 1) * 3] = p;
-        rope3[(toks.size() - 1) * 3 + 1] = p;
-        rope3[(toks.size() - 1) * 3 + 2] = p;
+        rows.push_back(Backend::RowInfo{nullptr, p, p, p});
     }
     out->tokens = std::move(toks);
     out->rows = std::move(rows);
@@ -2211,6 +2203,7 @@ Task Service::run(Job& j) {
         const int lpk = std::min(cr.logprobs, nv);
         std::vector<std::pair<float, int>> lpbuf;
         auto record = [&](const float* lg, int32_t pick_tok) {
+            if (!lg || nv <= 0 || pick_tok < 0 || pick_tok >= nv) return;
             if (lpbuf.empty()) lpbuf.resize(size_t(nv));
             for (int i = 0; i < nv; ++i) lpbuf[size_t(i)] = { lg[i], i };
             if (lpk > 0)
@@ -2625,7 +2618,7 @@ void usage(const MainSpec& spec) {
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
                  "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap N (0: automatic)] [--preserve-thinking on|off]\n"
                  "                   [--slots auto|N (requests served side by side, as many as fit up to 8; aliases --parallel -np --sessions)] [--vram-reserve-mib 256]%s\n",
-                 spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4|limbus] [--kv-resident N (Q8 VRAM positions; 0: all)] [--prefill-planes 2] [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K] [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)] [--max-ctx N (the context cap the geometry check allows; default 262144)] [--suffix-corpus FILE (the read-only token corpus for speculation; limbo_suffix_build)] [--wide-horizon N (the wide suffix cycle's initial horizon in tokens, 8..127; default 16)] [--ext-gate RATE (the tail-extension rate gate; default 1.015; negative: off)] [--ext-max N (the longest suffix tail, 0..4; default 4)] [--bypass-min N (the in-tape match that overrides the price model, 0..64; default 7, 8: off)]" : "");
+                 spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4|limbus] [--prefill-planes 2] [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K] [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)] [--max-ctx N (the context cap the geometry check allows; default 262144)] [--suffix-corpus FILE (the read-only token corpus for speculation; limbo_suffix_build)] [--wide-horizon N (the wide suffix cycle's initial horizon in tokens, 8..127; default 16)] [--ext-gate RATE (the tail-extension rate gate; default 1.015; negative: off)] [--ext-max N (the longest suffix tail, 0..4; default 4)] [--bypass-min N (the in-tape match that overrides the price model, 0..64; default 7, 8: off)]" : "");
 }
 
 }  // namespace
@@ -2683,7 +2676,6 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (is("--presence-penalty") && (v = val())) presence_penalty = std::clamp(std::atof(v), -2.0, 2.0);
         else if (spec.gpu && is("--min-free-gb") && (v = val())) { o.min_free_gb = std::atof(v); set_fields.insert("min_free_gb"); }
         else if (spec.gpu && is("--kv") && (v = val())) { o.kv = std::string(v) == "seal4" ? "limbus" : v; set_fields.insert("kv"); }  // "seal4" is the deprecated alias for "limbus"; canonicalize at the door
-        else if (spec.gpu && is("--kv-resident") && (v = val())) { o.kv_resident = std::atoi(v); set_fields.insert("kv_resident"); }
         else if (spec.gpu && is("--max-ctx") && (v = val())) { o.max_ctx = std::atoi(v); set_fields.insert("max_ctx"); }  // 0: use LIMBO_MAX_CTX / the 262144 default
         else if (spec.gpu && is("--prefill-planes") && (v = val())) { o.prefill_planes = std::atoi(v); set_fields.insert("prefill_planes"); }
         else if (spec.gpu && is("--spec") && (v = val())) { o.spec = v; spec_set = true; set_fields.insert("spec"); }
@@ -2737,7 +2729,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         std::fprintf(stderr, "%s: --spec takes auto, mtp, ngram, dflash, dspark or off, not %s\n", spec.prog, o.spec.c_str());
         return 2;
     }
-    if (spec.gpu && (o.loopcd_omega < 0.0f || o.loopcd_omega > kLoopcdOmegaMax)) {
+    if (spec.gpu && !(o.loopcd_omega >= 0.0f && o.loopcd_omega <= kLoopcdOmegaMax)) {
         std::fprintf(stderr, "%s: --loopcd-omega takes 0..%.1f (0: off), not %g\n", spec.prog, kLoopcdOmegaMax,
                      o.loopcd_omega);
         return 2;
@@ -2748,7 +2740,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         std::fprintf(stderr, "%s: --loopcd-ref-iter takes a loop iteration of at least 1, not %d\n", spec.prog, o.loopcd_ref_iter);
         return 2;
     }
-    if (!have_model || o.ngram_n < 0 || o.ngram_n == 1 || o.ngram_n > 64 || o.ngram_max < 0 || o.ngram_max > 7 || (o.ctx > 0 && o.ctx < 16) || (o.ctx == 0 && !spec.gpu) || o.threads < 1 || o.port < 0 || o.port > 65535 || o.min_free_gb < 0 || (spec.gpu && (o.max_ctx < 0 || o.kv_resident < 0)) || o.cfg.checkpoints < 0 ||
+    if (!have_model || o.ngram_n < 0 || o.ngram_n == 1 || o.ngram_n > 64 || o.ngram_max < 0 || o.ngram_max > 7 || (o.ctx > 0 && o.ctx < 16) || (o.ctx == 0 && !spec.gpu) || o.threads < 1 || o.port < 0 || o.port > 65535 || !(o.min_free_gb >= 0.0) || (spec.gpu && o.max_ctx < 0) || (spec.gpu && (o.prefill_planes < 1 || o.prefill_planes > 3)) || o.cfg.default_max_tokens < 0 || o.cfg.vision_max_tokens < 0 || o.cfg.vision_threads < 0 || o.cfg.checkpoints < 0 ||
         o.cfg.checkpoints > 4096 || o.cfg.checkpoint_gap < 0 || o.cfg.slots < 1 || o.cfg.slots > 64 || o.cfg.vram_reserve_mib < 0 || o.draft_k < 0 || o.draft_k > 7 || o.draft_vocab < 0 ||
         (o.draft_quant != "q8" && o.draft_quant != "bf16" && o.draft_quant != "native" && o.draft_quant != "auto") ||
         (!o.suffix_corpus.empty() && !spec.gpu) ||
@@ -2865,17 +2857,22 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
                          spec.prog, o.suffix_corpus.c_str());
             o.suffix_corpus.clear();
         } else {
-            std::string recipe = o.corpus_build;
-            auto subst = [&recipe](const char* ph, const std::string& with) {
-                size_t pos = 0;
-                const size_t n = std::strlen(ph);
-                while ((pos = recipe.find(ph, pos)) != std::string::npos) {
-                    recipe.replace(pos, n, with);
-                    pos += with.size();
+            // Single-pass placeholder substitution so a filename containing "{corpus}" cannot be re-expanded.
+            const std::string qmodel = shell_quote(o.model);
+            const std::string qcorpus = shell_quote(o.suffix_corpus);
+            std::string recipe;
+            recipe.reserve(o.corpus_build.size() + qmodel.size() + qcorpus.size());
+            for (size_t i = 0; i < o.corpus_build.size(); ) {
+                if (o.corpus_build.compare(i, 7, "{model}") == 0) {
+                    recipe += qmodel;
+                    i += 7;
+                } else if (o.corpus_build.compare(i, 8, "{corpus}") == 0) {
+                    recipe += qcorpus;
+                    i += 8;
+                } else {
+                    recipe.push_back(o.corpus_build[i++]);
                 }
-            };
-            subst("{model}", shell_quote(o.model));
-            subst("{corpus}", shell_quote(o.suffix_corpus));
+            }
             std::printf("%s: Please stand by while forming the corpus %s ...\n", spec.prog,
                         o.suffix_corpus.c_str());
             std::fflush(stdout);

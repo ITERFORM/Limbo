@@ -3,83 +3,100 @@
 #include "limbo/cuda/elastic_kv.hpp"
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <array>
 #include <cstring>
+#include <mutex>
 
 namespace limbo::cuda {
 
-// Dynamic loading of VMM driver API functions
-static bool vmm_supported_cached = false;
-static bool vmm_checked = false;
+static int current_cuda_dev() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return dev;
+}
+
+static size_t align_up(size_t n, size_t gran) {
+    if (gran == 0) return n;
+    return (n + gran - 1) / gran * gran;
+}
 
 bool ElasticKvHeap::vmm_supported() {
-    if (vmm_checked) return vmm_supported_cached;
-    vmm_checked = true;
-
-    // Probe for CUDA VMM APIs via dynamic driver loading
-    // cuMemCreate, cuMemMap, cuMemSetAccess, cuMemUnmap, cuMemAddressReserve
-    // These are available in CUDA 11.2+ on supported GPUs (compute capability 7.0+)
-
-    // For now, assume supported on compute capability 7.0+
-    // In production, use cuDeviceGetAttribute to check compute capability
-    int device = 0;
-    cudaGetDevice(&device);
-
-    int major = 0, minor = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
-
-    // VMM requires compute capability 7.0+ (Volta and newer)
-    vmm_supported_cached = (major >= 7);
-    return vmm_supported_cached;
+    const int dev_id = current_cuda_dev();
+    if (cuInit(0) != CUDA_SUCCESS) return false;
+    static std::mutex mu;
+    static std::array<int, 16> cached{};  // 0 = unknown, 1 = no, 2 = yes
+    if (dev_id >= 0 && dev_id < 16) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (cached[size_t(dev_id)] != 0) return cached[size_t(dev_id)] == 2;
+        CUdevice dev = 0;
+        if (cuDeviceGet(&dev, dev_id) != CUDA_SUCCESS) return false;
+        int attr = 0;
+        const bool ok =
+            cuDeviceGetAttribute(&attr, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev) == CUDA_SUCCESS &&
+            attr != 0;
+        cached[size_t(dev_id)] = ok ? 2 : 1;
+        return ok;
+    }
+    CUdevice dev = 0;
+    if (cuDeviceGet(&dev, dev_id) != CUDA_SUCCESS) return false;
+    int attr = 0;
+    return cuDeviceGetAttribute(&attr, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev) == CUDA_SUCCESS &&
+           attr != 0;
 }
 
 ElasticKvHeap::ElasticKvHeap() = default;
 
 ElasticKvHeap::~ElasticKvHeap() {
-    // Unmap and release all chunks
     for (auto& chunk : chunks_) {
-        if (chunk.mapped && chunk.phys_handle != 0) {
+        if (chunk.mapped && chunk.va != nullptr) {
             cuMemUnmap(reinterpret_cast<CUdeviceptr>(chunk.va), chunk.size);
+        }
+        if (chunk.phys_handle != 0) {
             cuMemRelease(static_cast<CUmemGenericAllocationHandle>(chunk.phys_handle));
         }
     }
-
-    // Release reservoir chunks
     for (auto& chunk : reservoir_) {
-        if (chunk.mapped && chunk.phys_handle != 0) {
+        if (chunk.mapped && chunk.va != nullptr) {
             cuMemUnmap(reinterpret_cast<CUdeviceptr>(chunk.va), chunk.size);
+        }
+        if (chunk.phys_handle != 0) {
             cuMemRelease(static_cast<CUmemGenericAllocationHandle>(chunk.phys_handle));
         }
     }
-
-    // Release VA reservation
-    if (base_va_ != nullptr) {
+    if (base_va_ != nullptr && va_reserved_ > 0) {
         cuMemAddressFree(reinterpret_cast<CUdeviceptr>(base_va_), va_reserved_);
     }
 }
 
 bool ElasticKvHeap::reserve(int max_pages) {
-    if (max_pages <= 0 || !vmm_supported()) return false;
+    if (max_pages <= 0 || kv_page_size_ == 0 || !vmm_supported()) return false;
 
-    // Compute VA space needed: max_pages * kv_page_size
-    const size_t va_bytes = static_cast<size_t>(max_pages) * kv_page_size_;
-
-    // Reserve VA space (no physical allocation)
-    CUresult res = cuMemAddressReserve(reinterpret_cast<CUdeviceptr*>(&base_va_), va_bytes, kVmmPageSize, 0, 0);
-    if (res != CUDA_SUCCESS) {
+    const int dev = current_cuda_dev();
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.id = dev;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    size_t gran = kVmmPageSize;
+    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || gran == 0)
         return false;
-    }
+    const size_t stride = align_up(kv_page_size_, gran);
+    const size_t va_bytes = static_cast<size_t>(max_pages) * stride;
+
+    CUresult res = cuMemAddressReserve(reinterpret_cast<CUdeviceptr*>(&base_va_), va_bytes, gran, 0, 0);
+    if (res != CUDA_SUCCESS) return false;
 
     va_reserved_ = va_bytes;
     reserved_pages_ = max_pages;
     committed_pages_ = 0;
     reservoir_pages_ = 0;
 
-    // Initialize chunk metadata (all unmapped initially)
     chunks_.resize(max_pages);
     for (int i = 0; i < max_pages; ++i) {
-        chunks_[i].va = nullptr;
-        chunks_[i].size = static_cast<size_t>(kv_page_size_);
+        chunks_[i].va = static_cast<char*>(base_va_) + static_cast<size_t>(i) * stride;
+        chunks_[i].size = stride;
         chunks_[i].phys_handle = 0;
         chunks_[i].mapped = false;
         chunks_[i].committed = false;
@@ -90,32 +107,35 @@ bool ElasticKvHeap::reserve(int max_pages) {
 
 int ElasticKvHeap::grow(int n_pages) {
     if (n_pages <= 0) return 0;
-    
-    // Cap to available reserved pages
+
     const int available = reserved_pages_ - committed_pages_;
     if (available <= 0) return 0;
     const int grow_amount = (n_pages < available) ? n_pages : available;
+    const int dev = current_cuda_dev();
+
+    CUmemAccessDesc access_desc = {};
+    access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access_desc.location.id = dev;
+    access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 
     int grown = 0;
 
-    // Try to acquire from reservoir first (fast path)
     while (grown < grow_amount && !reservoir_.empty()) {
         VmmChunk chunk = reservoir_.back();
         reservoir_.pop_back();
 
-        // Map the chunk (it's already committed, just not mapped)
         CUresult res = cuMemMap(reinterpret_cast<CUdeviceptr>(chunk.va), chunk.size, 0,
                                 static_cast<CUmemGenericAllocationHandle>(chunk.phys_handle), 0);
         if (res != CUDA_SUCCESS) {
-            // Put it back in reservoir
             reservoir_.push_back(chunk);
             break;
         }
-
-        // Set access
-        CUdeviceptr ptr = reinterpret_cast<CUdeviceptr>(chunk.va);
-        CUmemAccessDesc access_desc = {};
-        cuMemSetAccess(ptr, chunk.size, &access_desc, 1);
+        res = cuMemSetAccess(reinterpret_cast<CUdeviceptr>(chunk.va), chunk.size, &access_desc, 1);
+        if (res != CUDA_SUCCESS) {
+            cuMemUnmap(reinterpret_cast<CUdeviceptr>(chunk.va), chunk.size);
+            reservoir_.push_back(chunk);
+            break;
+        }
 
         chunk.mapped = true;
         chunks_[committed_pages_ + grown] = chunk;
@@ -123,48 +143,49 @@ int ElasticKvHeap::grow(int n_pages) {
         --reservoir_pages_;
     }
 
-    // If we need more pages, create fresh physical backing
+    bool trimmed_once = false;
     while (grown < grow_amount) {
         const int page_idx = committed_pages_ + grown;
         if (page_idx >= reserved_pages_) break;
 
-        // Compute VA for this page
-        void* page_va = static_cast<char*>(base_va_) + page_idx * kv_page_size_;
+        void* page_va = chunks_[page_idx].va;
+        const size_t alloc_size = chunks_[page_idx].size;
 
-        // Create physical memory handle
         CUmemAllocationProp prop = {};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location.id = 0;  // current device
+        prop.location.id = dev;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-
-        // Round up to VMM page size
-        size_t alloc_size = (kv_page_size_ + kVmmPageSize - 1) / kVmmPageSize * kVmmPageSize;
 
         CUmemGenericAllocationHandle phys_handle = 0;
         CUresult res = cuMemCreate(&phys_handle, alloc_size, &prop, 0);
         if (res != CUDA_SUCCESS) {
-            // OOM: clear reservoir and retry once
-            if (grown == 0 && !reservoir_.empty()) {
+            if (!trimmed_once && !reservoir_.empty()) {
+                trimmed_once = true;
                 trim();
-                continue;  // retry
+                continue;
             }
             break;
         }
 
-        // Map physical handle to VA
         res = cuMemMap(reinterpret_cast<CUdeviceptr>(page_va), alloc_size, 0, phys_handle, 0);
         if (res != CUDA_SUCCESS) {
             cuMemRelease(phys_handle);
             break;
         }
 
-        // Set access
-        CUdeviceptr ptr = reinterpret_cast<CUdeviceptr>(page_va);
-        CUmemAccessDesc access_desc = {};
-        cuMemSetAccess(ptr, alloc_size, &access_desc, 1);
+        res = cuMemSetAccess(reinterpret_cast<CUdeviceptr>(page_va), alloc_size, &access_desc, 1);
+        if (res != CUDA_SUCCESS) {
+            cuMemUnmap(reinterpret_cast<CUdeviceptr>(page_va), alloc_size);
+            cuMemRelease(phys_handle);
+            break;
+        }
 
-        // Zero the page (fresh allocation)
-        cudaMemset(page_va, 0, kv_page_size_);
+        if (cudaMemset(page_va, 0, alloc_size) != cudaSuccess) {
+            (void)cudaGetLastError();
+            (void)cuMemUnmap(reinterpret_cast<CUdeviceptr>(page_va), alloc_size);
+            (void)cuMemRelease(phys_handle);
+            break;
+        }
 
         VmmChunk chunk;
         chunk.va = page_va;
@@ -189,7 +210,7 @@ int ElasticKvHeap::shrink(int n_pages) {
 
     int shrunk = 0;
 
-    // Detach tail chunks to reservoir (don't unmap, just move to reservoir)
+    // Detach tail chunks to reservoir: unmap VA while retaining physical backing handle for fast reuse.
     while (shrunk < shrink_amount && committed_pages_ > 0) {
         const int page_idx = committed_pages_ - 1;
         VmmChunk& chunk = chunks_[page_idx];
@@ -201,7 +222,9 @@ int ElasticKvHeap::shrink(int n_pages) {
         }
 
         // Unmap (but don't release physical handle)
-        cuMemUnmap(reinterpret_cast<CUdeviceptr>(chunk.va), chunk.size);
+        if (cuMemUnmap(reinterpret_cast<CUdeviceptr>(chunk.va), chunk.size) != CUDA_SUCCESS) {
+            break;
+        }
         chunk.mapped = false;
 
         // Move to reservoir
@@ -216,10 +239,11 @@ int ElasticKvHeap::shrink(int n_pages) {
 }
 
 void ElasticKvHeap::trim() {
-    // Unmap and release all reservoir chunks
     for (auto& chunk : reservoir_) {
-        if (chunk.mapped && chunk.phys_handle != 0) {
+        if (chunk.mapped && chunk.va != nullptr) {
             cuMemUnmap(reinterpret_cast<CUdeviceptr>(chunk.va), chunk.size);
+        }
+        if (chunk.phys_handle != 0) {
             cuMemRelease(static_cast<CUmemGenericAllocationHandle>(chunk.phys_handle));
         }
     }

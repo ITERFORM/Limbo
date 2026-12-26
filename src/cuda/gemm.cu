@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <mutex>
 
+#include "limbo/cuda/arch_caps.hpp"
 #include "limbo/cuda/gemm.hpp"
 #include "ops.hpp"
 #include "ops_common.cuh"
@@ -37,6 +38,7 @@ namespace {
 
 using namespace mmq;
 using frag::moe_smem_bytes;
+using frag::moe_total_smem_bytes;
 
 uint64_t* g_t2s = nullptr;
 uint32_t* g_t3s = nullptr;
@@ -72,14 +74,7 @@ bool dispatch(int nt, uint32_t type, const Args& a, dim3 grid, cudaStream_t s) {
 
 // The dense tile: 64 token rows, or 32 with three planes (the register file cannot hold 64 rows of them).
 static int dev_max_smem() {
-    static int lim = 0;
-    if (!lim) {
-        int dev = 0, v = 49152;
-        if (cudaGetDevice(&dev) == cudaSuccess)
-            cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        lim = v > 0 ? v : 49152;
-    }
-    return lim;
+    return DeviceCaps::current().max_smem_optin;
 }
 
 template <int MODE>
@@ -195,6 +190,7 @@ bool gemm_init(std::string* err) {
 
 // The int8 path: F16, the formats of dispatch_type and the extension groups (not BF16, F32: the callers fall back to the GEMV).
 bool gemm_supported(uint32_t type) {
+    if (!DeviceCaps::current().ptx_mma_is_safe()) return false;
     return type == static_cast<uint32_t>(Type::F16) || type == kQ8_0 || type == kQ6_K || type == kIQ2_S || type == kIQ3_S ||
            type == kIQ4_XS || mmq::ext_group(type) != 0;
 }
@@ -418,6 +414,7 @@ bool frag_reserve(cudaStream_t s, std::string* err, bool wide_only) {
         if (f.xs) cudaFree(f.xs);
         if (f.xsum) cudaFree(f.xsum);
         if (f.part) cudaFree(f.part);
+        if (f.h) cudaFree(f.h);
         if (err) *err = "out of device memory for the window scratch";
         return false;
     }
@@ -568,7 +565,10 @@ __global__ void moe_build_kernel(const int32_t* ids, int T, int n_expert, int n_
         s_cur[e] = 0;
     }
     __syncthreads();
-    for (int p = tid; p < total; p += blockDim.x) atomicAdd(&s_cnt[ids[p]], 1);
+    for (int p = tid; p < total; p += blockDim.x) {
+        const int e = ids[p];
+        if (e >= 0 && e < n_expert) atomicAdd(&s_cnt[e], 1);
+    }
     __syncthreads();
     if (tid == 0) {
         int acc = 0, t0 = 0, t1 = 0;
@@ -592,6 +592,7 @@ __global__ void moe_build_kernel(const int32_t* ids, int T, int n_expert, int n_
     if (tid == 0) L.start[n_expert] = s_start[n_expert];
     for (int p = tid; p < total; p += blockDim.x) {
         const int e = ids[p];
+        if (e < 0 || e >= n_expert) { L.pos_of[p] = -1; continue; }
         const int pos = s_start[e] + atomicAdd(&s_cur[e], 1);
         L.list_tok[pos] = p / n_used;
         L.pos_of[p] = pos;
@@ -614,19 +615,20 @@ __global__ void moe_build_kernel(const int32_t* ids, int T, int n_expert, int n_
 
 bool moe_bm64_ok(uint32_t type, int K, uint64_t expert_bytes) {
     if (!gemm_supported(type) || K % kBK != 0 || !g_t2s) return false;
-    if (mmq::ext_group(type)) return true;
+    const size_t max_smem = size_t(dev_max_smem());
+    // ext_group formats (Q4_K/Q5_K/Q2_K etc.) require ~49,920 B at NT=2, BM=64 -> exceed sm_61 48 KB.
+    if (mmq::ext_group(type)) return max_smem > kDefaultBlockSmemBytes;
     Args a = base_args(type, nullptr, nullptr, nullptr, 1, K, nullptr, 1, 1);
     a.expert_bytes = expert_bytes;
     if (!moe_fast_ok(type, a)) return false;
-    const size_t max_smem = size_t(dev_max_smem());
-    if (type == kQ6_K) return moe_smem_bytes<kQ6_K, 2, 64, kStore, 1>() <= max_smem;
-    if (type == kIQ3_S) return moe_smem_bytes<kIQ3_S, 2, 64, kStore, 1>() <= max_smem;
-    if (type == kIQ2_S) return moe_smem_bytes<kIQ2_S, 2, 64, kStore, 1>() <= max_smem;
+    if (type == kQ6_K) return moe_total_smem_bytes<kQ6_K, 2, 64, kStore, 1>() <= max_smem;
+    if (type == kIQ3_S) return moe_total_smem_bytes<kIQ3_S, 2, 64, kStore, 1>() <= max_smem;
+    if (type == kIQ2_S) return moe_total_smem_bytes<kIQ2_S, 2, 64, kStore, 1>() <= max_smem;
     return true;
 }
 
 bool moe_build(const int32_t* ids, int T, int n_expert, int n_used, const MoeLists& L, cudaStream_t s) {
-    if (n_expert > 1024 || T <= 0 || (L.big_bm != kMoeBmBig && L.big_bm != 64)) return false;
+    if (n_expert <= 0 || n_expert > 1024 || n_used <= 0 || T <= 0 || (L.big_bm != kMoeBmBig && L.big_bm != 64)) return false;
     moe_build_kernel<<<1, 1024, 0, s>>>(ids, T, n_expert, n_used, L);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -662,13 +664,22 @@ bool moe_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_t expert_
         a.n_tiles = L.n_tiles + 1;
         return ext_launch(type, a, nt, L.big_bm, kGateUp, gb, s);
     }
-    if (moe_fast_ok(type, a)) {
+    if (moe_fast_ok(type, a) && L.big_bm == 64) {
         a.tiles = L.tiles_small;
         a.n_tiles = L.n_tiles;
-        if (!dispatch_moe<kMoeBmSmall, kGateUp, 1>(nt, type, a, gs, s)) return false;
-        a.tiles = L.tiles_big;
-        a.n_tiles = L.n_tiles + 1;
-        return L.big_bm == 64 ? dispatch_moe<64, kGateUp, 1>(nt, type, a, gb, s) : dispatch_moe<kMoeBmBig, kGateUp, 1>(nt, type, a, gb, s);
+        if (dispatch_moe<kMoeBmSmall, kGateUp, 1>(nt, type, a, gs, s)) {
+            a.tiles = L.tiles_big;
+            a.n_tiles = L.n_tiles + 1;
+            if (dispatch_moe<64, kGateUp, 1>(nt, type, a, gb, s)) return true;
+        }
+    } else if (moe_fast_ok(type, a)) {
+        a.tiles = L.tiles_small;
+        a.n_tiles = L.n_tiles;
+        if (dispatch_moe<kMoeBmSmall, kGateUp, 1>(nt, type, a, gs, s)) {
+            a.tiles = L.tiles_big;
+            a.n_tiles = L.n_tiles + 1;
+            if (dispatch_moe<kMoeBmBig, kGateUp, 1>(nt, type, a, gb, s)) return true;
+        }
     }
     // the generic kernel handles any tile size: one pass over the big class' tiles of 16 would need a third list,
     // so this path is reserved for the 16-wide small class and 32-wide big class through the same kernel
@@ -709,13 +720,22 @@ bool moe_down(uint32_t type, const void* Wd, uint64_t expert_bytes, const int8_t
         a.n_tiles = L.n_tiles + 1;
         return ext_launch(type, a, nt, L.big_bm, kStore, gb, s);
     }
-    if (moe_fast_ok(type, a)) {
+    if (moe_fast_ok(type, a) && L.big_bm == 64) {
         a.tiles = L.tiles_small;
         a.n_tiles = L.n_tiles;
-        if (!dispatch_moe<kMoeBmSmall, kStore, 1>(nt, type, a, gs, s)) return false;
-        a.tiles = L.tiles_big;
-        a.n_tiles = L.n_tiles + 1;
-        return L.big_bm == 64 ? dispatch_moe<64, kStore, 1>(nt, type, a, gb, s) : dispatch_moe<kMoeBmBig, kStore, 1>(nt, type, a, gb, s);
+        if (dispatch_moe<kMoeBmSmall, kStore, 1>(nt, type, a, gs, s)) {
+            a.tiles = L.tiles_big;
+            a.n_tiles = L.n_tiles + 1;
+            if (dispatch_moe<64, kStore, 1>(nt, type, a, gb, s)) return true;
+        }
+    } else if (moe_fast_ok(type, a)) {
+        a.tiles = L.tiles_small;
+        a.n_tiles = L.n_tiles;
+        if (dispatch_moe<kMoeBmSmall, kStore, 1>(nt, type, a, gs, s)) {
+            a.tiles = L.tiles_big;
+            a.n_tiles = L.n_tiles + 1;
+            if (dispatch_moe<kMoeBmBig, kStore, 1>(nt, type, a, gb, s)) return true;
+        }
     }
     a.tiles = L.tiles_small;
     a.n_tiles = L.n_tiles;
@@ -746,13 +766,22 @@ bool moe_rows(uint32_t type, const void* W, uint64_t expert_bytes, const int8_t*
         a.n_tiles = L.n_tiles + 1;
         return ext_launch(type, a, nt, L.big_bm, kStore, gb, s);
     }
-    if (moe_fast_ok(type, a)) {
+    if (moe_fast_ok(type, a) && L.big_bm == 64) {
         a.tiles = L.tiles_small;
         a.n_tiles = L.n_tiles;
-        if (!dispatch_moe<kMoeBmSmall, kStore, 1>(nt, type, a, gs, s)) return false;
-        a.tiles = L.tiles_big;
-        a.n_tiles = L.n_tiles + 1;
-        return L.big_bm == 64 ? dispatch_moe<64, kStore, 1>(nt, type, a, gb, s) : dispatch_moe<kMoeBmBig, kStore, 1>(nt, type, a, gb, s);
+        if (dispatch_moe<kMoeBmSmall, kStore, 1>(nt, type, a, gs, s)) {
+            a.tiles = L.tiles_big;
+            a.n_tiles = L.n_tiles + 1;
+            if (dispatch_moe<64, kStore, 1>(nt, type, a, gb, s)) return true;
+        }
+    } else if (moe_fast_ok(type, a)) {
+        a.tiles = L.tiles_small;
+        a.n_tiles = L.n_tiles;
+        if (dispatch_moe<kMoeBmSmall, kStore, 1>(nt, type, a, gs, s)) {
+            a.tiles = L.tiles_big;
+            a.n_tiles = L.n_tiles + 1;
+            if (dispatch_moe<kMoeBmBig, kStore, 1>(nt, type, a, gb, s)) return true;
+        }
     }
     a.tiles = L.tiles_small;
     a.n_tiles = L.n_tiles;
@@ -832,7 +861,8 @@ __global__ void __launch_bounds__(256) gemm_f32_kernel(const float* W, const flo
 }  // namespace
 
 bool gemm_f32(const float* W, const float* x, float* y, int T, int n_out, int n_in, cudaStream_t s) {
-    if (n_in % 256 != 0 || T <= 0 || n_out <= 0) return false;
+    if (!W || !x || !y || n_in % 256 != 0 || T <= 0 || n_out <= 0) return false;
+    if (((reinterpret_cast<uintptr_t>(W) | reinterpret_cast<uintptr_t>(x)) & 15u) != 0) return false;
     constexpr size_t smem = kF32Tok * 64 * sizeof(float4);
     const dim3 grid(static_cast<unsigned>((n_out + 8 * kF32Rows - 1) / (8 * kF32Rows)), static_cast<unsigned>((T + kF32Tok - 1) / kF32Tok));
     gemm_f32_kernel<<<grid, 256, smem, s>>>(W, x, y, T, n_out, n_in);

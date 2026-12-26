@@ -64,10 +64,10 @@ struct ArchitectureContract {
     
     // Get layer descriptor
     const LayerDescriptor* get_layer(int layer_id) const {
-        if (layer_id < 0 || layer_id >= num_layers) {
+        if (layer_id < 0 || static_cast<size_t>(layer_id) >= layers.size()) {
             return nullptr;
         }
-        return &layers[layer_id];
+        return &layers[static_cast<size_t>(layer_id)];
     }
 };
 
