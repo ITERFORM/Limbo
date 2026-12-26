@@ -113,7 +113,7 @@ __global__ void attn_prep_kernel(const float* qfull, const float* kbuf, const fl
                                  float* q_out, __half* kc, __half* vc, const int* pos0_dev, const int* pt, int vpg, int vst,
                                  double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd,
                                  const int* rope3, int rope_shift) {
-    __shared__ double sm[32];
+    __shared__ float sm[32];
     __shared__ float sv[256];
     __shared__ float s_inv;
     const int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;  // blockDim.x == hd == 256
@@ -129,23 +129,23 @@ __global__ void attn_prep_kernel(const float* qfull, const float* kbuf, const fl
     const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
     if (b < n_head) {
         const float* src = qfull + (static_cast<int64_t>(t) * n_head + b) * 2 * hd;
-        const double v = src[d];
-        const double ss = block_sum_d(v * v, sm);
-        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        const float v = src[d];
+        const float ss = block_sum_d(v * v, sm);
+        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = src[d] * inv * qn[d];
+        sv[d] = v * inv * qn[d];
         __syncthreads();
         q_out[(static_cast<int64_t>(t) * n_head + b) * hd + d] = rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim);
     } else if (b < n_head + n_head_kv) {
         const int kh = b - n_head;
         const float* src = kbuf + t * kvw + static_cast<int64_t>(kh) * hd;
-        const double v = src[d];
-        const double ss = block_sum_d(v * v, sm);
-        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        const float v = src[d];
+        const float ss = block_sum_d(v * v, sm);
+        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = src[d] * (inv * kn[d]);
+        sv[d] = v * (inv * kn[d]);
         __syncthreads();
         kc[page_pos(pt, pos) * kvw + static_cast<int64_t>(kh) * hd + d] = __float2half_rn(rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim));
     } else {
@@ -397,7 +397,7 @@ __global__ void attn_prep_q8_kernel(const float* qfull, const float* kbuf, const
                                     double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd,
                                     const int* rope3, int rope_shift,
                                     int res_pages, int8_t* hkq, uint16_t* hks, int8_t* hvq, uint16_t* hvs) {
-    __shared__ double sm[32];
+    __shared__ float sm[32];
     __shared__ float sv[256];
     __shared__ float s_inv;
     const int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
@@ -413,23 +413,23 @@ __global__ void attn_prep_q8_kernel(const float* qfull, const float* kbuf, const
     const int64_t kvw = static_cast<int64_t>(n_head_kv) * hd;
     if (b < n_head) {
         const float* src = qfull + (static_cast<int64_t>(t) * n_head + b) * 2 * hd;
-        const double v = src[d];
-        const double ss = block_sum_d(v * v, sm);
-        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        const float v = src[d];
+        const float ss = block_sum_d(v * v, sm);
+        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = src[d] * inv * qn[d];
+        sv[d] = v * inv * qn[d];
         __syncthreads();
         q_out[(static_cast<int64_t>(t) * n_head + b) * hd + d] = rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim);
     } else if (b < n_head + n_head_kv) {
         const int kh = b - n_head;
         const float* src = kbuf + t * kvw + static_cast<int64_t>(kh) * hd;
-        const double v = src[d];
-        const double ss = block_sum_d(v * v, sm);
-        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        const float v = src[d];
+        const float ss = block_sum_d(v * v, sm);
+        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = src[d] * (inv * kn[d]);
+        sv[d] = v * (inv * kn[d]);
         __syncthreads();
         uint16_t dh;
         const int8_t q = kv_quant_lane(rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim), &dh);
@@ -599,7 +599,7 @@ __global__ void attn_prep_q4_kernel(const float* qfull, const float* kbuf, const
                                     float* q_out, uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs, const int* pos0_dev, const int* pt,
                                     double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd,
                                     const int* rope3, int rope_shift) {
-    __shared__ double sm[32];
+    __shared__ float sm[32];
     __shared__ float sv[256];
     __shared__ float s_rot[256];
     __shared__ float s_inv;
@@ -618,12 +618,12 @@ __global__ void attn_prep_q4_kernel(const float* qfull, const float* kbuf, const
         const bool is_q = b < n_head;
         const int kh = b - n_head;
         const float* src = is_q ? qfull + (static_cast<int64_t>(t) * n_head + b) * 2 * hd : kbuf + t * kvw + static_cast<int64_t>(kh) * hd;
-        const double v = src[d];
-        const double ss = block_sum_d(v * v, sm);
-        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / hd + eps));
+        const float v = src[d];
+        const float ss = block_sum_d(v * v, sm);
+        if (d == 0) s_inv = rsqrtf(ss / static_cast<float>(hd) + static_cast<float>(eps));
         __syncthreads();
         const float inv = s_inv;
-        sv[d] = is_q ? src[d] * inv * qn[d] : src[d] * (inv * kn[d]);
+        sv[d] = is_q ? v * inv * qn[d] : v * (inv * kn[d]);
         __syncthreads();
         const float r = kv_rotate256(rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim), s_rot);
         if (is_q) {
