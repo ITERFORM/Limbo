@@ -1326,7 +1326,9 @@ def build_argparser() -> argparse.ArgumentParser:
     tune.add_argument("--power-max", action="store_true", help="raise the GPU power limit to its maximum")
     tune.add_argument("--no-host-tune", action="store_true", help="leave governor / persistence / power alone")
     tune.add_argument("--fresh", action="store_true", help="forget earlier evaluations")
-    tune.add_argument("--no-tune", action="store_true", help="only benchmark the server defaults")
+    ap.add_argument("--no-tune", action="store_true", help="only benchmark the server defaults")
+    ap.add_argument("--autofit", action="store_true",
+                    help="instant hardware probe + highest-fidelity autofit plan (no server boot)")
     ap.add_argument("--bench-temperature", type=float, default=0.0,
                     help="temperature used by autotune measurements; keep 0 for deterministic correctness gates")
     ap.add_argument("--max-ctx", type=int, default=262144,
@@ -1344,6 +1346,19 @@ def main() -> int:
     args = build_argparser().parse_args()
     if args.self_test:
         return self_test()
+    if args.autofit:
+        sys.path.insert(0, str(HERE))
+        import hw_autofit
+        hw = hw_autofit.HardwareProfile.detect(0)
+        plan = hw_autofit.build_autofit_plan(hw, model=args.model or "", target_ctx=args.max_ctx)
+        print(f"HW   : {hw.gpu_name} (sm_{hw.sm}, {hw.vram_free_mib}/{hw.vram_total_mib} MiB free, smem {hw.max_smem_optin // 1024} KiB, RAM {hw.ram_avail_mib}/{hw.ram_total_mib} MiB, {hw.cpu_physical}c/{hw.cpu_logical}t, AVX2={hw.has_avx2})")
+        print(f"PLAN : kv={plan.kv} planes={plan.prefill_planes} ctx={plan.ctx} slots={plan.slots} spec={plan.spec} draft_quant={plan.draft_quant}")
+        print(f"CMD  : {plan.command_line(args.server, args.model or '')}")
+        if plan.pruned_knobs:
+            print(f"PRUNE: {', '.join(plan.pruned_knobs)}")
+        for r in plan.reasons:
+            print(f"WHY  : {r}")
+        return 0
     signal.signal(signal.SIGTERM, _interrupt)
     if args.model and args.url is None:
         args.launch = True                      # a model and no server to attach to: we start it

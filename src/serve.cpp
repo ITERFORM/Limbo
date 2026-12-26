@@ -74,40 +74,48 @@ std::string shell_quote(const std::string& s) {
 // fails. A skip is never silent: the operator (or the next boot) must be able to see WHY the sweep did
 // not run, or a missing piece rots unseen (gguf_info did exactly that until 2026-12-25).
 bool introlevel_settle(const std::string& root, const std::string& model, const std::string& prog,
-                       const std::string& corpus) {
+                       const std::string& corpus, std::string_view arch, int64_t n_embd, int64_t n_vocab,
+                       bool allow_full_sweep) {
     if (root.empty()) {
-        std::fprintf(stderr, "%s: cannot locate the repo root from the executable (a relocated binary?); skipping the fitting sweep\n", prog.c_str());
-        return false;
-    }
-    const std::filesystem::path specbench = std::filesystem::path(root) / "bench" / "specbench" / "specbench.py";
-    const std::filesystem::path gguf_info = std::filesystem::path(root) / "build" / "bin" / "tools" / "gguf_info";
-    if (!std::filesystem::exists(specbench)) {
-        std::fprintf(stderr, "%s: the fitting sweep needs %s, which is missing; skipping it\n", prog.c_str(), specbench.c_str());
-        return false;
-    }
-    if (!std::filesystem::exists(gguf_info)) {
-        std::fprintf(stderr, "%s: the fitting sweep needs build/bin/tools/gguf_info (make tools), which is missing; skipping it\n", prog.c_str());
+        std::fprintf(stderr, "%s: cannot locate the repo root from the executable; skipping autofit\n", prog.c_str());
         return false;
     }
     if (model.empty() || !model.ends_with(".gguf")) {
-        // specbench keys the profile off the GGUF; without the file there is nothing to measure against.
-        std::fprintf(stderr, "%s: the fitting sweep keys the profile off the model file, and this boot resolved no .gguf; skipping it\n", prog.c_str());
+        std::fprintf(stderr, "%s: autofit requires a resolved .gguf model file; skipping\n", prog.c_str());
         return false;
     }
-    // A free port for the sweep's server (the serve itself is not up yet, so 8090 is free in practice;
-    // specbench kills a stale listener on the port before it boots).
-    std::string cmd = "python3 " + shell_quote(specbench.string()) +
-        " --launch --model " + shell_quote(model) +
-        " --server " + shell_quote((std::filesystem::path(root) / "build" / "bin" / "tools" / prog).string()) +
-        " --full-sweep --emit-profile --install-profile --profile tools --port 8090";
-    // A corpus found (or formed) beside the model is measured with, not after: specbench then sweeps the
-    // wide tape's horizon too, and the winner's profile records the corpus it was measured with.
+    // Opt-in full measurement sweep (LIMBO_INTROLEVEL_SWEEP=1); otherwise use instant hardware autofit.
+    if (allow_full_sweep && std::getenv("LIMBO_INTROLEVEL_SWEEP") != nullptr) {
+        const std::filesystem::path specbench = std::filesystem::path(root) / "bench" / "specbench" / "specbench.py";
+        const std::filesystem::path gguf_info = std::filesystem::path(root) / "build" / "bin" / "tools" / "gguf_info";
+        if (std::filesystem::exists(specbench) && std::filesystem::exists(gguf_info)) {
+            std::string cmd = "python3 " + shell_quote(specbench.string()) +
+                " --launch --model " + shell_quote(model) +
+                " --server " + shell_quote((std::filesystem::path(root) / "build" / "bin" / "tools" / prog).string()) +
+                " --full-sweep --emit-profile --install-profile --profile tools --port 8090";
+            if (!corpus.empty()) cmd += " --corpus " + shell_quote(corpus);
+            std::printf("%s: no profile matched — running full fitting sweep (LIMBO_INTROLEVEL_SWEEP=1) ...\n", prog.c_str());
+            std::fflush(stdout);
+            const int rc = std::system(cmd.c_str());
+            if (rc == 0) return true;
+            std::fprintf(stderr, "%s: full fitting sweep failed (exit %d); falling back to instant hw_autofit\n", prog.c_str(), rc);
+        }
+    }
+    const std::filesystem::path autofit = std::filesystem::path(root) / "bench" / "specbench" / "hw_autofit.py";
+    if (!std::filesystem::exists(autofit)) {
+        std::fprintf(stderr, "%s: instant autofit needs %s, which is missing; skipping\n", prog.c_str(), autofit.c_str());
+        return false;
+    }
+    std::string cmd = "python3 " + shell_quote(autofit.string()) +
+        " --model " + shell_quote(model) +
+        " --arch " + shell_quote(std::string(arch)) +
+        " --n-embd " + std::to_string(n_embd) +
+        " --n-vocab " + std::to_string(n_vocab) +
+        " --install-profile";
     if (!corpus.empty()) cmd += " --corpus " + shell_quote(corpus);
-    std::printf("%s: no profile matched — running the introlevel fitting sweep (this measures the card; it may take a few minutes) ...\n", prog.c_str());
-    std::fflush(stdout);
     const int rc = std::system(cmd.c_str());
     if (rc != 0) {
-        std::fprintf(stderr, "%s: the fitting sweep failed (exit %d); settling safe defaults instead\n", prog.c_str(), rc);
+        std::fprintf(stderr, "%s: hw_autofit failed (exit %d); continuing on auto defaults\n", prog.c_str(), rc);
         return false;
     }
     return true;
@@ -208,6 +216,13 @@ std::string corpus_form(const std::string& root, const std::string& model_path, 
         }
         std::sort(cands.begin(), cands.end());
         if (!cands.empty()) src = cands.front().string();
+    }
+    if (src.empty()) {
+        // Default source corpus: repo's own bench/prompts directory so bare `limbo -hf ...` always auto-provisions.
+        const std::filesystem::path fallback_prompts = std::filesystem::path(root) / "bench" / "prompts";
+        if (std::filesystem::is_directory(fallback_prompts, ec)) {
+            src = fallback_prompts.string();
+        }
     }
     if (src.empty()) {
         std::fprintf(stderr, "%s: no corpus beside the model and no source text for one (set LIMBO_CORPUS_SRC, or put a *-corpus-src* file or dir beside the model); wide speculation off\n",
@@ -2618,7 +2633,7 @@ void usage(const MainSpec& spec) {
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
                  "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap N (0: automatic)] [--preserve-thinking on|off]\n"
                  "                   [--slots auto|N (requests served side by side, as many as fit up to 8; aliases --parallel -np --sessions)] [--vram-reserve-mib 256]%s\n",
-                 spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4|limbus] [--prefill-planes 2] [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K] [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)] [--max-ctx N (the context cap the geometry check allows; default 262144)] [--suffix-corpus FILE (the read-only token corpus for speculation; limbo_suffix_build)] [--wide-horizon N (the wide suffix cycle's initial horizon in tokens, 8..127; default 16)] [--ext-gate RATE (the tail-extension rate gate; default 1.015; negative: off)] [--ext-max N (the longest suffix tail, 0..4; default 4)] [--bypass-min N (the in-tape match that overrides the price model, 0..64; default 7, 8: off)]" : "");
+                 spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4|limbus] [--prefill-planes 2] [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K] [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)] [--max-ctx N (the context cap the geometry check allows; default 262144)] [--suffix-corpus [FILE|auto] (token corpus for speculation; omitted/auto creates beside model via limbo_suffix_build)] [--wide-horizon N (the wide suffix cycle's initial horizon in tokens, 8..127; default 16)] [--ext-gate RATE (the tail-extension rate gate; default 1.015; negative: off)] [--ext-max N (the longest suffix tail, 0..4; default 4)] [--bypass-min N (the in-tape match that overrides the price model, 0..64; default 7, 8: off)]" : "");
 }
 
 }  // namespace
@@ -2681,7 +2696,12 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (spec.gpu && is("--spec") && (v = val())) { o.spec = v; spec_set = true; set_fields.insert("spec"); }
         else if (spec.gpu && is("--ngram-n") && (v = val())) { o.ngram_n = std::atoi(v); set_fields.insert("ngram_n"); }
         else if (spec.gpu && is("--ngram-max") && (v = val())) { o.ngram_max = std::atoi(v); set_fields.insert("ngram_max"); }
-        else if (spec.gpu && is("--suffix-corpus") && (v = val())) { o.suffix_corpus = v; set_fields.insert("suffix_corpus"); }
+        else if (spec.gpu && is("--suffix-corpus")) {
+            // Bare `--suffix-corpus` or `--suffix-corpus auto` auto-finds / auto-generates beside the model file.
+            if (i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') o.suffix_corpus = argv[++i];
+            else o.suffix_corpus = "auto";
+            set_fields.insert("suffix_corpus");
+        }
         else if (spec.gpu && is("--wide-horizon") && (v = val())) { o.wide_horizon = std::atoi(v); set_fields.insert("wide_horizon"); }
         else if (spec.gpu && is("--ext-gate") && (v = val())) { o.ext_gate = std::atof(v); set_fields.insert("ext_gate"); }
         else if (spec.gpu && is("--ext-max") && (v = val())) { o.ext_max = std::atoi(v); set_fields.insert("ext_max"); }
@@ -2796,24 +2816,20 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
             // never recurse into a sweep or leave a profile behind for the next probe to load.
             if (o.no_introlevel) {
                 // nothing to settle: the caller (specbench) owns the configuration
-            } else if (spec.gpu && set_fields.empty() &&
-                introlevel_settle(repo_root(), o.model, spec.prog, discovered_corpus)) {
-                // The sweep installed a profile for this model: reload it so this boot uses the measured
-                // config instead of the safe defaults. An explicit flag still wins (set_fields is empty
-                // here, so the reload applies cleanly).
+            } else if (spec.gpu &&
+                       introlevel_settle(repo_root(), o.model, spec.prog, discovered_corpus,
+                                         arch, n_embd, n_vocab, set_fields.empty())) {
+                // Reload the settled profile; explicit --flags still win via set_fields.
                 std::string applied2, perr2;
                 if (load_profile(arch, n_embd, n_vocab, o, set_fields, &applied2, &perr2)) {
-                    std::fprintf(stderr, "%s: introlevel settled a profile; applied %s (%s)\n", spec.prog,
-                                 applied2.c_str(), perr2.empty() ? "measured config" : perr2.c_str());
+                    std::fprintf(stderr, "%s: autofit settled a profile; applied %s (%s)\n", spec.prog,
+                                 applied2.c_str(), perr2.empty() ? "hardware-matched config" : perr2.c_str());
                 } else {
-                    std::fprintf(stderr, "%s: introlevel ran but its profile did not load (%s); continuing on auto defaults — the next boot will retry the sweep\n",
+                    std::fprintf(stderr, "%s: autofit ran but its profile did not load (%s); continuing on auto defaults\n",
                                  spec.prog, perr2.empty() ? "unknown" : perr2.c_str());
                 }
             } else {
-                // No profile matched and the sweep could not run (no GPU, a flag was in force, or the
-                // sweep produced no winner). Do NOT settle safe defaults: that would block the sweep on
-                // subsequent boots. Boot with auto defaults; the next boot will retry the sweep.
-                std::fprintf(stderr, "%s: no profile matched %s and the fitting sweep could not run; continuing on auto defaults — the next boot will retry the sweep\n",
+                std::fprintf(stderr, "%s: no profile matched %s; continuing on auto defaults\n",
                              spec.prog, arch.c_str());
             }
         }
@@ -2850,6 +2866,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     // substituted with this boot's resolved model file and the corpus path, so one recipe serves every boot.
     // While it forms the operator stands by; when it is done the flight starts. With no recipe there is nothing
     // to form it from: drop the corpus and continue without the wide tape rather than fail on a missing file.
+    if (o.suffix_corpus == "auto") o.suffix_corpus.clear();
     if (!o.suffix_corpus.empty() && !std::filesystem::exists(o.suffix_corpus)) {
         if (o.corpus_build.empty()) {
             std::fprintf(stderr, "%s: the corpus %s is missing and no corpus_build recipe is settled; "

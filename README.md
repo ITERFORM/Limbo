@@ -4,12 +4,33 @@ Independent C++20/CUDA inference engine for GGUF models on constrained hardware.
 
 Limbo owns the full execution path: GGUF parsing and tensor validation, quantized compute, CPU/GPU placement, paged K/V and recurrent state, speculative decoding, and an OpenAI-compatible HTTP server. No embedded inference framework. No Python in the forward pass.
 
-Part of [ITERFORM](https://github.com/ITERFORM).
+>Part of [ITERFORM ƨdɒ⅃](https://github.com/ITERFORM).
+>
+> Where the system is never merely built.  
+> It participates in building what it becomes.
 
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://en.cppreference.com/)
 [![CUDA](https://img.shields.io/badge/CUDA-12%2B-green.svg)](https://developer.nvidia.com/cuda-toolkit)
 [![Build](https://img.shields.io/badge/build-GNU%20Make-orange.svg)](https://www.gnu.org/software/make/)
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20%2B%20commercial-blue.svg)](LICENSE)
+
+---
+
+## GPU support
+
+| Generation | Examples | Compute cap | Max smem/block | Toolkit | Status |
+|---|---|---|---|---|---|
+| **Kepler** | GTX 600 / 700, 2 GB+ | `sm_35`/`sm_37` | 48 KB | CUDA 11/12 legacy | Theoretical / untested (below `CUDA_ARCH_MIN=61`, needs scalar `dp4a`/`shfl_sync` port) |
+| **Maxwell** | GTX 750 / 900, 2–6 GB | `sm_50`/`sm_52` | 48 KB | CUDA 12.x | Theoretical / untested (below `CUDA_ARCH_MIN=61`) |
+| **Pascal** | GTX 10 series (1050–1080 Ti) | `sm_61` (`sm_60`: P100) | 48 KB | CUDA 12.x | Software MMA + native `dp4a` (`sm_61`); `q4e_qsa`/`df_scores_k` fallbacks wired (GTX 1080 reported) |
+| **Volta** | Titan V, V100 | `sm_70` | 96 KB | CUDA 12.x | FP16 TC path, untested |
+| **Turing (no TC)** | GTX 16 series (1650–1660 Ti) | `sm_75` | 64 KB | CUDA 12+ / 13 | Detected by `DeviceCaps`; `mma.sync`/`ldmatrix`/`wmma` avoided, untested |
+| **Turing (TC)** | RTX 20 series (2060–2080 Ti, 2070 Mobile) | `sm_75` | 64 KB | CUDA 12+ / 13 | Native `ldmatrix` + `m16n8k8`/`m8n8k16` TC; cross-compiles clean on CUDA 13.5 (2070 Mobile / 2080 reported) |
+| **Ampere** | RTX 30 series, A100 | `sm_86` (`sm_80`) | 99 KB (163 KB) | CUDA 12+ / 13 | Native `m16n8k16` + BF16 TC + `cp.async` + L2 persist |
+| **Ada Lovelace** | RTX 40 series (4060 Ti, etc.) | `sm_89` | 99 KB | CUDA 12+ / 13 | Primary dev/test card (RTX 4060 Ti 16 GB) |
+| **Blackwell** | RTX 50 series (`sm_100` DC) | `sm_120` | 99 KB (227 KB) | CUDA 12.8+ / 13 (12.4–12.7: PTX `compute_90`) | Cross-compiles clean on CUDA 13.5; untested on hardware |
+
+No GPU required: `build/bin/tools/limbo_serve` runs every supported architecture on CPU.
 
 ---
 
@@ -33,12 +54,60 @@ make install              # ~/.local/bin/limbo -> build/bin/tools/limbo_serve_gp
 ```
 
 ```bash
-# Daily driver (qwen4exp splice: NVFP4 experts, Q8 dense layers, PLE; pairs with Blackfrost-AI/Cyber-Frost-35B-DFlash2)
-limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE
+# Zero-config daily driver: autofits HW once (writes ~/.config/limbo/profiles/*.conf),
+# pairs Blackfrost-AI/Cyber-Frost-35B-DFlash2, and auto-generates/loads the suffix corpus beside the model.
+limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4
+```
 
-# Or any other Hugging Face GGUF / local file with explicit settings
-limbo -hf ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_XXS
-limbo -m /models/model.gguf --ctx 262144 --kv f16 --prefill-planes 3 --draft-quant native --slots auto --spec auto -v
+### Best-practice start (every arg explained)
+
+```bash
+LIMBO_Q4E_HUGEPAGE=1 \
+limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 \
+    --ctx 142000 \
+    --kv f16 \
+    --prefill-planes 3 \
+    --slots 2 \
+    --checkpoints 4 \
+    --vram-reserve-mib 512 \
+    --spec dflash \
+    --draft-quant bf16 \
+    --suffix-corpus auto \
+    --wide-horizon 127 \
+    --ext-gate 1.015 \
+    --ext-max 4 \
+    --bypass-min 7 \
+    --threads 14 \
+    --temperature 0.9 \
+    -v
+```
+
+| Arg / Env | For | What it does |
+|---|---|---|
+| `LIMBO_Q4E_HUGEPAGE=1` | Host RAM tier | Backs the Q4E pinned expert RAM pool with hugepages (lower TLB overhead on >= 24 GB RAM hosts). |
+| `-hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4` | Model | Checks `LIMBO_MODEL_DIRS` (`~/models`) and HF cache first, downloads missing shards + matching drafter, verifies cached hashes against upstream. |
+| `--ctx 142000` | Context window | Sets total KV positions (up to `262144`). `auto` picks `65536` on GPU / `4096` on CPU; `max` fits to free VRAM. |
+| `--kv f16` | KV fidelity | Exact FP16 K/V cache. Use `q8` (~50% VRAM), `q4` (28% VRAM, non-`qwen4exp`), or `auto` to pick the highest precision that fits. |
+| `--prefill-planes 3` | Prefill precision | `3` is FP32-like (~3e-7 error). `2` is the faster default (1/16192 amplitude); `1` is coarse Q8-style. |
+| `--slots 2` | Concurrency | Number of parallel conversations sharing one paged K/V pool (`auto` picks up to `8` from free VRAM). Lower slots = more VRAM for experts and context. |
+| `--checkpoints 4` | Prefix reuse | Shared recurrent-state snapshots across slots (default `max(8, 2 * slots)`). Lets diverging turns rewind without re-prefilling. |
+| `--vram-reserve-mib 512` | Stability | VRAM left untouched for the desktop/driver/compositor (`256` default). |
+| `--spec dflash` | Speculation | Uses the paired DFlash2 drafter (`auto` picks per cycle between MTP, n-gram, and DFlash2/DSpark; `off` disables). Every draft is verified before commit. |
+| `--draft-quant bf16` | Drafter precision | Keeps DFlash2 weights in BF16 (`native` preserves GGUF format as-is; `q8` saves VRAM; `auto` picks `native` for GGUF, `q8` for safetensors). |
+| `--suffix-corpus auto` | Wide speculation tape | Bare `--suffix-corpus` or `auto` loads a matching `*-corpus.bin` beside the model, or auto-builds `<stem>-limbo-corpus.bin` there with `limbo_suffix_build` (source: `LIMBO_CORPUS_SRC`, `*-corpus-src*`, or `bench/prompts`). |
+| `--wide-horizon 127` | Suffix depth | Initial wide suffix-match draft horizon (`8`–`127`, default `16`). Higher catches longer verbatim/code spans. |
+| `--ext-gate 1.015` | Tail gate | Minimum expected-rate gain to extend a draft tail (negative disables). |
+| `--ext-max 4` | Tail length | Maximum extra suffix tail tokens (`0`–`4`, default `4`). |
+| `--bypass-min 7` | Fast match | In-tape match length that bypasses the cost model (`0`–`64`, default `7`; `8` turns bypass off). |
+| `--threads 14` | CPU threads | Host thread budget (CPU reference, HTTP/tokenizer work; Q4E expert lane sizing is controlled by `LIMBO_Q4E_WORKERS`). |
+| `--temperature 0.9` | Sampling | Default sampling temperature for requests that omit one (`0` for greedy). |
+| `-v` | Observability | Logs boot plan, profile/autofit decisions, residency, and per-request timings (`-vv` adds detailed events). |
+
+Any explicit `--flag` overrides the settled profile in `~/.config/limbo/profiles/`. See [docs/env.md](docs/env.md) for every `LIMBO_*` variable.
+
+```bash
+# Instant hardware probe + optimal command without booting a server
+python3 bench/specbench/hw_autofit.py --model /path/to/model.gguf
 ```
 
 ```bash
@@ -46,7 +115,6 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
     -d '{"model": "limbo", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 128}'
 ```
 
-- `-hf org/repo[:QUANT]` (or `org/repo/path/file.gguf`) checks `LIMBO_MODEL_DIRS` (default `~/models`) and the local Hugging Face cache first, downloads missing files (drafter included), and verifies cached hashes against upstream.
 - `build/bin/tools/limbo_serve` serves the CPU reference over the same HTTP API.
 - `models.json` records fitted configurations; launch helpers live in `scripts/serve/`.
 
@@ -111,6 +179,7 @@ flowchart TD
 | `--checkpoints N` | `max(8, 2 * slots)` | Recurrent-state snapshots |
 | `--min-free-gb G` | weights + 1 GiB | Minimum free GPU memory |
 | `--vram-reserve-mib M` | `256` | VRAM reserved for desktop/OS |
+| `--suffix-corpus [FILE\|auto]` | auto (beside model) | Token corpus for wide speculation (`auto` or bare flag discovers/builds beside the model) |
 | `--mmproj FILE` | off | Vision projector (`qwen3vl_merger` GGUF) |
 | `--vision-max-tokens N` | `128` | Token cap per image (32x32 px/token) |
 | `--vision-threads N` | `0` | Projector CPU threads (`0`: host default) |
@@ -133,6 +202,8 @@ flowchart TD
 
 - Isolate builds with `BUILD=/path`; tests write under `LIMBO_TEST_TMP` (default `build/tmp`).
 - `make oracle` builds oracle tools against a local `llama.cpp`; `make parity` compares decoders.
+- Instant hardware-aware autofit (no server boot, prunes incompatible knobs per GPU): `python3 bench/specbench/hw_autofit.py --model MODEL.gguf` (or `bench/specbench/specbench.py --autofit --model MODEL.gguf`).
+- Full list of every `LIMBO_*` environment variable: [docs/env.md](docs/env.md).
 - Benchmark harness and raw result JSONs live in `bench/README.md` and `bench/results/`.
 
 ---
