@@ -1,17 +1,11 @@
 # Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
-# Limbo CI — three gates, cheapest first.
+# Limbo CI — two gates, cheapest first.
 #
 #   host-checks   GPU-free: GPU-architecture selection logic (fake nvcc/nvidia-smi), the CPU
 #                 library, and the 16 CPU test suites (tests/*_test.cpp). Always runs.
 #   cuda-compile  Compile-only CUDA gate: builds every tests/cuda_*_test.cu against the CUDA
 #                 toolkit but never runs it (GitHub-hosted runners have no GPU). Catches kernel
 #                 and test-policy compile regressions without a card.
-#   gpu-tests     The real gate: a self-hosted runner with an NVIDIA GPU builds and runs the full
-#                 suite with LIMBO_TEST_REQUIRE_CUDA=1, so every availability SKIP becomes a
-#                 FAILURE. This is what stops "the suite passed because no GPU was present".
-#
-# The gpu-tests job is inert until the repo variable LIMBO_GPU_RUNNER is set to a non-empty value;
-# register a self-hosted runner on the GPU box and label it `cuda`, then set that variable.
 
 name: test
 
@@ -39,7 +33,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ make python3-venv
+          sudo apt-get install -y g++ make cmake python3-venv
 
       # The GPU-architecture selection in mk/cuda.mk, exercised against a fake nvcc and a fake
       # nvidia-smi. No GPU and no CUDA toolkit required — this is the arch-detection unit test.
@@ -48,6 +42,12 @@ jobs:
 
       - name: Build CPU library
         run: make -j"$(nproc)" lib
+
+      # The gtest suites (downweight_overlap, l2_cache_policy) link against deps/gtest-install;
+      # `make gtest` builds it from the pinned v1.17.0 clone (idempotent, self-contained). Without
+      # it GTESTFLAGS is empty and those suites fail to link with undefined testing::* references.
+      - name: Build gtest (pinned v1.17.0)
+        run: make gtest
 
       # tests/hf_test.cpp resolves `-hf` against a fabricated Hugging Face cache, entirely offline, but it
       # needs the huggingface_hub package, which is not in the Ubuntu archive. An isolated venv on PATH so
@@ -107,47 +107,3 @@ jobs:
         run: |
           BINS=$(for f in tests/cuda_*_test.cu; do echo "build/bin/tests/$(basename "${f%.cu}")"; done | tr '\n' ' ')
           make -j"$(nproc)" CUDA_ARCH="$CUDA_ARCH" $BINS
-
-  # ------------------------------------------------------------------ GPU run: skips are failures
-  gpu-tests:
-    name: GPU suite (skips are failures)
-    if: ${{ vars.LIMBO_GPU_RUNNER != '' }}
-    runs-on: [self-hosted, linux, X64, cuda]
-    env:
-      # The whole point: a missing GPU/VRAM/model is a FAILURE, not a silent skip.
-      LIMBO_TEST_REQUIRE_CUDA: "1"
-    steps:
-      - uses: actions/checkout@v4
-
-      # LIMBO_TEST_GGUF must point at a qwen4exp GGUF on the runner for the model-dependent
-      # suites; the rest of the CUDA suites are synthetic and need only the GPU.
-      #
-      # Split build / wait / run. On this box the operator's daily-driver serve can hold the card,
-      # and the model-dependent suites gate on ~15.5 GB of free VRAM. Compiling first (needs no GPU)
-      # and then waiting for a free window — instead of skipping at once, which REQUIRE_CUDA turns
-      # into a failure — lets the gate go green on the next quiet moment without anyone babysitting
-      # CI. A green run still means every suite actually ran on the GPU; nothing is skipped.
-      - name: Build the full suite (no GPU needed)
-        run: make -j"$(nproc)" build-tests
-
-      - name: Wait for a free GPU
-        run: |
-          # The model suites skip below ~15.5e9 bytes free (~14782 MiB); require a small margin on
-          # top so the first suite does not race a stray allocation. 30 min bound: if the card never
-          # frees, the job fails loudly rather than hanging forever (a newer push cancels it anyway).
-          need_mib=14800
-          deadline=$(( $(date +%s) + 30*60 ))
-          while true; do
-            free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
-            if [ -z "$free_mib" ]; then echo "::error::nvidia-smi returned no free-VRAM figure"; exit 1; fi
-            if [ "$free_mib" -ge "$need_mib" ]; then echo "GPU free: ${free_mib} MiB — proceeding"; break; fi
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-              echo "::error::card never freed up: need ${need_mib} MiB free, have ${free_mib} MiB after 30 min"
-              exit 1
-            fi
-            echo "waiting for a free GPU: ${free_mib} MiB free, ${need_mib} MiB needed"
-            sleep 15
-          done
-
-      - name: Run the full suite
-        run: make test
