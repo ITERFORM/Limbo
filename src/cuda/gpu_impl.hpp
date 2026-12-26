@@ -481,6 +481,9 @@ struct Gpu::Impl {
               *gated = nullptr, *rlog = nullptr, *wts = nullptr, *h = nullptr, *dn = nullptr, *gs = nullptr, *us = nullptr,
               *hs = nullptr, *shared = nullptr, *sg = nullptr, *xs = nullptr, *xsum = nullptr;
         float *aml = nullptr, *kwin = nullptr, *vwin = nullptr;   // a Q8 pool's dense rows: f16 windows of it and the running (max, sum)
+        int8_t *hstage_kq = nullptr, *hstage_vq = nullptr;        // persistent host-tier Q8 staging (avoids per-chunk cudaMalloc/Free/Sync)
+        uint16_t *hstage_ks = nullptr, *hstage_vs = nullptr;
+        int hstage_cap = 0;
         int32_t *posv = nullptr, *tok = nullptr, *ids = nullptr, *rope3 = nullptr;  // rope3: [kQ4ePfMax][3] M-RoPE positions
         int8_t* xq = nullptr;
         const uint8_t** eptr_d[2] = {nullptr, nullptr};  // expert -> blob, device

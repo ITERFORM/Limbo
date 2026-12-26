@@ -785,39 +785,32 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     // Per-layer bulk H2D staging for spilled host-tier Q8 KV pages during prefill:
     // eliminates repeated PCIe reads across micro-batches / queries inside qsa::attention_rows.
     struct HostKvStage {
+        Q4ePf& qpf;
         int8_t* kq = nullptr;
         int8_t* vq = nullptr;
         uint16_t* ks = nullptr;
         uint16_t* vs = nullptr;
-        int cap_pages = 0;
-        bool ensure(int need, uint64_t pk, uint64_t pv, uint64_t pks, uint64_t pvs) {
-            if (need <= cap_pages && kq) return true;
-            release();
-            const int alloc_p = std::max(need, 64);
-            if (cudaMalloc(&kq, pk * uint64_t(alloc_p)) != cudaSuccess ||
-                cudaMalloc(&vq, pv * uint64_t(alloc_p)) != cudaSuccess ||
-                cudaMalloc(&ks, pks * uint64_t(alloc_p)) != cudaSuccess ||
-                cudaMalloc(&vs, pvs * uint64_t(alloc_p)) != cudaSuccess) {
-                (void)cudaGetLastError();
-                release();
-                return false;
+        bool ensure(Gpu::Impl& I, int need, uint64_t pk, uint64_t pv, uint64_t pks, uint64_t pvs) {
+            if (need > qpf.hstage_cap || !qpf.hstage_kq) {
+                const int alloc_p = std::max(need, 64);
+                int8_t* nkq = I.dalloc<int8_t>(pk * uint64_t(alloc_p));
+                int8_t* nvq = I.dalloc<int8_t>(pv * uint64_t(alloc_p));
+                uint16_t* nks = I.dalloc<uint16_t>(pks * uint64_t(alloc_p));
+                uint16_t* nvs = I.dalloc<uint16_t>(pvs * uint64_t(alloc_p));
+                if (!nkq || !nvq || !nks || !nvs) return false;
+                qpf.hstage_kq = nkq;
+                qpf.hstage_vq = nvq;
+                qpf.hstage_ks = nks;
+                qpf.hstage_vs = nvs;
+                qpf.hstage_cap = alloc_p;
             }
-            cap_pages = alloc_p;
+            kq = qpf.hstage_kq;
+            vq = qpf.hstage_vq;
+            ks = qpf.hstage_ks;
+            vs = qpf.hstage_vs;
             return true;
         }
-        void release() {
-            if (kq) cudaFree(kq);
-            if (vq) cudaFree(vq);
-            if (ks) cudaFree(ks);
-            if (vs) cudaFree(vs);
-            kq = vq = nullptr;
-            ks = vs = nullptr;
-            cap_pages = 0;
-        }
-        ~HostKvStage() { if (kq) { (void)cudaStreamSynchronize(st); release(); } }
-        cudaStream_t st = nullptr;
-    } hstage;
-    hstage.st = s;
+    } hstage{qpf};
     const int kMaxStagePages = 160;   // cap ~42 MiB VRAM so we never eat into headroom
     int need_hpages = 0;
     if (I.kv.resident_pages > 0 && I.kv.fmt == KvFormat::Q8 && I.pool) {
@@ -831,7 +824,31 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     }
     const KvPlanes one_pg = kv_planes(KvFormat::Q8, 256, 256, cc.n_head_kv, cc.hd);
     const bool can_stage = (need_hpages > 0 && need_hpages <= kMaxStagePages &&
-                            hstage.ensure(need_hpages, one_pg.k, one_pg.v, one_pg.ks, one_pg.vs));
+                            hstage.ensure(I, need_hpages, one_pg.k, one_pg.v, one_pg.ks, one_pg.vs));
+    cudaEvent_t hs_ev = nullptr, hs_done = nullptr;
+    if (can_stage) {
+        (void)cudaEventCreateWithFlags(&hs_ev, cudaEventDisableTiming);
+        (void)cudaEventCreateWithFlags(&hs_done, cudaEventDisableTiming);
+    }
+    struct HsEvGuard {
+        cudaEvent_t a, b;
+        ~HsEvGuard() { if (a) cudaEventDestroy(a); if (b) cudaEventDestroy(b); }
+    } hs_guard{hs_ev, hs_done};
+    bool hs_inflight = false;
+    auto stage_hkv = [&](int fl) -> bool {
+        if (!can_stage || fl < 0 || fl >= nl || !L[size_t(fl)].full || !I.kv.hkq[size_t(fl)]) return false;
+        const size_t Ls = size_t(fl);
+        const uint64_t np = uint64_t(need_hpages);
+        if (cudaMemcpyAsync(hstage.kq, I.kv.hkq[Ls], one_pg.k * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+            cudaMemcpyAsync(hstage.vq, I.kv.hvq[Ls], one_pg.v * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+            cudaMemcpyAsync(hstage.ks, I.kv.hks[Ls], one_pg.ks * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+            cudaMemcpyAsync(hstage.vs, I.kv.hvs[Ls], one_pg.vs * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+            cudaEventRecord(hs_ev, qq.cstream) != cudaSuccess)
+            return false;
+        hs_inflight = true;
+        return true;
+    };
+    if (can_stage && nl > 0 && L[0].full) stage_hkv(0);
     for (int l = 0; l < nl; ++l) {
         Layer& y = L[size_t(l)];
         const int b = l & 1;
@@ -854,13 +871,9 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l)), s);
         bool layer_staged = false;
         if (can_stage && y.full && I.kv.hkq[size_t(l)]) {
-            const size_t Ls = size_t(l);
-            const uint64_t np = uint64_t(need_hpages);
-            layer_staged =
-                cudaMemcpyAsync(hstage.kq, I.kv.hkq[Ls], one_pg.k * np, cudaMemcpyDefault, s) == cudaSuccess &&
-                cudaMemcpyAsync(hstage.vq, I.kv.hvq[Ls], one_pg.v * np, cudaMemcpyDefault, s) == cudaSuccess &&
-                cudaMemcpyAsync(hstage.ks, I.kv.hks[Ls], one_pg.ks * np, cudaMemcpyDefault, s) == cudaSuccess &&
-                cudaMemcpyAsync(hstage.vs, I.kv.hvs[Ls], one_pg.vs * np, cudaMemcpyDefault, s) == cudaSuccess;
+            if (!hs_inflight) stage_hkv(l);
+            if (hs_inflight && cudaStreamWaitEvent(s, hs_ev, 0) == cudaSuccess) layer_staged = true;
+            hs_inflight = false;
         }
         for (int mb = 0, b0 = 0; b0 < n; ++mb, b0 += kQ4eMb) {
             const int T = std::min(kQ4eMb, n - b0);
@@ -1004,10 +1017,15 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
         }
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l) + 1), s);
         if (cudaEventRecord(qpf.done[b], s) != cudaSuccess) return false;
+        if (layer_staged) (void)cudaEventRecord(hs_done, s);
         if (l + 1 < nl) {
             if (plog) {   // the copy's own time: the wait for the buffer's last reader first
                 cudaStreamWaitEvent(qq.cstream, qpf.done[b ^ 1], 0);
                 cudaEventRecord(ev_at(kSt + 2 * size_t(l + 1)), qq.cstream);
+            }
+            if (can_stage && L[size_t(l + 1)].full && I.kv.hkq[size_t(l + 1)]) {
+                (void)cudaStreamWaitEvent(qq.cstream, hs_done, 0);
+                stage_hkv(l + 1);
             }
             if (!q4e_stage_layer(l + 1, b ^ 1)) return false;
             if (plog) cudaEventRecord(ev_at(kSt + 2 * size_t(l + 1) + 1), qq.cstream);
