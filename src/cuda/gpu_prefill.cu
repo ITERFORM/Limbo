@@ -387,6 +387,186 @@ bool Gpu::Impl::run_chunk(const int32_t* toks, int T, int pos0, int df_r0) {
     return ok && cudaGetLastError() == cudaSuccess;
 }
 
+bool Gpu::Impl::run_chunk_runs(const batch::PrefillBatchPlan& plan) {
+    if (!plan.valid()) return false;
+    cudaStream_t s = stream;
+    const int T = plan.total_tokens();
+    const int n_runs = plan.n_runs();
+    const int E = c.n_embd, nt = pf_planes;
+    const bool q8 = kv.fmt != KvFormat::F16, q4 = kv.fmt == KvFormat::Q4;
+    const int vn = c.n_v_head * c.gdn_head, qw = c.n_head * c.hd, kvw = c.n_head_kv * c.hd;
+    const int pairs = T * c.n_used;
+    const float epsf = static_cast<float>(c.eps);
+    const float gdn_scale = static_cast<float>(1.0 / std::sqrt(double(c.gdn_head)));
+    const float gdn_eps = static_cast<float>(c.eps / c.gdn_head);
+    const float attn_scale = static_cast<float>(1.0 / std::sqrt(double(c.hd)));
+    Prefill& P = pf;
+    bool ok = true;
+
+    std::vector<int32_t> packed_tok(static_cast<size_t>(T));
+    plan.pack_tokens(packed_tok.data());
+    if (cudaMemcpyAsync(P.tok, packed_tok.data(), size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    ok &= embed_rows(embd.type, embd.p, P.tok, T, P.x, E, s);
+    for (int k = 0; k < n_runs; ++k) {
+        const batch::PrefillRun& r = plan.run(k);
+        const int r0 = plan.row_offset(k);
+        ops::rope_table(P.rope + size_t(r0) * size_t(c.rope_dim), r.pos0, r.n, c.rope_base, c.rope_dim, s);
+    }
+
+    struct Ev {
+        cudaEvent_t e[5] = {};
+        Ev() {
+            for (cudaEvent_t& x : e) cudaEventCreateWithFlags(&x, cudaEventDisableTiming);
+        }
+        ~Ev() {
+            for (cudaEvent_t x : e) cudaEventDestroy(x);
+        }
+    } ev;
+    enum { kFork, kAb, kZ, kFork2, kShared };
+    const bool par = pf_overlap && !pf_prof;
+    cudaStream_t s2 = par ? stream2 : s;
+    auto fork = [&](int which) {
+        if (!par) return;
+        cudaEventRecord(ev.e[which], s);
+        cudaStreamWaitEvent(s2, ev.e[which], 0);
+    };
+    auto mm = [&](const W& w, float* out, int n_out, int n_in, bool acc) {
+        return gemm(w.type, w.p, P.xq, P.xs, nt, T, out, n_out, n_in, acc, s, P.xsum);
+    };
+    auto sums = [&](std::initializer_list<const W*> ws, const float* src, int K) {
+        bool need = false;
+        for (const W* w : ws) need = need || (w->p && gemm_needs_sums(w->type));
+        return !need || act_quant_sums(src, T, K, nt, P.xq, P.xs, P.xsum, s);
+    };
+
+    const bool df_cap = df && T <= df_stage_rows;
+    for (int l = 0; l < c.n_layer_main; ++l) {
+        const Layer& y = L[size_t(l)];
+        if (df_cap) df->capture(l, P.x, T, 1, s);
+        ok &= rmsnorm_quant(P.x, y.attn_norm, P.xn, T, E, epsf, nt, P.xq, P.xs, s);
+        ok &= y.full ? sums({&y.q, &y.k, &y.v}, P.xn, E) : sums({&y.gate, &y.qkv}, P.xn, E);
+        if (y.full) {
+            ok &= mm(y.q, P.qfull, 2 * qw, E, false);
+            ok &= mm(y.k, P.kbuf, kvw, E, false);
+            ok &= mm(y.v, P.vbuf, kvw, E, false);
+            for (int k = 0; k < n_runs; ++k) {
+                const batch::PrefillRun& r = plan.run(k);
+                const int r0 = plan.row_offset(k);
+                if (!select(r.slot)) return false;
+                const int* pt = this->pt();
+                float* qfull_k = P.qfull + size_t(r0) * 2 * qw;
+                float* kbuf_k = P.kbuf + size_t(r0) * kvw;
+                float* vbuf_k = P.vbuf + size_t(r0) * kvw;
+                float* qbuf_k = P.qbuf + size_t(r0) * qw;
+                float* attn_k = P.attn + size_t(r0) * qw;
+                const float* rope_k = P.rope + size_t(r0) * size_t(c.rope_dim);
+                if (q8)
+                    (q4 ? ops::attn_prep_rows_q4 : ops::attn_prep_rows_q8)(qfull_k, kbuf_k, vbuf_k, y.qn, y.kn, qbuf_k, kv.kq[size_t(l)],
+                                                                          kv.ks[size_t(l)], kv.vq[size_t(l)], kv.vs[size_t(l)], rope_k,
+                                                                          r.pos0, r.n, c.eps, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
+                else
+                    ops::attn_prep_rows(qfull_k, kbuf_k, vbuf_k, y.qn, y.kn, qbuf_k, kc[size_t(l)], vc[size_t(l)], rope_k, r.pos0, r.n, 0,
+                                        c.eps, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
+                if (!q8) {
+                    ops::attention_rows(qbuf_k, kc[size_t(l)], vc[size_t(l)], qfull_k, attn_k, r.pos0, r.n, n_ctx, 0, c.n_head,
+                                        c.n_head_kv, c.hd, attn_scale, s, nt >= 2, pt);
+                } else {
+                    const int total = r.pos0 + r.n;
+                    for (int k0 = 0; k0 < total; k0 += kPfWin) {
+                        const int rows = std::min(kPfWin, (total - k0 + 63) / 64 * 64);
+                        (q4 ? ops::kv_expand_window_q4 : ops::kv_expand_window)(kv.kq[size_t(l)], kv.ks[size_t(l)], kv.vq[size_t(l)],
+                                                                                 kv.vs[size_t(l)], reinterpret_cast<__half*>(P.kwin),
+                                                                                 reinterpret_cast<__half*>(P.vwin), k0, rows, total,
+                                                                                 c.n_head_kv, kPfWin, s, pt);
+                        const int flags = (k0 == 0 ? 1 : 0) | (k0 + kPfWin >= total ? 2 : 0);
+                        ops::attention_rows_window(qbuf_k, reinterpret_cast<const __half*>(P.kwin), reinterpret_cast<const __half*>(P.vwin),
+                                                   qfull_k, attn_k, r.pos0, r.n, k0, rows, kPfWin, c.n_head, c.n_head_kv, c.hd, attn_scale,
+                                                   flags, P.aml, s, nt >= 2);
+                    }
+                }
+            }
+            ok &= act_quant(P.attn, T, qw, nt, P.xq, P.xs, s);
+            ok &= sums({&y.o}, P.attn, qw);
+            ok &= mm(y.o, P.x, E, qw, true);
+        } else {
+            fork(kFork);
+            ok &= gemm_f32(reinterpret_cast<const float*>(y.alpha.p), P.xn, P.alpha, T, c.dt_rank, E, s2);
+            ok &= gemm_f32(reinterpret_cast<const float*>(y.beta.p), P.xn, P.beta, T, c.dt_rank, E, s2);
+            if (par) cudaEventRecord(ev.e[kAb], s2);
+            ok &= gemm(y.gate.type, y.gate.p, P.xq, P.xs, nt, T, P.z, vn, E, false, s2, P.xsum);
+            if (par) cudaEventRecord(ev.e[kZ], s2);
+            ok &= mm(y.qkv, P.qkv, c.qkv_w, E, false);
+            for (int k = 0; k < n_runs; ++k) {
+                const batch::PrefillRun& r = plan.run(k);
+                const int r0 = plan.row_offset(k);
+                if (!select(r.slot)) return false;
+                ops::conv_silu_rows(P.qkv + size_t(r0) * size_t(c.qkv_w), hist[size_t(l)], y.conv,
+                                    P.conv + size_t(r0) * size_t(c.qkv_w), c.qkv_w, r.n, s);
+            }
+            ops::head_norm_rows(P.conv, c.qkv_w, P.qk, 2 * c.n_k_head * c.gdn_head, T, 2 * c.n_k_head, c.gdn_head, gdn_eps, gdn_scale, s);
+            if (par) cudaStreamWaitEvent(s, ev.e[kAb], 0);
+            ops::gdn_coef_rows(P.alpha, P.beta, c.dt_rank, y.dtb, y.ssm_a, T, c.dt_rank, s);
+            const int qkn_w = 2 * c.n_k_head * c.gdn_head;
+            for (int k = 0; k < n_runs; ++k) {
+                const batch::PrefillRun& r = plan.run(k);
+                const int r0 = plan.row_offset(k);
+                if (!select(r.slot)) return false;
+                ops::gdn_scan_rows(S[size_t(l)], P.qk + size_t(r0) * size_t(qkn_w), qkn_w,
+                                   P.conv + size_t(r0) * size_t(c.qkv_w) + qkn_w, c.qkv_w,
+                                   P.alpha + size_t(r0) * size_t(c.dt_rank), P.beta + size_t(r0) * size_t(c.dt_rank), c.dt_rank,
+                                   P.o + size_t(r0) * size_t(vn), vn, r.n, c.n_v_head, c.n_k_head, c.gdn_head, c.dt_rank, gdn_scale, s);
+            }
+            if (par) cudaStreamWaitEvent(s, ev.e[kZ], 0);
+            ops::gdn_gate_rows(P.o, P.z, y.ssm_norm, P.gated, T * c.n_v_head, c.gdn_head, c.eps, s);
+            ok &= act_quant(P.gated, T, vn, nt, P.xq, P.xs, s);
+            ok &= sums({&y.out}, P.gated, vn);
+            ok &= mm(y.out, P.x, E, vn, true);
+        }
+
+        ok &= rmsnorm_quant(P.x, y.post_norm, P.post, T, E, epsf, nt, P.xq, P.xs, s);
+        if (c.n_ff > 0) {
+            ok &= sums({&y.fgate, &y.fup}, P.post, E);
+            ok &= mm(y.fgate, P.gs, c.n_ff, E, false);
+            ok &= mm(y.fup, P.us, c.n_ff, E, false);
+            ops::swiglu(P.gs, P.us, P.hs, T * c.n_ff, s);
+            ok &= act_quant(P.hs, T, c.n_ff, nt, P.xq, P.xs, s);
+            ok &= sums({&y.fdown}, P.hs, c.n_ff);
+            ok &= mm(y.fdown, P.x, E, c.n_ff, true);
+            continue;
+        }
+        ok &= sums({&y.sgate, &y.sup, &y.ge, &y.ue}, P.post, E);
+        fork(kFork2);
+        ok &= gemm(y.sgate.type, y.sgate.p, P.xq, P.xs, nt, T, P.gs, c.n_ff_shexp, E, false, s2, P.xsum);
+        ok &= gemm(y.sup.type, y.sup.p, P.xq, P.xs, nt, T, P.us, c.n_ff_shexp, E, false, s2, P.xsum);
+        ops::swiglu(P.gs, P.us, P.hs, T * c.n_ff_shexp, s2);
+        ops::shexp_gate_rows(y.shgate, P.post, P.sg, E, T, s2);
+        if (par) cudaEventRecord(ev.e[kShared], s2);
+        ok &= gemm_f32(reinterpret_cast<const float*>(y.router.p), P.post, P.rlog, T, c.n_expert, E, s);
+        ops::router_topk_rows(P.rlog, c.n_expert, c.n_used, T, P.ids, P.wts, s);
+        ok &= moe_build(P.ids, T, c.n_expert, c.n_used, P.L, s);
+        ok &= moe_gate_up(y.ge.type, y.ge.p, y.ue.p, y.ge_bytes, P.xq, P.xs, nt, T, pairs, P.L, c.n_expert, P.h,
+                          c.n_ff_exp, E, s, P.xsum, reinterpret_cast<const float*>(y.gsc.p),
+                          reinterpret_cast<const float*>(y.usc.p));
+        if (par) cudaStreamWaitEvent(s, ev.e[kShared], 0);
+        ok &= gemm_needs_sums(y.de.type) ? act_quant_sums(P.h, pairs, c.n_ff_exp, nt, P.xq, P.xs, P.xsum, s)
+                                         : act_quant(P.h, pairs, c.n_ff_exp, nt, P.xq, P.xs, s);
+        ok &= moe_down(y.de.type, y.de.p, y.de_bytes, P.xq, P.xs, nt, pairs, P.L, c.n_expert, P.dn, E, c.n_ff_exp, s,
+                       P.xsum, reinterpret_cast<const float*>(y.dsc.p));
+        ok &= act_quant(P.hs, T, c.n_ff_shexp, nt, P.xq, P.xs, s);
+        ok &= sums({&y.sdown}, P.hs, c.n_ff_shexp);
+        ok &= mm(y.sdown, P.shared, E, c.n_ff_shexp, false);
+        ops::moe_combine_rows(P.x, P.dn, P.L.pos_of, P.wts, P.shared, P.sg, E, c.n_used, T, s);
+    }
+    if (df_cap) {
+        for (int k = 0; k < n_runs; ++k) {
+            const batch::PrefillRun& r = plan.run(k);
+            if (!select(r.slot)) return false;
+            df_ingest(1, plan.row_offset(k), r.n, r.pos0);
+        }
+    }
+    return ok && cudaGetLastError() == cudaSuccess;
+}
+
 void Gpu::set_prefill_streams(bool on) { p_->pf_overlap = on; }
 
 bool Gpu::set_prefill(int planes, int chunk) {
@@ -480,6 +660,34 @@ bool Gpu::prefill(const int32_t* tokens, int n, int pos0, bool head_on_last) {
         }
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool Gpu::prefill_runs_ok() const {
+    const Impl& I = *p_;
+    return !I.q4e && I.pf_planes > 0 && I.pf_able && I.kv.fmt != KvFormat::Limbus;
+}
+
+bool Gpu::prefill_runs(const batch::PrefillRun* runs, int n_runs) {
+    Impl& I = *p_;
+    if (!runs || n_runs < 1) return false;
+    if (n_runs == 1) {
+        return I.select(runs[0].slot) && prefill(runs[0].tokens, runs[0].n, runs[0].pos0, false);
+    }
+    const batch::PrefillBatchPlan plan = batch::PrefillBatchPlan::build(runs, n_runs, I.pf_chunk, I.n_ctx);
+    const bool packed = plan.valid() && prefill_runs_ok() && plan.total_tokens() >= 8 &&
+                        (!I.df || plan.total_tokens() <= I.df_stage_rows) && I.ensure_prefill(I.pf_chunk);
+    if (packed) {
+        for (int k = 0; k < plan.n_runs(); ++k) {
+            const batch::PrefillRun& r = plan.run(k);
+            if (!I.select(r.slot) || !I.pages_for(r.pos0, r.pos0 + r.n)) return false;
+        }
+        return I.run_chunk_runs(plan);
+    }
+    // Clean fallback (e.g., q4e, Limbus, or total > pf_chunk): run each slot sequentially.
+    for (int k = 0; k < n_runs; ++k) {
+        if (!I.select(runs[k].slot) || !prefill(runs[k].tokens, runs[k].n, runs[k].pos0, false)) return false;
+    }
+    return true;
 }
 
 // ---- image input (docs/vision.md) ----------------------------------------------------------------------------------

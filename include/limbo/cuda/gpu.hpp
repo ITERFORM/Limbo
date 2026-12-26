@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "limbo/batch_plan.hpp"
 #include "limbo/cuda/kv.hpp"
 #include "limbo/model.hpp"
 #include "limbo/cuda/tree_spec.hpp"
@@ -231,6 +232,11 @@ public:
     // head_on_last the final norm and the LM head run on the last token only and its logits are left on the
     // device. Returns false if a launch failed or the positions do not fit n_ctx(); not synchronised.
     bool prefill(const int32_t* tokens, int n, int pos0, bool head_on_last);
+    // Packed multi-slot prefill: executes up to PrefillBatchPlan::kMaxRuns distinct slots in one
+    // shared-weight GEMM + grouped MoE pass, slicing attention and GDN conv/scan per run.
+    // Returns true iff every run succeeded; leaves the live slot unspecified among the runs'.
+    bool prefill_runs_ok() const;
+    bool prefill_runs(const batch::PrefillRun* runs, int n_runs);
 
     // How prefill() computes. planes = 0: token by token on the fp32 GEMV path (the reference arithmetic, ~100
     // tok/s). planes = 1..3: batched, `chunk` tokens per pass, weight products on the int8 tensor cores with the
@@ -352,6 +358,8 @@ public:
     bool commit_runs(const int* keep);
     bool batch_argmax(int32_t* out, int n);
     bool batch_logits(int row, float* out);  // n_vocab() floats
+    // Coalesced D2H copy of n_rows consecutive logit rows [row0, row0 + n_rows) in one stream sync.
+    bool batch_logits_range(int row0, int n_rows, float* out);
 
     bool select_slot(int slot);  // false when it does not exist
     int slot() const;

@@ -548,14 +548,19 @@ bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
             ok &= gemv_many(y.router.type, y.router.p, rw.post, E, rw.rlog, c.n_expert, c.n_expert, E, T, false, s);
         ok &= dec::topk(rw.rlog, c.n_expert, c.n_used, T, rw.ids, rw.wts, s);
         const int pairs = T * c.n_used;
-        if (!gemv_experts_gate_up(y.ge.type, y.ge.p, y.ue.p, y.ge_bytes, rw.ids, pairs, rw.post, rw.hbuf, c.n_ff_exp, E, s, c.n_used, E)) {
+        const int32_t* exp_order = (T >= 2 && pairs <= DeviceExpertGrouper::kMaxPairs && rw.exp_grouper.build_order(rw.ids, pairs, s))
+                                       ? rw.exp_grouper.order()
+                                       : nullptr;
+        if (!gemv_experts_gate_up(y.ge.type, y.ge.p, y.ue.p, y.ge_bytes, rw.ids, pairs, rw.post, rw.hbuf, c.n_ff_exp, E, s, c.n_used, E,
+                                  nullptr, nullptr, nullptr, exp_order)) {
             for (int t = 0; t < T; ++t) {  // a layer whose experts have no fast kernel: the generic pair per row
                 ok &= gemv_experts_dual(y.ge.type, y.ge.p, y.ue.p, y.ge_bytes, rw.ids + t * c.n_used, c.n_used, rw.post + size_t(t) * E,
                                         I.gbuf, I.ubuf, c.n_ff_exp, E, s);
                 ops::swiglu(I.gbuf, I.ubuf, rw.hbuf + size_t(t) * c.n_used * c.n_ff_exp, c.n_used * c.n_ff_exp, s);
             }
         }
-        if (!gemv_experts_down_fast(y.de.type, y.de.p, y.de_bytes, rw.ids, pairs, rw.hbuf, rw.dn, E, c.n_ff_exp, s)) {
+        if (!gemv_experts_down_fast(y.de.type, y.de.p, y.de_bytes, rw.ids, pairs, rw.hbuf, rw.dn, E, c.n_ff_exp, s,
+                                    nullptr, nullptr, exp_order)) {
             for (int t = 0; t < T; ++t)
                 ok &= gemv_experts(y.de.type, y.de.p, y.de_bytes, rw.ids + t * c.n_used, c.n_used,
                                    rw.hbuf + size_t(t) * c.n_used * c.n_ff_exp, c.n_ff_exp, rw.dn + size_t(t) * c.n_used * E, E,
@@ -665,10 +670,12 @@ bool Gpu::Impl::step_rows_runs(const int* seq, const int32_t* tokens, const int*
 // Where each run's states are, for every delta-net layer. keep == nullptr: the pass (a run of one row writes back);
 // else the replay of each longer run's first keep[k] rows, and *n_runs of the table are those.
 bool Gpu::Impl::rows_run_table(const int* keep) {
-    std::vector<ops::RunState> t;
     int n_gdn = 0, at = 0;
     for (int l = 0; l < c.n_layer_main; ++l) n_gdn += L[size_t(l)].full ? 0 : 1;
-    t.resize(size_t(std::max(1, n_gdn)) * size_t(row_cap));
+    const size_t count = size_t(std::max(1, n_gdn)) * size_t(row_cap);
+    ops::RunState* t = rw.run_table.acquire(count);
+    if (!t) return false;
+    std::fill_n(t, count, ops::RunState{});
     for (int k = 0; k < rw.n_runs; ++k) {
         const Rows::Run& u = rw.runs[k];
         if (keep && u.n == 1) continue;
@@ -681,7 +688,7 @@ bool Gpu::Impl::rows_run_table(const int* keep) {
         }
         ++at;
     }
-    return cudaMemcpyAsync(rw.d_runs, t.data(), t.size() * sizeof(ops::RunState), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    return rw.run_table.upload_async(rw.d_runs, count, stream);
 }
 
 // The first keep[k] rows of every run are what its slot read: a longer run's state is replayed from the saved scan inputs.

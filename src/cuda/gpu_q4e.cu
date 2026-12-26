@@ -2705,7 +2705,10 @@ void Gpu::Impl::q4e_group_runs(int r0, int n, int* k0, int* nk) const {
 // as it runs); else the commit's: only the longer runs with rows to keep, packed.
 bool Gpu::Impl::q4e_run_table(const int* keep) {
     const int nl = c.n_layer_main;
-    std::vector<ops::RunState> t(size_t(nl) * kQ4eBatch);
+    const size_t count = size_t(nl) * kQ4eBatch;
+    ops::RunState* t = qrw.run_table.acquire(count);
+    if (!t) return false;
+    std::fill_n(t, count, ops::RunState{});
     int at = 0;
     for (int k = 0; k < qrw.n_runs; ++k) {
         const Q4eRows::Run& u = qrw.runs[k];
@@ -2717,7 +2720,7 @@ bool Gpu::Impl::q4e_run_table(const int* keep) {
                                                           keep ? keep[k] : u.n, keep ? 1 : int(u.n == 1), 0};
         ++at;
     }
-    return cudaMemcpyAsync(qrw.d_runs, t.data(), t.size() * sizeof(ops::RunState), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    return qrw.run_table.upload_async(qrw.d_runs, count, stream);
 }
 
 // The kept prefix of every run that was a window: its slot's histories and recurrence advance by those rows, from the inputs the
@@ -2836,11 +2839,15 @@ bool Gpu::batch_argmax(int32_t* out, int n) {
 }
 
 bool Gpu::batch_logits(int row, float* out) {
+    return batch_logits_range(row, 1, out);
+}
+
+bool Gpu::batch_logits_range(int row0, int n_rows, float* out) {
     Impl& I = *p_;
     const float* all = I.q4e ? (I.qrw.ready ? I.qrw.logits : nullptr) : (I.rw.ready ? I.rw.logits : nullptr);
-    if (!all || !out || row < 0 || row >= batch_max()) return false;
-    if (cudaMemcpyAsync(out, all + size_t(row) * size_t(I.c.n_vocab), size_t(I.c.n_vocab) * sizeof(float), cudaMemcpyDeviceToHost,
-                        I.stream) != cudaSuccess)
+    if (!all || !out || row0 < 0 || n_rows < 1 || row0 + n_rows > batch_max()) return false;
+    const size_t bytes = size_t(n_rows) * size_t(I.c.n_vocab) * sizeof(float);
+    if (cudaMemcpyAsync(out, all + size_t(row0) * size_t(I.c.n_vocab), bytes, cudaMemcpyDeviceToHost, I.stream) != cudaSuccess)
         return false;
     return cudaStreamSynchronize(I.stream) == cudaSuccess;
 }

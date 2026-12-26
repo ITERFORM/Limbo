@@ -132,6 +132,8 @@ public:
     const float* forward(int32_t token, int pos, bool want_logits) override;
     int32_t forward_greedy(int32_t token, int pos) override;
     void prefill(const int32_t* tokens, int n, int pos0) override;
+    bool prefill_runs_ok() const override { return gpu_->prefill_runs_ok(); }
+    void prefill_runs(const batch::PrefillRun* runs, int n_runs) override;
     int prefill_chunk() const override { return gpu_->prefill_chunk(); }
     void sync() override { gpu_->sync(); }
     std::string describe() const override;

@@ -341,6 +341,13 @@ void Backend::prefill(const int32_t* tokens, int n, int pos0) {
     for (int i = 0; i < n; ++i) forward(tokens[i], pos0 + i, false);
 }
 
+void Backend::prefill_runs(const batch::PrefillRun* runs, int n_runs) {
+    for (int k = 0; k < n_runs; ++k) {
+        if (!select_slot(runs[k].slot)) throw std::runtime_error("prefill_runs: cannot select slot");
+        prefill(runs[k].tokens, runs[k].n, runs[k].pos0);
+    }
+}
+
 int Backend::decode_spec(int32_t fed, int pos, int, const SpecPick& pick, int32_t* out) {
     if (pick.greedy) {
         out[0] = forward_greedy(fed, pos);
@@ -574,9 +581,10 @@ struct Job {
     uint64_t blocked_at = ~0ull;       // freed_ when the pool had no room (retried once something is given back)
     bool wants_opening = false;        // queued only until a running request has read the opening they share
     // the scheduler
-    enum class Wait : uint8_t { Turn, Cycle, Step } wait = Wait::Turn;  // a piece of the prompt, a speculation cycle, a decode step
+    enum class Wait : uint8_t { Turn, Prefill, Cycle, Step } wait = Wait::Turn;  // a piece of the prompt, packed prefill, speculation cycle, decode step
     bool decoding = false;
     Backend::Row row{};
+    batch::PrefillRun pf_run{};
     bool failed = false;
     std::string error;
     Task task;  // last: destroyed first, its frame refers to the rest
@@ -590,6 +598,16 @@ struct Suspend {  // co_await: the thread goes back to the scheduler
     bool await_ready() const noexcept { return false; }
     void await_suspend(std::coroutine_handle<>) const noexcept { j.wait = why; }
     void await_resume() const noexcept {}
+};
+
+struct PrefillOf {  // co_await: j.pf_run is prefilled, alone or packed with other slots
+    Job& j;
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<>) const noexcept { j.wait = Job::Wait::Prefill; }
+    int await_resume() const {
+        if (j.failed) throw std::runtime_error(j.error);
+        return j.pf_run.n;
+    }
 };
 
 struct StepOf {  // co_await: j.row is decoded, alone or in a batch
@@ -986,6 +1004,10 @@ void Service::take_ckpt(Slot& s, size_t pos, Kind kind) {
     c.stamp = ++stamp_;
     s.ck.push_back(c);
     ++stats_.checkpoints;
+    if (prefix_bridge_ && prefix_bridge_->enabled() && (kind == Kind::Root || kind == Kind::Head) && pos <= s.tape.size()) {
+        const uint64_t h = batch::PrefixStoreBridge::hash_tokens(s.tape.data(), pos);
+        prefix_bridge_->save_prefix(h, pos);
+    }
 }
 
 void Service::select_slot_(int s) {
@@ -1708,15 +1730,31 @@ Service::Admit Service::admit(Job& j) {
     if (std::all_of(slots_.begin(), slots_.end(), [](const Slot& s) { return s.running; })) return Admit::SlotBusy;
     const ChatRequest& cr = j.cr;
     const Prompt& pr = j.pr;
-    // A long opening that a running request is still reading: wait for it, then adopt it instead of reading it twice.
+    // Generalized LCP coalescing: if an in-flight prefilling job is reading a deep shared prefix
+    // (>= kLongRead tokens, not only the first system message), wait and adopt it instead of prefilling twice.
     j.wants_opening = false;
-    if (cr.cache_prompt && n_snaps_ > 0 && j.opening >= kLongRead && be_.pool().positions > 0) {
-        const auto same = [&](const std::vector<int32_t>& t) { return t.size() >= j.opening && std::equal(t.begin(), t.begin() + long(j.opening), pr.tokens.begin()); };
-        const bool coming = std::any_of(jobs_.begin(), jobs_.end(), [&](const std::unique_ptr<Job>& r) {
-            return !r->task.done() && !r->decoding && slots_[size_t(r->slot)].tape.size() < j.opening && same(r->pr.tokens);
-        });
-        j.wants_opening = coming && std::none_of(slots_.begin(), slots_.end(), [&](const Slot& s) { return s.tape.size() >= j.opening && same(s.tape); });
-        if (j.wants_opening) return Admit::SlotBusy;
+    if (cr.cache_prompt && n_snaps_ > 0 && be_.pool().positions > 0 && pr.tokens.size() >= kLongRead) {
+        struct InflightView {
+            bool prefilling;
+            const std::vector<int32_t>* prompt;
+            size_t tape_len;
+        };
+        struct SlotView {
+            const std::vector<int32_t>* tape;
+        };
+        std::vector<InflightView> inflight;
+        inflight.reserve(jobs_.size());
+        for (const std::unique_ptr<Job>& r : jobs_)
+            inflight.push_back({!r->task.done() && !r->decoding, &r->pr.tokens, slots_[size_t(r->slot)].tape.size()});
+        std::vector<SlotView> sviews;
+        sviews.reserve(slots_.size());
+        for (const Slot& s : slots_) sviews.push_back({&s.tape});
+        const batch::LcpCoalescer coalescer(kLongRead);
+        const auto cand = coalescer.find_inflight_lender(pr.tokens, 0, inflight, sviews);
+        if (cand.job_index >= 0) {
+            j.wants_opening = true;
+            return Admit::SlotBusy;
+        }
     }
     const int n_prompt = int(pr.tokens.size());
     const char* how = "only";
@@ -1771,6 +1809,15 @@ Service::Admit Service::admit(Job& j) {
                                         vlog::thou(long(keep)).c_str(), kind_name(ru.ck->kind), vlog::thou(long(ru.lcp)).c_str(), vlog::thou(long(tape_before)).c_str(),
                                         vlog::thou(long(keep)).c_str(), nck - ses.ck.size(), nck - ses.ck.size() == 1 ? "" : "s"));
             }
+        }
+    }
+    if (keep == 0 && cr.cache_prompt && prefix_bridge_ && prefix_bridge_->enabled() && j.opening > 0 && j.opening < pr.tokens.size()) {
+        const uint64_t h = batch::PrefixStoreBridge::hash_tokens(pr.tokens.data(), j.opening);
+        if (prefix_bridge_->has_prefix(h) && prefix_bridge_->load_prefix(h, j.opening)) {
+            keep = j.opening;
+            tape.assign(pr.tokens.begin(), pr.tokens.begin() + long(keep));
+            ++stats_.restores;
+            vline("slot", vlog::fmt("restore  L2/L3 prefix @%s tokens via PrefixStoreBridge", vlog::thou(long(keep)).c_str()));
         }
     }
     if (keep == 0) {
@@ -1961,6 +2008,54 @@ void Service::decode_step(Job* const* jobs, int n) {
     }
 }
 
+void Service::prefill_step(Job* const* jobs, int n) {
+    if (n == 1) {
+        Job& j = *jobs[0];
+        const RidScope rid_scope(rid_, j.rid);
+        try {
+            select_slot_(j.slot);
+            be_.prefill(j.pf_run.tokens, j.pf_run.n, j.pf_run.pos0);
+        } catch (const std::exception& e) {
+            j.failed = true;
+            j.error = e.what();
+        }
+        return;
+    }
+    const int chunk = std::max(1, be_.prefill_chunk());
+    const int min_b = std::max(1, be_.prefill_batch_min());
+    const int share = std::max(min_b, chunk / n);
+    std::vector<batch::PrefillRun> runs;
+    runs.reserve(size_t(n));
+    int used = 0;
+    int m = 0;
+    for (int i = 0; i < n && m < batch::PrefillBatchPlan::kMaxRuns; ++i) {
+        batch::PrefillRun r = jobs[i]->pf_run;
+        const int cap = std::min(r.n, std::min(share, chunk - used));
+        if (cap < 1) break;
+        r.n = cap;
+        jobs[i]->pf_run.n = cap;
+        runs.push_back(r);
+        used += cap;
+        ++m;
+    }
+    bool ok = true;
+    std::string why;
+    try {
+        be_.prefill_runs(runs.data(), m);
+    } catch (const std::exception& e) {
+        ok = false;
+        why = e.what();
+    }
+    cur_ = -1;
+    for (int i = 0; i < m; ++i) {
+        if (!ok) {
+            jobs[i]->failed = true;
+            jobs[i]->error = why;
+        }
+    }
+    for (int i = m; i < n; ++i) jobs[i]->pf_run.n = 0;  // deferred to next tick
+}
+
 void Service::tick() {
     // Admission in arrival order. A request pinned to a taken slot lets the next ones pass; one without pool room does not.
     for (size_t i = 0; i < queue_.size();) {
@@ -2016,7 +2111,20 @@ void Service::tick() {
         const double t_read = now_s();
         resume(j);
         if (long_read && decoding) owed_ += now_s() - t_read;
-        break;
+        if (!be_.prefill_runs_ok()) break;  // packed prefill lets multiple Turn jobs advance to Wait::Prefill together
+    }
+    // Every job queued at Wait::Prefill runs together in one packed multi-slot prefill pass.
+    {
+        std::vector<Job*> pf;
+        for (const std::unique_ptr<Job>& j : jobs_)
+            if (!j->task.done() && j->wait == Job::Wait::Prefill) pf.push_back(j.get());
+        if (!pf.empty()) {
+            const double t_pf = now_s();
+            prefill_step(pf.data(), int(pf.size()));
+            if (decoding) owed_ += now_s() - t_pf;
+            for (Job* j : pf)
+                if (j->pf_run.n > 0 || j->failed) resume(*j);
+        }
     }
     // Every job at a decode step takes it now, as many at once as the backend can.
     std::vector<Job*> at;
@@ -2377,10 +2485,14 @@ Task Service::run(Job& j) {
                 if (n == 0) throw std::runtime_error("the prompt's image rows run to its end: no plain-text row to end a prefill piece at");
             }
             be_.prompt_end(int(last) + 1);
-            if (!pr.rows.empty())
+            if (!pr.rows.empty()) {
                 be_.prefill_rows(pr.tokens.data() + i, &pr.rows[i], int(n), int(i));
-            else
+            } else if (concurrent_ && be_.prefill_runs_ok()) {
+                j.pf_run = batch::PrefillRun{j.slot, pr.tokens.data() + i, int(n), int(i)};
+                n = size_t(co_await PrefillOf{j});
+            } else {
                 be_.prefill(pr.tokens.data() + i, int(n), int(i));
+            }
             tape.insert(tape.end(), pr.tokens.begin() + long(i), pr.tokens.begin() + long(i + n));
             i += n;
             if (yields) be_.sync();  // the check above then sees the device at the tape's end, not a few pieces behind it

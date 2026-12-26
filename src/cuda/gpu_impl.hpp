@@ -13,12 +13,15 @@
 #include <utility>
 #include <vector>
 
+#include "limbo/batch_plan.hpp"
 #include "limbo/cpu_lane.hpp"
 #include "dec_ops.hpp"
+#include "ops.hpp"
 #include "limbo/cuda/dflash.hpp"
 #include "limbo/cuda/gemm.hpp"
 #include "limbo/cuda/gemv.hpp"
 #include "limbo/cuda/gpu.hpp"
+#include "limbo/cuda/run_table.hpp"
 #include "limbo/cuda/tree_spec.hpp"
 #include "limbo/kvpool.hpp"
 #include "limbo/cuda/swa_ring.hpp"
@@ -472,6 +475,7 @@ struct Gpu::Impl {
         int32_t* d_pair = nullptr;
         int32_t* d_am = nullptr;       // device [T]: the rows' greedy tokens, the argmax's staging
         void* d_runs = nullptr;        // device ops::RunState [n_layer_main + 1][kQ4eBatch]: a batch's per-layer state pointers
+        PinnedRunTable<ops::RunState> run_table;  // zero-alloc pinned host ring for d_runs uploads
     } qrw;
     bool step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write_back);
     bool q4e_resident() const;
@@ -749,6 +753,8 @@ struct Gpu::Impl {
         float* attn_scr = nullptr;  // the split flash-decode's partials for kMaxRows rows (the decode step's attn_scr holds one)
         int32_t *ids = nullptr, *d_args = nullptr, *d_am = nullptr, *pin = nullptr;  // d_args = {pos0, tokens...}
         void* d_runs = nullptr;                       // ops::RunState, one row of row_cap runs per delta-net layer
+        PinnedRunTable<ops::RunState> run_table;      // zero-alloc pinned host ring for d_runs uploads
+        DeviceExpertGrouper exp_grouper;              // MoE expert deduplication / L2 grouping for T >= 2
         int32_t *d_bpos = nullptr, *bpin = nullptr;   // a batched step: each run's first position, its pinned ring
         // Tree verification (LSP-05): d_rows_pos[row] is the absolute KV position of row `row`, d_tree is the
         // attention mask (bit j set: row `row` may attend KV position j within the window's extent), tree_pending
@@ -868,6 +874,7 @@ struct Gpu::Impl {
     // The forward pass of T prompt tokens at positions pos0.. on the batched int8 path; the residual stream of
     // the chunk is left in pf.x.
     bool run_chunk(const int32_t* toks, int T, int pos0, int df_r0 = -1);  // df_r0 >= 0: rows df_r0.. go to the drafter's stage 1
+    bool run_chunk_runs(const batch::PrefillBatchPlan& plan);            // packed multi-slot prefill over distinct slots
 
     // ---- state: snapshots, rewind, slots (owner: the tape agent; gpu_state.cu) ----------------------
     // A slot is one conversation: its page table (into the shared K/V pool), its recurrent state and its captured graphs. The live

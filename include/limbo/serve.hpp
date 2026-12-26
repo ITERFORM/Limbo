@@ -50,6 +50,7 @@
 #include <utility>
 #include <vector>
 
+#include "limbo/batch_plan.hpp"
 #include "limbo/chat.hpp"
 #include "limbo/http.hpp"
 #include "limbo/jinja.hpp"
@@ -91,6 +92,10 @@ struct Backend {
     // prefill_chunk() tokens and looks after the client between calls. The default is forward(.., false)
     // per token; a backend with a batched prompt pass raises prefill_chunk() and overrides it.
     virtual void prefill(const int32_t* tokens, int n, int pos0);
+    // Packed multi-slot prefill: runs[0..n_runs) for distinct slots in one shared-weight pass.
+    // Default runs each slot sequentially via select_slot() + prefill().
+    virtual bool prefill_runs_ok() const { return false; }
+    virtual void prefill_runs(const batch::PrefillRun* runs, int n_runs);
     virtual int prefill_chunk() const { return 1; }
     // Tokens one pass over the weights is worth: a prompt is not cut for a checkpoint into pieces shorter than this (a cut is a pass).
     virtual int cut_min_tokens() const { return 64; }
@@ -381,6 +386,7 @@ public:
     bool build_prompt(const ChatRequest& rq, Prompt* out, std::string* err) const;
 
     const Stats& stats() const { return stats_; }
+    void set_prefix_bridge(batch::PrefixStoreBridge* bridge) { prefix_bridge_ = bridge; }
     size_t tape_size(int slot = 0) const { return size_t(slot) < slots_.size() ? slots_[size_t(slot)].tape.size() : 0; }
     int checkpoints_held(int slot = 0) const { return size_t(slot) < slots_.size() ? int(slots_[size_t(slot)].ck.size()) : 0; }
     int checkpoint_slots() const { return n_snaps_; }  // what the backend gave
@@ -411,6 +417,7 @@ private:
     void tick();                          // serve(): admit, one reading turn, one batched decode step, reap
     void resume(Job& j);
     void decode_step(Job* const* jobs, int n);
+    void prefill_step(Job* const* jobs, int n);
     bool grow(Job& j, int positions);     // the slot's pages cover `positions` (idle slots' caches are given up for them;
                                           //  the -1 reserve slot is broken only as a last resort, before truncating the answer)
     // Drops the least recently used idle slot's cache; false: none holds anything. While any job runs, the LAST idle
@@ -511,6 +518,7 @@ private:
     std::vector<int32_t> eog_;
     Stats stats_;
     uint64_t counter_ = 0;
+    batch::PrefixStoreBridge* prefix_bridge_ = nullptr;
 };
 
 // ---- the server's main, shared by every entry point (CPU `limbo_serve`, GPU `limbo_serve_gpu`) ----

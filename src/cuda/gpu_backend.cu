@@ -632,6 +632,18 @@ bool GpuBackend::batch_pass(Row* rows, int m, float* store) {
         return false;
     }
     if (greedy && !gpu_->batch_argmax(am, total)) return false;
+    // Coalesce all non-greedy row logits into a single D2H transfer + sync instead of one sync per row.
+    bool need_any_logits = false;
+    for (int i = 0; i < m; ++i) {
+        if ((len[i] == 1 && rows[i].want_logits) || (len[i] > 1 && !rows[i].pick->greedy)) {
+            need_any_logits = true;
+            break;
+        }
+    }
+    if (need_any_logits) {
+        rows_logits_.resize(size_t(total) * nv);
+        if (!gpu_->batch_logits_range(0, total, rows_logits_.data())) return false;
+    }
     int kept_guesses = 0, from_drafter = 0;
     for (int i = 0, r0 = 0; i < m; r0 += len[i], ++i) {
         Row& r = rows[i];
@@ -643,24 +655,19 @@ bool GpuBackend::batch_pass(Row* rows, int m, float* store) {
                 if (r.greedy < 0 || size_t(r.greedy) >= nv) return false;
             } else {
                 float* mine = store + size_t(i) * nv;
-                if (!gpu_->batch_logits(r0, mine)) return false;
+                const float* src = rows_logits_.data() + size_t(r0) * nv;
+                std::copy(src, src + nv, mine);
                 r.logits = mine;
             }
             continue;
         }
         const SpecPick& pick = *r.pick;
-        bool copied = true;
         auto choose = [&](int row, int32_t draft, bool* kept) -> int32_t {
             if (pick.greedy) {
                 *kept = am[row] == draft;
                 return am[row];
             }
-            rows_logits_.resize(nv);
-            if (!gpu_->batch_logits(row, rows_logits_.data())) {
-                copied = *kept = false;
-                return 0;
-            }
-            return pick.row(rows_logits_.data(), draft, kept);
+            return pick.row(rows_logits_.data() + size_t(row) * nv, draft, kept);
         };
         const int k = len[i] - 1;
         int got = 0;
@@ -675,7 +682,7 @@ bool GpuBackend::batch_pass(Row* rows, int m, float* store) {
             bool kept = false;
             next = choose(r0 + k, -1, &kept);
         }
-        if (!copied || next < 0 || size_t(next) >= nv) return false;
+        if (next < 0 || size_t(next) >= nv) return false;
         keep[i] = got + 1;
         std::copy(g.tok, g.tok + got, r.next);
         r.next[got] = next;
@@ -726,6 +733,23 @@ void GpuBackend::prefill(const int32_t* tokens, int n, int pos0) {
         std::snprintf(msg, sizeof msg, "GPU prefill of %d tokens at position %d failed (%s)", n, pos0, cudaGetErrorString(cudaGetLastError()));
         throw std::runtime_error(msg);
     }
+}
+
+void GpuBackend::prefill_runs(const batch::PrefillRun* runs, int n_runs) {
+    spec_.live = false;
+    if (gpu_->is_q4e()) spec_.base = 0;
+    if (spec_.ngram) {
+        for (int k = 0; k < n_runs; ++k) {
+            ng_.select(runs[k].slot);
+            ng_.cur().put(runs[k].pos0, runs[k].tokens, runs[k].n, false);
+        }
+    }
+    if (!gpu_->prefill_runs(runs, n_runs)) {
+        char msg[160];
+        std::snprintf(msg, sizeof msg, "GPU packed prefill of %d runs failed (%s)", n_runs, cudaGetErrorString(cudaGetLastError()));
+        throw std::runtime_error(msg);
+    }
+    ng_.select(gpu_->slot());
 }
 
 void GpuBackend::prefill_rows(const int32_t* tokens, const RowInfo* rows, int n, int pos0) {
@@ -1005,7 +1029,7 @@ bool GpuBackend::wide_verify(int32_t fed, int pos, const int32_t* drafts, int kw
     int32_t last = fed;        // the token the next window reads first
     int j = 0;                 // the first draft not yet checked
     for (;;) {
-        const int n = std::min(8, kwide - j);  // drafts this chunk checks
+        const int n = std::min(7, kwide - j);  // drafts this chunk checks (n + 1 <= kMaxRows == 8)
         int32_t w[9];
         w[0] = last;
         for (int t = 0; t < n; ++t) w[t + 1] = drafts[j + t];
@@ -1399,14 +1423,8 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         out[kept] = next;
         wide_learn(kwide, kept);
         spec_.tokens += kept + 1;
-        // the tape takes the accepted drafts and the model's own token in one contiguous put, as the other sources do:
-        // wide_t[0..kept) are the accepted drafts, `next` is the token that follows them.
-        {
-            int32_t tail[129];
-            for (int j = 0; j < kept; ++j) tail[j] = wide_t[j];
-            tail[kept] = next;
-            if (ix && kept > 0) ix->put(pos + 1, tail, kept + 1, true);
-        }
+        // the tape takes only the accepted drafts; `next` is put as `fed` on the next call (matching tree/linear paths).
+        if (ix && kept > 0) ix->put(pos + 1, wide_t, kept, true);
         spec_.since_probe_ng = 0;  // the wide cycle ran: the ngram EMA gets to move again
         if (verbose_ >= 2)
             vlog::line("spec", vlog::fmt("wide   k=%d kept %d/%d  horizon %d  -> %d tok  acc[3] %.2f", kwide, kept, kwide, spec_.wide_horizon, kept + 1,
@@ -1535,7 +1553,8 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
                             prx *= spec_.acc_ng[3][j] > 0.0 ? spec_.acc_ng[3][j] : p_tail;
                             e_ext += prx;
                         }
-                        const double cost_ext = spec_.t_df + spec_.t_win[k + n + 1] + 0.3;
+                        const int win_idx = std::min(8, k + n + 1);
+                        const double cost_ext = spec_.t_df + spec_.t_win[win_idx] + 0.3;
                         if (ext_rate_ok(base_rate, e_ext / cost_ext, spec_.ext_gate_)) {
                             src = Dflash;  // stays Dflash: the window is extended via kw = k + ext_n below
                         } else {
@@ -1568,9 +1587,9 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     int32_t w[9];
     w[0] = fed;
     for (int j = 1; j <= k; ++j) w[j] = d[j];
-    // LSP-03: the tail extension's tokens join the window after the neural drafts. Clamp so kw <= 8 (d/w have 9 slots).
+    // LSP-03: the tail extension's tokens join the window after the neural drafts. Clamp so kw <= kroom (<= 7, kw + 1 <= 8).
     if (ext_n > 0) {
-        if (k + ext_n > 8) ext_n = std::max(0, 8 - k);
+        if (k + ext_n > kroom) ext_n = std::max(0, kroom - k);
         for (int j = 1; j <= ext_n; ++j) d[k + j] = ext_t[j - 1];
         for (int j = 1; j <= ext_n; ++j) w[k + j] = ext_t[j - 1];
     }
