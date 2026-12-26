@@ -16,6 +16,8 @@
 // the lane with its workers and raises done; the device waits for it in a spin kernel. No stream sync inside a step.
 
 #include <algorithm>
+#include <sys/mman.h>
+#include <unordered_set>
 #include <array>
 #include <future>
 #include <chrono>
@@ -46,6 +48,7 @@
 namespace limbo::cuda {
 
 namespace {
+static std::unordered_set<void*>& q4e_hp_ptrs() { static std::unordered_set<void*> s; return s; }
 
 constexpr uint32_t F32 = static_cast<uint32_t>(Type::F32);
 
@@ -593,6 +596,30 @@ bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::s
         } else {
             carve(ram_budget, false);
         }
+    auto alloc_ram_slab = [&](uint64_t want, void** out_p) -> bool {
+        static const bool use_hp = []() {
+            const char* e = std::getenv("LIMBO_Q4E_HUGEPAGE");
+            return e && e[0] == 49;
+        }();
+        if (use_hp) {
+            constexpr size_t kHp = 2ull << 20;
+            const size_t n = (static_cast<size_t>(want) + kHp - 1) & ~(kHp - 1);
+            void* hp = nullptr;
+            if (::posix_memalign(&hp, kHp, n) == 0 && hp) {
+                (void)::madvise(hp, n, MADV_HUGEPAGE);
+                uint8_t* bp = static_cast<uint8_t*>(hp);
+                for (size_t off = 0; off < n; off += kHp) bp[off] = 0;
+                if (cudaHostRegister(hp, n, cudaHostRegisterDefault) == cudaSuccess) {
+                    q4e_hp_ptrs().insert(hp);
+                    *out_p = hp;
+                    return true;
+                }
+                (void)cudaGetLastError();
+                std::free(hp);
+            }
+        }
+        return cudaHostAlloc(out_p, static_cast<size_t>(want), cudaHostAllocDefault) == cudaSuccess;
+    };
         uint64_t off = 0;
         for (int l = 0; l < nl; ++l) {
             Q4e::Slab& s = qq.slab[size_t(l)];
@@ -600,7 +627,7 @@ bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::s
             if (s.ram_slots == 0) continue;
             void* p = nullptr;
             // paced: one layer at a time against the floor, so the kernel can reclaim clean cache as it goes
-            if (avail_ram() < kRamFloor * 3 / 4 + want || cudaHostAlloc(&p, static_cast<size_t>(want), cudaHostAllocDefault) != cudaSuccess) {
+            if (avail_ram() < kRamFloor * 3 / 4 + want || !alloc_ram_slab(want, &p)) {
                 (void)cudaGetLastError();
                 s.ram_slots = 0;
                 continue;
@@ -1002,7 +1029,14 @@ void Gpu::Impl::q4e_cache_close() {
     qq.cstream = nullptr;
     for (Q4e::Slab& s : qq.slab)
         if (s.ram) {
-            (void)cudaFreeHost(s.ram);
+            auto it = q4e_hp_ptrs().find(s.ram);
+            if (it != q4e_hp_ptrs().end()) {
+                q4e_hp_ptrs().erase(it);
+                (void)cudaHostUnregister(s.ram);
+                std::free(s.ram);
+            } else {
+                (void)cudaFreeHost(s.ram);
+            }
             s.ram = nullptr;
         }
     for (Q4e::Shard& sh : qq.shards)
