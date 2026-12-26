@@ -221,14 +221,16 @@ int main() {
             long n = std::ftell(f);
             std::fseek(f, 0, SEEK_SET);
             raw.resize(static_cast<size_t>(n));
-            std::fread(raw.data(), 1, raw.size(), f);
+            const size_t got = std::fread(raw.data(), 1, raw.size(), f);
             std::fclose(f);
+            CHECK(got == raw.size(), "read corpus bytes");
         }
         auto refused = [&](const std::vector<uint8_t>& data, const char* name) {
             std::string p = tmp_path(name);
             std::FILE* f = std::fopen(p.c_str(), "wb");
-            std::fwrite(data.data(), 1, data.size(), f);
+            const size_t wrote = std::fwrite(data.data(), 1, data.size(), f);
             std::fclose(f);
+            CHECK(wrote == data.size(), "write corrupt corpus bytes");
             std::string e;
             Corpus* c = Corpus::open(p, &e);
             CHECK(c == nullptr, name);
