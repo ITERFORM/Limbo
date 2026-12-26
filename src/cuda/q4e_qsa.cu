@@ -15,7 +15,7 @@ namespace {
 constexpr int kDim = 128;   // indexer head width
 constexpr int kHD = 256;    // attention head width
 constexpr int kSelChunk = 32;   // cells gathered at a time
-constexpr int kPart = 512;      // cells a partial covers (a block's run of chunks)
+constexpr int kPart = 256;      // cells a partial covers (a block's run of chunks)
 constexpr int kKS = 258, kVS = 264;   // shared row strides (halves): K odd in words (column reads), V 16-byte rows
 
 __device__ __forceinline__ float h2f(__half h) { return __half2float(h); }
