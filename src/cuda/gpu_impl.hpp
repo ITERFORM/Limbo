@@ -514,6 +514,9 @@ struct Gpu::Impl {
               *gated = nullptr, *rlog = nullptr, *wts = nullptr, *h = nullptr, *dn = nullptr, *gs = nullptr, *us = nullptr,
               *hs = nullptr, *shared = nullptr, *sg = nullptr, *xs = nullptr, *xsum = nullptr;
         float *aml = nullptr, *kwin = nullptr, *vwin = nullptr;   // a Q8 pool's dense rows: f16 windows of it and the running (max, sum)
+        int8_t *hstage_kq = nullptr, *hstage_vq = nullptr;        // persistent host-tier Q8 staging (avoids per-chunk cudaMalloc/Free/Sync)
+        uint16_t *hstage_ks = nullptr, *hstage_vs = nullptr;
+        int hstage_cap = 0;
         int32_t *posv = nullptr, *tok = nullptr, *ids = nullptr, *rope3 = nullptr;  // rope3: [kQ4ePfMax][3] M-RoPE positions
         int8_t* xq = nullptr;
         const uint8_t** eptr_d[2] = {nullptr, nullptr};  // expert -> blob, device
@@ -791,16 +794,21 @@ struct Gpu::Impl {
     // as exact rotated-BF16 F16 edge planes in sk / sv (K rows and transposed V, the F16 layout), one set per layer.
     struct Kv {
         KvFormat fmt = KvFormat::F16;
+        int resident_pages = 0;  // 0 or == pool_pages: all pages in VRAM (default fast path)
         std::vector<int8_t*> kq, vq;
         std::vector<uint16_t*> ks, vs, km, vm;
         std::vector<__half*> sk, sv;  // Limbus only: exact BF16 K / V edge planes (sink + ring)
+        // Mapped pinned host tier for page id >= resident_pages (Q8 host-paged KV streaming).
+        std::vector<int8_t*> hkq, hvq;
+        std::vector<uint16_t*> hks, hvs;
+        std::vector<void*> host_allocs;
     } kv;
     std::unique_ptr<kv::PagePool> pool;  // the page tables of every slot, refcounts, copy on write (host side)
     int pool_pages = 0;
     static constexpr int kMaxSlots = 64;
     int n_chunks() const { return (n_ctx + kv::kPagePositions - 1) / kv::kPagePositions; }
     KvPlanes pool_planes(KvFormat f, int pages) const;  // one layer's planes for `pages` pages
-    bool alloc_kv(KvFormat f, int pages);  // the pool's planes in format f, zeroed (kv.fmt = f, pool_pages = pages, the pool starts
+    bool alloc_kv(KvFormat f, int pages, int resident_pages = 0);  // the pool's planes in format f, zeroed (kv.fmt = f, pool_pages = pages, the pool starts
                                            // empty); false with nothing left allocated
     void free_kv();                        // the pool's planes go (the pointers become null)
     void drop_graphs();                    // every captured decode and T-row graph of the live slot (they bake the pointers in)
@@ -811,7 +819,7 @@ struct Gpu::Impl {
     // pages the positions [lo, hi) need (copying a shared one first), then uploads the table if it changed; all on the stream.
     bool pages_for(int lo, int hi);
     bool sync_pt();
-    void page_copy(int dst, int src);
+    bool page_copy(int dst, int src);
     uint64_t n_page_copies = 0;  // pages copied since the start (a prefix cut inside a page, a write into a shared page)
     const int* pt() const;  // the live slot's device table
     static constexpr int kPtRing = 16;
