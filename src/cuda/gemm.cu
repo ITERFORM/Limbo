@@ -1345,7 +1345,11 @@ bool gemm(uint32_t type, const void* W, const int8_t* xq, const float* xs, int n
         const int bm = nt == 3 ? 32 : 64;
         const dim3 grid(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>((T + bm - 1) / bm));
         bool ok = false;
-        if (nt == 1) ok = accumulate ? dispatch_frag<64, kAcc, 1, 2>(nt, type, a, grid, s) : dispatch_frag<64, kStore, 1, 2>(nt, type, a, grid, s);
+        if (nt == 1) {
+            static const bool d_mt2 = std::getenv("LIMBO_FRAG_DENSE_MT2") != nullptr;
+            if (d_mt2) ok = accumulate ? dispatch_frag<64, kAcc, 1, 2>(nt, type, a, grid, s) : dispatch_frag<64, kStore, 1, 2>(nt, type, a, grid, s);
+            else ok = accumulate ? dispatch_frag<64, kAcc, 1, 1>(nt, type, a, grid, s) : dispatch_frag<64, kStore, 1, 1>(nt, type, a, grid, s);
+        }
         else if (nt == 2) ok = accumulate ? dispatch_dn<2, 64, kAcc>(type, a, T, n_out, s) : dispatch_dn<2, 64, kStore>(type, a, T, n_out, s);
         else ok = accumulate ? dispatch_dn<3, 32, kAcc>(type, a, T, n_out, s) : dispatch_dn<3, 32, kStore>(type, a, T, n_out, s);
         if (ok) return true;
