@@ -2232,6 +2232,9 @@ static bool q4e_gemv_rows(uint32_t type, const void* W, const float* x, int x_st
 // given, and q4e's hc streams have distinct weights, so the hc streams cannot share a launch -- that fusion needs
 // per-row weight addressing and is a later step. What the window buys here is that each of those hc launches now
 // covers all T rows: hc launches a layer where T sequential tokens would have cost hc*T.
+bool launch_hc_gate_mix_inject_q8(const float* xn, const float* gate, float* mixed, const uint8_t* W, float* y,
+                                  int e, int T, float inv_hc, cudaStream_t s);
+
 bool Gpu::Impl::q4e_hc_read_rows(const Layer::Hc& m, const float* st, int T, int r0) {
     const Cfg& cc = c;
     const int e = cc.n_embd, hc = q.hc, rank = q.rank;
@@ -2245,10 +2248,15 @@ bool Gpu::Impl::q4e_hc_read_rows(const Layer::Hc& m, const float* st, int T, int
     if (!q4e_gemv_rows(m.down.type, m.down.p, xn, pitch, lo, rank, rank, pitch, T, s)) return false;
     ops::silu_scale(lo, lo, T * rank, inv_hc, s);
     if (!q4e_gemv_rows(m.up.type, m.up.p, lo, rank, gate, pitch, pitch, rank, T, s)) return false;
-    ops::hc_gate_mix_rows(xn, gate, mixed, hc, e, T, inv_hc, s);
-    if (m.inject.p && !limbo::cuda::gemv_narrow(m.inject.type, m.inject.p, xn, pitch, inj, hc, hc, pitch, T, false, s) &&
-        !q4e_gemv_rows(m.inject.type, m.inject.p, xn, pitch, inj, hc, hc, pitch, T, s))
-        return false;
+    if (m.inject.p && hc == 4 && m.inject.type == uint32_t(Type::Q8_0) && (e & 31) == 0) {
+        if (!launch_hc_gate_mix_inject_q8(xn, gate, mixed, static_cast<const uint8_t*>(m.inject.p), inj, e, T, inv_hc, s))
+            return false;
+    } else {
+        ops::hc_gate_mix_rows(xn, gate, mixed, hc, e, T, inv_hc, s);
+        if (m.inject.p && !limbo::cuda::gemv_narrow(m.inject.type, m.inject.p, xn, pitch, inj, hc, hc, pitch, T, false, s) &&
+            !q4e_gemv_rows(m.inject.type, m.inject.p, xn, pitch, inj, hc, hc, pitch, T, s))
+            return false;
+    }
     return true;
 }
 

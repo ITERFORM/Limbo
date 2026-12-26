@@ -493,6 +493,68 @@ __global__ void __launch_bounds__(256) hc_inject_q8_k(const uint8_t* __restrict_
     }
 }
 
+// Fused hc_gate_mix_rows + hc_inject_q8_k for hc == 4: reads qpf.xn ONCE instead of twice,
+// eliminating ~10.7 GB/4K chunk of HBM traffic on Qwen4-35B-A3B.
+__global__ void __launch_bounds__(256) hc_gate_mix_inject_q8_k(
+    const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ mixed,
+    const uint8_t* __restrict__ W, float* __restrict__ y, int e, int T, float inv_hc) {
+    const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (t >= T) return;
+    const int e4 = e >> 2;
+    const int pitch = e << 2;
+    const int nb = pitch >> 5;
+    const uint64_t rb = uint64_t(nb) * 34ull;
+    const size_t base4 = size_t(t) * size_t(e4) * 4ull;
+    const float4* xf = reinterpret_cast<const float4*>(xn) + base4;
+    const float4* gf = reinterpret_cast<const float4*>(gate) + base4;
+    float4* mf = reinterpret_cast<float4*>(mixed) + size_t(t) * size_t(e4);
+    float acc[4] = {};
+    for (int i = tid; i < e4; i += 256) {
+        float mx = 0.0f, my = 0.0f, mz = 0.0f, mw = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int idx4 = s * e4 + i;
+            const float4 xv = xf[idx4];
+            const float4 gv = gf[idx4];
+            mx = fmaf(xv.x, 1.0f / (1.0f + expf(-gv.x)), mx);
+            my = fmaf(xv.y, 1.0f / (1.0f + expf(-gv.y)), my);
+            mz = fmaf(xv.z, 1.0f / (1.0f + expf(-gv.z)), mz);
+            mw = fmaf(xv.w, 1.0f / (1.0f + expf(-gv.w)), mw);
+            const int b = idx4 >> 3;
+            const int j = idx4 & 7;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const uint8_t* bp = W + uint64_t(h) * rb + uint64_t(b) * 34ull;
+                const float d = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(bp)));
+                const uint8_t* qp = bp + 2 + (j << 2);
+                const uint32_t qw = uint32_t(*reinterpret_cast<const unsigned short*>(qp)) |
+                                    (uint32_t(*reinterpret_cast<const unsigned short*>(qp + 2)) << 16);
+                const float sum = fmaf(float(static_cast<int8_t>(qw)), xv.x,
+                                       fmaf(float(static_cast<int8_t>(qw >> 8)), xv.y,
+                                            fmaf(float(static_cast<int8_t>(qw >> 16)), xv.z,
+                                                 float(static_cast<int8_t>(qw >> 24)) * xv.w)));
+                acc[h] = fmaf(d, sum, acc[h]);
+            }
+        }
+        mf[i] = make_float4(mx * inv_hc, my * inv_hc, mz * inv_hc, mw * inv_hc);
+    }
+    __shared__ float sh[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float v = acc[h];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) sh[h][w] = v;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        float v = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v += sh[tid][i];
+        y[size_t(t) * 4 + tid] = v;
+    }
+}
+
 bool Gpu::Impl::q4e_hc_read_pf(const Layer::Hc& m, const float* st, int T) {
     HcClock& hk = g_hc_clock;
     const Cfg& cc = c;
@@ -507,17 +569,25 @@ bool Gpu::Impl::q4e_hc_read_pf(const Layer::Hc& m, const float* st, int T) {
     ops::silu_scale(qpf.lo, qpf.lo, T * rank, inv_hc, s);
     if (!q4e_mm(m.up, qpf.lo, rank, qpf.gate, pitch, pitch, rank, T)) return false;
     hk.mark(s);
-    ops::hc_gate_mix_rows(qpf.xn, qpf.gate, qpf.mixed, hc, e, T, inv_hc, s);
-    hk.mark(s);
-    if (m.inject.p) {
-        if (hc == 4 && m.inject.type == uint32_t(Type::Q8_0) && (pitch & 31) == 0 && (pitch & 3) == 0) {
-            hc_inject_q8_k<<<unsigned(T), 256, 0, s>>>(static_cast<const uint8_t*>(m.inject.p), qpf.xn, pitch, qpf.inj, pitch, T);
-            if (cudaGetLastError() != cudaSuccess) return false;
-        } else if (!q4e_mm(m.inject, qpf.xn, pitch, qpf.inj, hc, hc, pitch, T)) {
-            return false;
+    if (m.inject.p && hc == 4 && m.inject.type == uint32_t(Type::Q8_0) && (e & 31) == 0) {
+        hc_gate_mix_inject_q8_k<<<unsigned(T), 256, 0, s>>>(
+            qpf.xn, qpf.gate, qpf.mixed, static_cast<const uint8_t*>(m.inject.p), qpf.inj, e, T, inv_hc);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        hk.mark(s);
+        hk.mark(s);
+    } else {
+        ops::hc_gate_mix_rows(qpf.xn, qpf.gate, qpf.mixed, hc, e, T, inv_hc, s);
+        hk.mark(s);
+        if (m.inject.p) {
+            if (hc == 4 && m.inject.type == uint32_t(Type::Q8_0) && (pitch & 31) == 0 && (pitch & 3) == 0) {
+                hc_inject_q8_k<<<unsigned(T), 256, 0, s>>>(static_cast<const uint8_t*>(m.inject.p), qpf.xn, pitch, qpf.inj, pitch, T);
+                if (cudaGetLastError() != cudaSuccess) return false;
+            } else if (!q4e_mm(m.inject, qpf.xn, pitch, qpf.inj, hc, hc, pitch, T)) {
+                return false;
+            }
         }
+        hk.mark(s);
     }
-    hk.mark(s);
     return true;
 }
 
@@ -1130,6 +1200,12 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     }
     qrw.pending = 0;
     qpf.counted = true;
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_hc_gate_mix_inject_q8(const float* xn, const float* gate, float* mixed, const uint8_t* W, float* y,
+                                  int e, int T, float inv_hc, cudaStream_t s) {
+    hc_gate_mix_inject_q8_k<<<unsigned(T), 256, 0, s>>>(xn, gate, mixed, W, y, e, T, inv_hc);
     return cudaGetLastError() == cudaSuccess;
 }
 
