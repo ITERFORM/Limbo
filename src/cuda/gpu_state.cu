@@ -494,4 +494,6 @@ uint64_t Gpu::state_hash() {
     return ok ? h : 0;
 }
 
+bool Gpu::has_qsa() const { return p_->q4e && p_->q.idx_kpool > 0; }
+
 }  // namespace limbo::cuda

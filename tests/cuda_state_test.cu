@@ -143,7 +143,7 @@ int main() {
                                    ? uint64_t(geo.ple_conv_kernel - 1) * uint64_t(geo.ple_ngram) * uint64_t(geo.hc_count) *
                                          uint64_t(geo.n_embd) * 4
                                    : 0;
-    const uint64_t qring_bytes = (g.is_q4e() && geo.idx_kpool > 0) ? uint64_t(16) * 128 * 2 : 0;
+    const uint64_t qring_bytes = g.has_qsa() ? uint64_t(16) * 128 * 2 : 0;
     char size_what[160];
     std::snprintf(size_what, sizeof size_what, "a snapshot is %llu x (%llu + %llu) + %llu + %llu x %llu bytes",
                   (unsigned long long)n_gdn, (unsigned long long)s_bytes, (unsigned long long)hist_bytes,

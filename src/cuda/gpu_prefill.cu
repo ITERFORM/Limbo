@@ -480,10 +480,17 @@ bool Gpu::Impl::run_chunk_runs(const batch::PrefillBatchPlan& plan) {
                     const int total = r.pos0 + r.n;
                     for (int k0 = 0; k0 < total; k0 += kPfWin) {
                         const int rows = std::min(kPfWin, (total - k0 + 63) / 64 * 64);
-                        (q4 ? ops::kv_expand_window_q4 : ops::kv_expand_window)(kv.kq[size_t(l)], kv.ks[size_t(l)], kv.vq[size_t(l)],
-                                                                                 kv.vs[size_t(l)], reinterpret_cast<__half*>(P.kwin),
-                                                                                 reinterpret_cast<__half*>(P.vwin), k0, rows, total,
-                                                                                 c.n_head_kv, kPfWin, s, pt);
+                        if (q4)
+                            ops::kv_expand_window_q4(kv.kq[size_t(l)], kv.ks[size_t(l)], kv.vq[size_t(l)],
+                                                     kv.vs[size_t(l)], reinterpret_cast<__half*>(P.kwin),
+                                                     reinterpret_cast<__half*>(P.vwin), k0, rows, total,
+                                                     c.n_head_kv, kPfWin, s, pt);
+                        else
+                            ops::kv_expand_window(kv.kq[size_t(l)], kv.ks[size_t(l)], kv.vq[size_t(l)],
+                                                  kv.vs[size_t(l)], reinterpret_cast<__half*>(P.kwin),
+                                                  reinterpret_cast<__half*>(P.vwin), k0, rows, total,
+                                                  c.n_head_kv, kPfWin, s, pt, kv.resident_pages, kv.hkq[size_t(l)],
+                                                  kv.hks[size_t(l)], kv.hvq[size_t(l)], kv.hvs[size_t(l)]);
                         const int flags = (k0 == 0 ? 1 : 0) | (k0 + kPfWin >= total ? 2 : 0);
                         ops::attention_rows_window(qbuf_k, reinterpret_cast<const __half*>(P.kwin), reinterpret_cast<const __half*>(P.vwin),
                                                    qfull_k, attn_k, r.pos0, r.n, k0, rows, kPfWin, c.n_head, c.n_head_kv, c.hd, attn_scale,

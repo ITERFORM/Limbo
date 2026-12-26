@@ -153,6 +153,7 @@ public:
     // True for a qwen4exp model: its step, its window and its MoE are a pass of their own, so the dispatch has to
     // know which window it is holding before it drafts anything.
     bool is_q4e() const;
+    bool has_qsa() const;
     // The longest window q4e_step_rows can run EXACTLY at pos0 (0 if none): the sparse block selection is not on
     // the GPU yet, so past its budget the visible set is not the plain causal one and the window refuses. The
     // dispatch has to clamp its window length by this, or a refusal throws mid-generation.
