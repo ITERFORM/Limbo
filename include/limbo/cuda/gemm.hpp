@@ -51,6 +51,20 @@ bool rmsnorm_quant(const float* x, const float* w, float* y, int rows, int n, fl
 // false: not taken, the caller runs the FP32 kernel.
 bool frag_reserve(cudaStream_t s, std::string* err, bool wide_only = false);
 void frag_release(cudaStream_t s);
+void frag_aq_scope(cudaStream_t s, bool on);
+
+// RAII guard enabling stream-scoped activation-quantization reuse across consecutive frag_cols
+// calls reading the same unmodified input buffer. Safe to nest (ref-counted per stream).
+class FragAqGuard {
+  public:
+    explicit FragAqGuard(cudaStream_t s) noexcept : s_(s) { frag_aq_scope(s_, true); }
+    ~FragAqGuard() noexcept { frag_aq_scope(s_, false); }
+    FragAqGuard(const FragAqGuard&) = delete;
+    FragAqGuard& operator=(const FragAqGuard&) = delete;
+  private:
+    cudaStream_t s_;
+};
+
 bool frag_takes(uint32_t type, int n_in, int n_out, cudaStream_t s);
 bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
                bool accumulate, cudaStream_t s);

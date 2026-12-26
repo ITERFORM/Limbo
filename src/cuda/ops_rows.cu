@@ -891,22 +891,21 @@ void shexp_gate_rows(const float* gw, const float* post, float* sg, int n, int T
 __global__ void moe_combine_rows_f4_k(float4* __restrict__ x, const float4* __restrict__ dn,
                                       const int32_t* __restrict__ pos_of, const float* __restrict__ wts,
                                       const float4* __restrict__ shared, const float* __restrict__ sg,
-                                      int n4, bool overwrite) {
+                                      int n4, int n_used, bool overwrite) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
-    __shared__ int32_t sp[8];
-    __shared__ float sw[8];
+    __shared__ int32_t sp[32];
+    __shared__ float sw[32];
     __shared__ float ssg;
-    if (threadIdx.x < 8) {
-        sp[threadIdx.x] = pos_of[t * 8 + threadIdx.x];
-        sw[threadIdx.x] = wts[t * 8 + threadIdx.x];
+    if (threadIdx.x < n_used) {
+        sp[threadIdx.x] = pos_of ? pos_of[t * n_used + threadIdx.x] : (t * n_used + threadIdx.x);
+        sw[threadIdx.x] = wts[t * n_used + threadIdx.x];
         if (threadIdx.x == 0) ssg = sg[t];
     }
     __syncthreads();
     if (j >= n4) return;
     float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < n_used; ++i) {
         const float w = sw[i];
         const float4 dv = __ldg(dn + static_cast<int64_t>(sp[i]) * n4 + j);
         ax = fmaf(dv.x, w, ax);
@@ -930,15 +929,100 @@ __global__ void moe_combine_rows_f4_k(float4* __restrict__ x, const float4* __re
 
 void moe_combine_rows(float* x, const float* dn, const int32_t* pos_of, const float* wts, const float* shared,
                       const float* sg, int n, int n_used, int T, cudaStream_t s, bool overwrite) {
-    if (n_used == 8 && (n & 3) == 0) {
+    if (n_used > 0 && n_used <= 32 && (n & 3) == 0) {
         const int n4 = n >> 2;
         moe_combine_rows_f4_k<<<dim3(static_cast<unsigned>((n4 + 255) / 256), static_cast<unsigned>(T)), 256, 0, s>>>(
             reinterpret_cast<float4*>(x), reinterpret_cast<const float4*>(dn), pos_of, wts,
-            reinterpret_cast<const float4*>(shared), sg, n4, overwrite);
+            reinterpret_cast<const float4*>(shared), sg, n4, n_used, overwrite);
         return;
     }
     moe_combine_rows_kernel<<<dim3(static_cast<unsigned>((n + 255) / 256), static_cast<unsigned>(T)), 256, 0, s>>>(
         x, dn, pos_of, wts, shared, sg, n, n_used, overwrite);
+}
+
+// Fused MoE combine + HC stack combine (hc == 4, float4 vectorized): keeps `out` in registers and writes
+// directly into `st`, eliminating the `out` global round-trip and `hc_combine` launch.
+__global__ void moe_hc_combine_rows_f4_k(float4* __restrict__ st, const float4* __restrict__ dn,
+                                         const int32_t* __restrict__ pos_of, const float* __restrict__ wts,
+                                         const float4* __restrict__ shared, const float* __restrict__ sg,
+                                         const float* __restrict__ inject, int n4, int n_used, float inv_hc) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    __shared__ int32_t sp[32];
+    __shared__ float sw[32];
+    __shared__ float ssg;
+    __shared__ float winj[4];
+    if (threadIdx.x < n_used) {
+        sp[threadIdx.x] = pos_of ? pos_of[t * n_used + threadIdx.x] : (t * n_used + threadIdx.x);
+        sw[threadIdx.x] = wts[t * n_used + threadIdx.x];
+        if (threadIdx.x == 0) ssg = sg[t];
+    }
+    if (threadIdx.x < 4) {
+        winj[threadIdx.x] = 2.0f * (1.0f / (1.0f + expf(-(inject[t * 4 + threadIdx.x] * inv_hc))));
+    }
+    __syncthreads();
+    if (j >= n4) return;
+    float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f;
+    for (int i = 0; i < n_used; ++i) {
+        const float w = sw[i];
+        const float4 dv = __ldg(dn + static_cast<int64_t>(sp[i]) * n4 + j);
+        ax = fmaf(dv.x, w, ax);
+        ay = fmaf(dv.y, w, ay);
+        az = fmaf(dv.z, w, az);
+        aw = fmaf(dv.w, w, aw);
+    }
+    const float4 sv = __ldg(shared + static_cast<int64_t>(t) * n4 + j);
+    ax = fmaf(sv.x, ssg, ax);
+    ay = fmaf(sv.y, ssg, ay);
+    az = fmaf(sv.z, ssg, az);
+    aw = fmaf(sv.w, ssg, aw);
+    const int64_t base = static_cast<int64_t>(t) * 4 * n4 + j;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float w = winj[s];
+        float4* rp = st + base + static_cast<int64_t>(s) * n4;
+        float4 rv = *rp;
+        rv.x += ax * w;
+        rv.y += ay * w;
+        rv.z += az * w;
+        rv.w += aw * w;
+        *rp = rv;
+    }
+}
+
+__global__ void moe_hc_combine_rows_kernel(float* __restrict__ st, const float* __restrict__ dn,
+                                           const int32_t* __restrict__ pos_of, const float* __restrict__ wts,
+                                           const float* __restrict__ shared, const float* __restrict__ sg,
+                                           const float* __restrict__ inject, int hc, int n, int n_used, float inv_hc) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (j >= n) return;
+    float acc = 0.f;
+    for (int i = 0; i < n_used; ++i) {
+        const int32_t p = pos_of ? pos_of[t * n_used + i] : (t * n_used + i);
+        acc += dn[static_cast<int64_t>(p) * n + j] * wts[t * n_used + i];
+    }
+    const float ov = acc + shared[static_cast<int64_t>(t) * n + j] * sg[t];
+    const int64_t base = static_cast<int64_t>(t) * hc * n + j;
+    for (int s = 0; s < hc; ++s) {
+        const float w = 2.0f * (1.0f / (1.0f + expf(-(inject[t * hc + s] * inv_hc))));
+        st[base + static_cast<int64_t>(s) * n] += ov * w;
+    }
+}
+
+void moe_hc_combine_rows(float* st, const float* dn, const int32_t* pos_of, const float* wts, const float* shared,
+                         const float* sg, const float* inject, int hc, int n, int n_used, int T, float inv_hc,
+                         cudaStream_t s) {
+    if (T <= 0) return;
+    if (hc == 4 && n_used > 0 && n_used <= 32 && (n & 3) == 0) {
+        const int n4 = n >> 2;
+        moe_hc_combine_rows_f4_k<<<dim3(static_cast<unsigned>((n4 + 255) / 256), static_cast<unsigned>(T)), 256, 0, s>>>(
+            reinterpret_cast<float4*>(st), reinterpret_cast<const float4*>(dn), pos_of, wts,
+            reinterpret_cast<const float4*>(shared), sg, inject, n4, n_used, inv_hc);
+        return;
+    }
+    moe_hc_combine_rows_kernel<<<dim3(static_cast<unsigned>((n + 255) / 256), static_cast<unsigned>(T)), 256, 0, s>>>(
+        st, dn, pos_of, wts, shared, sg, inject, hc, n, n_used, inv_hc);
 }
 
 }  // namespace limbo::cuda::ops

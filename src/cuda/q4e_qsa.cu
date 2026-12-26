@@ -473,6 +473,10 @@ bool select_rows(const float* qn, const __half* pool, float* scores, size_t stri
     const unsigned gx = unsigned((nv_max + 7) / 8);
     if (T >= 8)
         score_tb_k<8><<<dim3(gx, unsigned((T + 7) / 8)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads, T, w);
+    else if (T >= 4)
+        score_tb_k<4><<<dim3(gx, unsigned((T + 3) / 4)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads, T, w);
+    else if (T >= 2)
+        score_tb_k<2><<<dim3(gx, unsigned((T + 1) / 2)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads, T, w);
     else
         score_tb_k<1><<<dim3(gx, unsigned(T)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads, T, w);
     select_k<<<T, 1024, 0, s>>>(scores, stride, sel, pos0, kp, n_top);
@@ -499,21 +503,12 @@ bool attention_rows(const float* q, const __half* kc, const __half* vc, const fl
         return size_t(chunk) * kVS * sizeof(__half) + size_t(G) * (kHD + chunk) * sizeof(float) +
                2 * size_t(chunk) * sizeof(int64_t);
     };
-    const size_t smem64 = calc_smem(kSelChunk);
-    const size_t smem32 = calc_smem(32);
-    static KernelSmemCache smem_cfg64;
-    static KernelSmemCache smem_cfg32;
-    if (smem_cfg64.ensure(attn_part_k<kSelChunk>, smem64)) {
-        attn_part_k<kSelChunk><<<dim3(unsigned(nc), unsigned(n_kv), unsigned(T)), 32 * G, smem64, s>>>(
-            q, kc, vc, sel, pos0, pt, vpg, vst, kp, n_top, n_head, n_kv, scale, po, pml, nc, kq, ks, vq, vs,
-            res_pages, hkq, hks, hvq, hvs);
-    } else if (smem_cfg32.ensure(attn_part_k<32>, smem32)) {
-        attn_part_k<32><<<dim3(unsigned(nc), unsigned(n_kv), unsigned(T)), 32 * G, smem32, s>>>(
-            q, kc, vc, sel, pos0, pt, vpg, vst, kp, n_top, n_head, n_kv, scale, po, pml, nc, kq, ks, vq, vs,
-            res_pages, hkq, hks, hvq, hvs);
-    } else {
-        return false;
-    }
+    const size_t smem = calc_smem(kSelChunk);
+    static KernelSmemCache smem_cfg;
+    if (!smem_cfg.ensure(attn_part_k<kSelChunk>, smem)) return false;
+    attn_part_k<kSelChunk><<<dim3(unsigned(nc), unsigned(n_kv), unsigned(T)), 32 * G, smem, s>>>(
+        q, kc, vc, sel, pos0, pt, vpg, vst, kp, n_top, n_head, n_kv, scale, po, pml, nc, kq, ks, vq, vs,
+        res_pages, hkq, hks, hvq, hvs);
     attn_combine_k<<<dim3(unsigned(n_head), unsigned(T)), kHD, 0, s>>>(po, pml, qfull, out, pos0, kp, n_top, n_head, nc);
     return cudaGetLastError() == cudaSuccess;
 }

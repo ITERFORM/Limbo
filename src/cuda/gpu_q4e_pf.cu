@@ -483,7 +483,8 @@ bool Gpu::Impl::ensure_q4e_pf() {
 bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int n_out, int n_in, int T) {
     cudaStream_t s = stream;
     const DeviceCaps caps = DeviceCaps::current();
-    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && caps.has_bf16_tc() && !std::getenv("LIMBO_Q4E_BF16_SIMT")) {
+    static const bool bf16_simt = std::getenv("LIMBO_Q4E_BF16_SIMT") != nullptr;
+    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && caps.has_bf16_tc() && !bf16_simt) {
         const int splits = n_out <= 512 && n_in >= 2048 && qpf.splitk ? kSplitK : 1;
         const int k_per = (n_in / 32 + splits - 1) / splits * 32;
         const dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
@@ -503,7 +504,7 @@ bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int
         }
         return cudaGetLastError() == cudaSuccess;
     }
-    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && caps.has_fp16_tc() && !std::getenv("LIMBO_Q4E_BF16_SIMT")) {
+    if (w.type == uint32_t(Type::BF16) && n_in % 32 == 0 && xs % 4 == 0 && caps.has_fp16_tc() && !bf16_simt) {
         const int splits = n_out <= 512 && n_in >= 2048 && qpf.splitk ? kSplitK : 1;
         const int k_per = (n_in / 32 + splits - 1) / splits * 32;
         const dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
@@ -530,8 +531,9 @@ bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int
     if (w.type == uint32_t(Type::F32) && n_in % 256 == 0 && xs == n_in && ys == n_out) {
         // Default F32 through FP16 WMMA only on Volta/Turing TC (sm_70/sm_75 without GTX 16).
         // Ampere/Ada/Blackwell keep exact FP32 gemm_f32 unless LIMBO_Q4E_F32_FP16TC=1 is opted in.
-        const bool use_tc75 = caps.has_fp16_tc() &&
-            ((caps.major == 7 && !std::getenv("LIMBO_Q4E_F32_SIMT")) || std::getenv("LIMBO_Q4E_F32_FP16TC") != nullptr);
+        static const bool f32_simt = std::getenv("LIMBO_Q4E_F32_SIMT") != nullptr;
+        static const bool f32_fp16tc = std::getenv("LIMBO_Q4E_F32_FP16TC") != nullptr;
+        const bool use_tc75 = caps.has_fp16_tc() && ((caps.major == 7 && !f32_simt) || f32_fp16tc);
         if (use_tc75) {
             const int splits = n_out <= 512 && n_in >= 2048 && qpf.splitk ? kSplitK : 1;
             const int k_per = (n_in / 32 + splits - 1) / splits * 32;

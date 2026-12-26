@@ -16,24 +16,26 @@
 // the lane with its workers and raises done; the device waits for it in a spin kernel. No stream sync inside a step.
 
 #include <algorithm>
-#include <sys/mman.h>
-#include <unordered_set>
 #include <array>
-#include <future>
-#include <chrono>
 #include <cfloat>
-#include <fstream>
-#include <sched.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <unistd.h>
-#include <unistd.h>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <mutex>
+#include <sched.h>
 #include <string>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 #include "gpu_impl.hpp"
@@ -237,13 +239,14 @@ __global__ void q4e_wait_kernel(const uint32_t* flag, const uint32_t* abort_f, u
     for (int i = threadIdx.x; i < nw; i += blockDim.x) dst[i] = ok ? __ldcv(src + i) : 0u;
 }
 
-// dn[idx[m]] += packed[m] for m < *count, packed read through (it may be the lane's mapped outputs).
+// dn[idx[m]] = packed[m] for m < *count, packed read through (it may be the lane's mapped outputs).
+// Miss rows are strictly disjoint from resident hit rows and from each other, so writing `=` avoids zeroing `dn`.
 __global__ void q4e_scatter_kernel(float* dn, const float* packed, const int32_t* __restrict__ idx,
                                    const int32_t* __restrict__ count, int n) {
     const int m = blockIdx.y;
     if (m >= *count) return;
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j < n) dn[static_cast<int64_t>(idx[m]) * n + j] += __ldcv(packed + static_cast<int64_t>(m) * n + j);
+    if (j < n) dn[static_cast<int64_t>(idx[m]) * n + j] = __ldcv(packed + static_cast<int64_t>(m) * n + j);
 }
 
 }  // namespace
@@ -1241,6 +1244,92 @@ namespace {
 [[maybe_unused]] const int q4e_eager = ::setenv("CUDA_MODULE_LOADING", "EAGER", 1);
 }  // namespace
 
+// Persistent worker thread for async PLE table reads: avoids spawning/joining an OS thread and
+// invoking sched_setaffinity on every decode token (~20-50 us/token saved).
+class PleWorker {
+  public:
+    static PleWorker& instance() {
+        static PleWorker w;
+        return w;
+    }
+
+    void submit(std::function<void()> fn) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!started_) {
+            started_ = true;
+            thr_ = std::thread([this]() { loop(); });
+        }
+        cv_done_.wait(lk, [this]() { return !busy_; });
+        job_ = std::move(fn);
+        busy_ = true;
+        lk.unlock();
+        cv_job_.notify_one();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this]() { return !busy_; });
+    }
+
+    ~PleWorker() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_job_.notify_one();
+        if (thr_.joinable()) thr_.join();
+    }
+
+  private:
+    PleWorker() = default;
+
+    void loop() {
+#if defined(__linux__)
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        const int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+        for (int i = 0; i < ncpu && i < CPU_SETSIZE; ++i) CPU_SET(i, &mask);
+        (void)sched_setaffinity(0, sizeof(mask), &mask);
+#endif
+        for (;;) {
+            std::function<void()> fn;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_job_.wait(lk, [this]() { return stop_ || busy_; });
+                if (stop_ && !busy_) return;
+                fn = std::move(job_);
+            }
+            if (fn) fn();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                busy_ = false;
+            }
+            cv_done_.notify_all();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_job_;
+    std::condition_variable cv_done_;
+    std::function<void()> job_;
+    std::thread thr_;
+    bool started_ = false;
+    bool busy_ = false;
+    bool stop_ = false;
+};
+
+class PleJoinGuard {
+  public:
+    explicit PleJoinGuard(bool active) noexcept : active_(active) {}
+    ~PleJoinGuard() {
+        if (active_) PleWorker::instance().wait();
+    }
+    PleJoinGuard(const PleJoinGuard&) = delete;
+    PleJoinGuard& operator=(const PleJoinGuard&) = delete;
+  private:
+    bool active_;
+};
+
 // Every expert of every layer in a card slot: only a prompt pass that borrows slots changes that.
 bool Gpu::Impl::q4e_resident() const {
     for (const Q4e::Slab& s : q.slab) {
@@ -1449,21 +1538,24 @@ bool Gpu::Impl::q4e_gdn(int l, const float* mixed, float* out) {
     const int e = cc.n_embd, qn = cc.n_k_head * cc.gdn_head, vn = cc.n_v_head * cc.gdn_head;
     const float gdn_scale = static_cast<float>(1.0 / std::sqrt(double(cc.gdn_head)));
     const float gdn_eps = static_cast<float>(cc.eps / cc.gdn_head);
-    if (!gemv(y.qkv, mixed, this->qkv, cc.qkv_w, e)) return false;
-    ops::conv_silu(this->qkv, hist[static_cast<size_t>(l)], y.conv, conv, cc.qkv_w, s);
-    ops::head_norm(conv, qk, 2 * cc.n_k_head, cc.gdn_head, gdn_eps, gdn_scale, s);
-    if (y.alpha.type == F32 && y.beta.type == F32 && e <= 2048 && cc.dt_rank <= 64) {
-        if (!dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), mixed, e,
-                           alpha, beta, 64, cc.dt_rank, e, 1, 2, s))
-            return false;
-    } else if (y.alpha.type == y.beta.type) {
-        if (!gemv_dual(y.alpha.type, y.alpha.p, y.beta.p, mixed, alpha, beta, cc.dt_rank, e, s)) return false;
-    } else {
-        if (!gemv(y.alpha, mixed, alpha, cc.dt_rank, e) || !gemv(y.beta, mixed, beta, cc.dt_rank, e)) return false;
+    {
+        FragAqGuard aq(s);
+        if (!gemv(y.qkv, mixed, this->qkv, cc.qkv_w, e)) return false;
+        ops::conv_silu_head_norm(this->qkv, hist[static_cast<size_t>(l)], y.conv, conv, qk, cc.qkv_w,
+                                 2 * cc.n_k_head, cc.gdn_head, gdn_eps, gdn_scale, s);
+        if (y.alpha.type == F32 && y.beta.type == F32 && e <= 2048 && cc.dt_rank <= 64) {
+            if (!dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), mixed, e,
+                               alpha, beta, 64, cc.dt_rank, e, 1, 2, s))
+                return false;
+        } else if (y.alpha.type == y.beta.type) {
+            if (!gemv_dual(y.alpha.type, y.alpha.p, y.beta.p, mixed, alpha, beta, cc.dt_rank, e, s)) return false;
+        } else {
+            if (!gemv(y.alpha, mixed, alpha, cc.dt_rank, e) || !gemv(y.beta, mixed, beta, cc.dt_rank, e)) return false;
+        }
+        ops::gdn_scan(S[static_cast<size_t>(l)], qk, conv + 2 * qn, alpha, beta, y.dtb, y.ssm_a, o, cc.n_v_head,
+                      cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s);
+        if (!gemv(y.gate, mixed, z, vn, e)) return false;
     }
-    ops::gdn_scan(S[static_cast<size_t>(l)], qk, conv + 2 * qn, alpha, beta, y.dtb, y.ssm_a, o, cc.n_v_head,
-                  cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s);
-    if (!gemv(y.gate, mixed, z, vn, e)) return false;
     ops::gdn_gate(o, z, y.ssm_norm, gated, cc.n_v_head, cc.gdn_head, cc.eps, s, true);
     return gemv(y.out, gated, out, e, vn);
 }
@@ -1476,19 +1568,22 @@ bool Gpu::Impl::q4e_attn(int l, const float* mixed, float* out) {
     Layer& y = L[static_cast<size_t>(l)];
     const int e = cc.n_embd, qw = cc.n_head * cc.hd, kvw = cc.n_head_kv * cc.hd;
     const float attn_scale = static_cast<float>(1.0 / std::sqrt(double(cc.hd)));
-    if (!gemv(y.q, mixed, qfull, 2 * qw, e) || !gemv(y.k, mixed, kbuf, kvw, e)) return false;
-    // v may be the raw k projection (before k's norm and rope): the prep writes it to the cache unchanged.
-    const float* vsrc = vbuf;
-    if (y.v.p) {
-        if (!gemv(y.v, mixed, vbuf, kvw, e)) return false;
-    } else {
-        vsrc = kbuf;
+    {
+        FragAqGuard aq(stream);
+        if (!gemv(y.q, mixed, qfull, 2 * qw, e) || !gemv(y.k, mixed, kbuf, kvw, e)) return false;
+        // v may be the raw k projection (before k's norm and rope): the prep writes it to the cache unchanged.
+        const float* vsrc = vbuf;
+        if (y.v.p) {
+            if (!gemv(y.v, mixed, vbuf, kvw, e)) return false;
+        } else {
+            vsrc = kbuf;
+        }
+        (void)attn_scale;
+        q4e_prep(l, qfull, kbuf, vsrc, y.qn, y.kn, qbuf, d_args + 1, 1);
+        bool sparse = false;
+        if (y.iq.p && !q4e_qsa(l, mixed, e, 1, qsa_pos, d_args + 1, qbuf, qfull, attn, &sparse)) return false;
+        if (!sparse && !q4e_attend(l, qbuf, qfull, attn, attn_scr, d_args + 1, 1)) return false;
     }
-    (void)attn_scale;
-    q4e_prep(l, qfull, kbuf, vsrc, y.qn, y.kn, qbuf, d_args + 1, 1);
-    bool sparse = false;
-    if (y.iq.p && !q4e_qsa(l, mixed, e, 1, qsa_pos, d_args + 1, qbuf, qfull, attn, &sparse)) return false;
-    if (!sparse && !q4e_attend(l, qbuf, qfull, attn, attn_scr, d_args + 1, 1)) return false;
     return gemv(y.o, attn, out, e, qw);
 }
 
@@ -1497,8 +1592,6 @@ bool Gpu::Impl::q4e_attn(int l, const float* mixed, float* out) {
 // Writes out = sum_i w_i expert_i + sigmoid(g . mixed) * shared.
 // Defined below, beside ensure_q4e_rows: one batched launch where the input width is a whole number of 256-blocks,
 // one plain gemv a row otherwise. q4e_moe_rows (the window's MoE) needs it before its definition.
-void frag_aq_scope(cudaStream_t s, bool on);
-
 static bool q4e_gemv_rows(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride,
                           int n_out, int n_in, int T, cudaStream_t s);
 
@@ -1540,52 +1633,55 @@ bool Gpu::Impl::q4e_moe(int l) {
 
     Q4eClock& ck = Q4eClock::get();
     if (ck.on && l < 64) (void)cudaEventRecord(ck.out[static_cast<size_t>(l)], s);
-    if (!gemv(y.router, qq.mixed, rlog, cc.n_expert, e)) return false;
-    if (!dec::topk(rlog, cc.n_expert, nu, 1, ids, wts, s)) return false;
-    if (!q4e_bell(2 * l, l, ids, nu, qq.mixed, qq.host_x_d, e, 0)) return false;
-    // the next layer's likely experts, for the feeder's prefetch (behind the bell: the lane starts first)
-    if (qq.pf_n > 0 && !qq.resident && l + 1 < cc.n_layer_main) {
-        if (!gemv(L[size_t(l) + 1].router, qq.mixed, qq.pred_rlog, cc.n_expert, e) ||
-            !dec::topk(qq.pred_rlog, cc.n_expert, 16, 1, qq.pred_top, qq.pred_w, s))
-            return false;
-        q4e_pred_kernel<<<1, 32, 0, s>>>(qq.pred_top, qq.pred_d + size_t(l + 1) * 16, qq.flag_d + Q4e::kPred + l + 1, qq.d_seq);
-    }
-    if (Q4ePredict& ps = Q4ePredict::get(); ps.on && ps.ensure(cc.n_layer_main, cc.n_expert)) {
-        (void)cudaMemcpyAsync(ps.act + size_t(l) * 16, ids, sizeof(int32_t) * nu, cudaMemcpyDeviceToDevice, s);
-        if (l + 1 < cc.n_layer_main && (!gemv(L[size_t(l) + 1].router, qq.mixed, ps.rlog, cc.n_expert, e) ||
-                                        !dec::topk(ps.rlog, cc.n_expert, 16, 1, ps.pred + size_t(l + 1) * 16, ps.w, s)))
-            return false;
-    }
-
-    // The resident experts: gemv_experts over all nu selections with the split's slots as ids (a miss's -1 skips
-    // its slot), each product straight into its own row of `dn`.
-    const Q4e::Slab& sb = qq.slab[static_cast<size_t>(l)];
-    if (cudaMemsetAsync(dn, 0, sizeof(float) * e * nu, s) != cudaSuccess) return false;
-    if (sb.base) {
-        if (!limbo::cuda::gemv_experts_gate_up(y.geh.type, sb.base, sb.base + sb.ge, sb.blob, qq.d_sel, nu, qq.mixed, hbuf, nff, e,
-                                               s, 0, 0, ids, reinterpret_cast<const float*>(y.gsc.p),
-                                               reinterpret_cast<const float*>(y.usc.p))) {
-            if (!limbo::cuda::gemv_experts(y.geh.type, sb.base, sb.blob, qq.d_sel, nu, qq.mixed, 0, gbuf, nff, e, s) ||
-                !limbo::cuda::gemv_experts(y.ueh.type, sb.base + sb.ge, sb.blob, qq.d_sel, nu, qq.mixed, 0, ubuf, nff, e, s))
+    {
+        FragAqGuard aq(s);
+        if (!gemv(y.router, qq.mixed, rlog, cc.n_expert, e)) return false;
+        if (!dec::topk(rlog, cc.n_expert, nu, 1, ids, wts, s)) return false;
+        if (!q4e_bell(2 * l, l, ids, nu, qq.mixed, qq.host_x_d, e, 0)) return false;
+        // the next layer's likely experts, for the feeder's prefetch (behind the bell: the lane starts first)
+        if (qq.pf_n > 0 && !qq.resident && l + 1 < cc.n_layer_main) {
+            if (!gemv(L[size_t(l) + 1].router, qq.mixed, qq.pred_rlog, cc.n_expert, e) ||
+                !dec::topk(qq.pred_rlog, cc.n_expert, 16, 1, qq.pred_top, qq.pred_w, s))
                 return false;
-            if (y.gsc.p || y.usc.p)
-                q4e_scale_gu_kernel<<<dim3(static_cast<unsigned>((nff + 255) / 256), static_cast<unsigned>(nu)), 256, 0, s>>>(
-                    gbuf, ubuf, reinterpret_cast<const float*>(y.gsc.p), reinterpret_cast<const float*>(y.usc.p), ids, nff);
-            ops::swiglu(gbuf, ubuf, hbuf, nu * nff, s);
+            q4e_pred_kernel<<<1, 32, 0, s>>>(qq.pred_top, qq.pred_d + size_t(l + 1) * 16, qq.flag_d + Q4e::kPred + l + 1, qq.d_seq);
         }
-        if (!limbo::cuda::gemv_experts_down_fast(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel, nu, hbuf, dn, e, nff, s, ids,
-                                                 reinterpret_cast<const float*>(y.dsc.p))) {
-            if (!limbo::cuda::gemv_experts(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel, nu, hbuf, nff, dn, e, nff, s)) return false;
-            if (y.dsc.p)
-                q4e_scale_dn_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(nu)), 256, 0, s>>>(
-                    dn, reinterpret_cast<const float*>(y.dsc.p), ids, e);
+        if (Q4ePredict& ps = Q4ePredict::get(); ps.on && ps.ensure(cc.n_layer_main, cc.n_expert)) {
+            (void)cudaMemcpyAsync(ps.act + size_t(l) * 16, ids, sizeof(int32_t) * nu, cudaMemcpyDeviceToDevice, s);
+            if (l + 1 < cc.n_layer_main && (!gemv(L[size_t(l) + 1].router, qq.mixed, ps.rlog, cc.n_expert, e) ||
+                                            !dec::topk(ps.rlog, cc.n_expert, 16, 1, ps.pred + size_t(l + 1) * 16, ps.w, s)))
+                return false;
         }
-    }
-    // The shared expert, beside the lane: SwiGLU down through the sigmoid gate of ffn_gate_inp_shexp.
-    if (y.sgate.type == y.sup.type) {
-        if (!gemv_dual(y.sgate.type, y.sgate.p, y.sup.p, qq.mixed, gs, us, ns, e, s)) return false;
-    } else if (!gemv(y.sgate, qq.mixed, gs, ns, e) || !gemv(y.sup, qq.mixed, us, ns, e)) {
-        return false;
+
+        // The resident experts: gemv_experts over all nu selections with the split's slots as ids (a miss's -1 skips
+        // its slot), each product straight into its own row of `dn`.
+        const Q4e::Slab& sb = qq.slab[static_cast<size_t>(l)];
+        if (!qq.resident && qq.tail_skip > 0 && cudaMemsetAsync(dn, 0, sizeof(float) * e * nu, s) != cudaSuccess) return false;
+        if (sb.base) {
+            if (!limbo::cuda::gemv_experts_gate_up(y.geh.type, sb.base, sb.base + sb.ge, sb.blob, qq.d_sel, nu, qq.mixed, hbuf, nff, e,
+                                                   s, 0, 0, ids, reinterpret_cast<const float*>(y.gsc.p),
+                                                   reinterpret_cast<const float*>(y.usc.p))) {
+                if (!limbo::cuda::gemv_experts(y.geh.type, sb.base, sb.blob, qq.d_sel, nu, qq.mixed, 0, gbuf, nff, e, s) ||
+                    !limbo::cuda::gemv_experts(y.ueh.type, sb.base + sb.ge, sb.blob, qq.d_sel, nu, qq.mixed, 0, ubuf, nff, e, s))
+                    return false;
+                if (y.gsc.p || y.usc.p)
+                    q4e_scale_gu_kernel<<<dim3(static_cast<unsigned>((nff + 255) / 256), static_cast<unsigned>(nu)), 256, 0, s>>>(
+                        gbuf, ubuf, reinterpret_cast<const float*>(y.gsc.p), reinterpret_cast<const float*>(y.usc.p), ids, nff);
+                ops::swiglu(gbuf, ubuf, hbuf, nu * nff, s);
+            }
+            if (!limbo::cuda::gemv_experts_down_fast(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel, nu, hbuf, dn, e, nff, s, ids,
+                                                     reinterpret_cast<const float*>(y.dsc.p))) {
+                if (!limbo::cuda::gemv_experts(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel, nu, hbuf, nff, dn, e, nff, s)) return false;
+                if (y.dsc.p)
+                    q4e_scale_dn_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(nu)), 256, 0, s>>>(
+                        dn, reinterpret_cast<const float*>(y.dsc.p), ids, e);
+            }
+        }
+        // The shared expert, beside the lane: SwiGLU down through the sigmoid gate of ffn_gate_inp_shexp.
+        if (y.sgate.type == y.sup.type) {
+            if (!gemv_dual(y.sgate.type, y.sgate.p, y.sup.p, qq.mixed, gs, us, ns, e, s)) return false;
+        } else if (!gemv(y.sgate, qq.mixed, gs, ns, e) || !gemv(y.sup, qq.mixed, us, ns, e)) {
+            return false;
+        }
     }
     ops::swiglu(gs, us, hs, ns, s);
     if (!gemv(y.sdown, hs, shared, e, ns)) return false;
@@ -1596,12 +1692,14 @@ bool Gpu::Impl::q4e_moe(int l) {
     if (!qq.resident && !q4e_wait(Q4e::kDone + 2 * l, qq.ctl_d[0], qq.ctl_dev[0], Q4eCtl::kHead + nu)) return false;
     if (wi >= 0) (void)cudaEventRecord(ck.w1[wi], s);
     if (!qq.resident) {
-        const dim3 g1(static_cast<unsigned>((e + 255) / 256), Q4e::kDma), g2(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(nu));
-        q4e_scatter_kernel<<<g1, 256, 0, s>>>(dn, qq.dn_dma, qq.ctl_dev[0]->dma_idx, &qq.ctl_dev[0]->n_dma, e);
+        const dim3 g2(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(nu));
+        if (qq.dma_min > 0 || qq.pf_n > 0) {
+            const dim3 g1(static_cast<unsigned>((e + 255) / 256), Q4e::kDma);
+            q4e_scatter_kernel<<<g1, 256, 0, s>>>(dn, qq.dn_dma, qq.ctl_dev[0]->dma_idx, &qq.ctl_dev[0]->n_dma, e);
+        }
         q4e_scatter_kernel<<<g2, 256, 0, s>>>(dn, qq.host_dn_d, qq.ctl_dev[0]->miss_idx, &qq.ctl_dev[0]->n_miss, e);
     }
-    if (cudaMemsetAsync(qq.out, 0, sizeof(float) * e, s) != cudaSuccess) return false;
-    ops::moe_combine(qq.out, dn, wts, shared, sg, e, nu, s);
+    ops::moe_hc_combine_rows(qq.st, dn, nullptr, wts, shared, sg, qq.inj, qq.hc, e, nu, 1, 1.0f / float(qq.hc), s);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1614,8 +1712,12 @@ void Gpu::Impl::q4e_prefetch(int l1) {
     const uint32_t want = qq.seq;
     const uint32_t* f = qq.flag_h + Q4e::kPred + l1;
     const auto t0 = std::chrono::steady_clock::now();
-    while (__atomic_load_n(f, __ATOMIC_ACQUIRE) != want)
+    while (__atomic_load_n(f, __ATOMIC_ACQUIRE) != want) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
         if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(300)) return;
+    }
     Q4e::Slab& sb = qq.slab[size_t(l1)];
     if (!sb.ram || !sb.slot_of) return;
     const int set = l1 & 1;
@@ -1836,12 +1938,12 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
     if (y.ple_key.p) {
         const int ew = qq.n_heads * qq.np;
         if (g == 0 && !I.q4e_wait(Q4e::kPle + pb, qq.emb_hd[pb], qrw.emb, T * ew)) return false;
-        frag_aq_scope(s, true);
-        const bool ple_ok =
-            q4e_gemv_rows(y.ple_key.type, y.ple_key.p, qrw.emb + R * ew, ew, qrw.pkey + R * pitch, pitch, pitch, ew, n, s) &&
-            q4e_gemv_rows(y.ple_value.type, y.ple_value.p, qrw.emb + R * ew, ew, qrw.pval + R * e, e, e, ew, n, s);
-        frag_aq_scope(s, false);
-        if (!ple_ok) return false;
+        {
+            FragAqGuard aq(s);
+            if (!q4e_gemv_rows(y.ple_key.type, y.ple_key.p, qrw.emb + R * ew, ew, qrw.pkey + R * pitch, pitch, pitch, ew, n, s) ||
+                !q4e_gemv_rows(y.ple_value.type, y.ple_value.p, qrw.emb + R * ew, ew, qrw.pval + R * e, e, e, ew, n, s))
+                return false;
+        }
         ops::ple_gate_rows(qrw.pkey + R * pitch, st, qrw.pval + R * e, y.ple_gk, y.ple_gq, qrw.pgated + R * pitch, hc, e, n, eps, s);
         if (!dec::rmsnorm(qrw.pgated + R * pitch, y.ple_gc, qrw.pnrm + R * pitch, e, eps, n, s, pitch, pitch, hc)) return false;
         if (!batched) {
@@ -1872,83 +1974,85 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
     if (y.full) {
         float *qfull = qrw.qfull + R * 2 * qw, *kbuf = qrw.kbuf + R * kvw, *vbuf = qrw.vbuf + R * kvw, *qbuf = qrw.qbuf + R * qw,
               *attn = qrw.attn + R * qw;
-        frag_aq_scope(s, true);
-        bool qkv_ok = q4e_gemv_rows(y.q.type, y.q.p, mixed, e, qfull, 2 * qw, 2 * qw, e, n, s) &&
-                      q4e_gemv_rows(y.k.type, y.k.p, mixed, e, kbuf, kvw, kvw, e, n, s);
-        // v may be the raw k projection (before k's norm and rope): the prep writes it to the cache unchanged.
-        const float* vsrc = vbuf;
-        if (qkv_ok && y.v.p) {
-            qkv_ok = q4e_gemv_rows(y.v.type, y.v.p, mixed, e, vbuf, kvw, kvw, e, n, s);
-            frag_aq_scope(s, false);
-            if (!qkv_ok) return false;
-        } else {
-            frag_aq_scope(s, false);
-            if (!qkv_ok) return false;
-            vsrc = kbuf;
-        }
-        if (!batched) {
-            I.q4e_prep(l, qfull, kbuf, vsrc, y.qn, y.kn, qbuf, pd, n);
-            bool sparse = false;
-            if (y.iq.p && !I.q4e_qsa(l, mixed, e, n, pos0 + r0, pd, qbuf, qfull, attn, &sparse)) return false;
-            if (!sparse && !I.q4e_attend(l, qbuf, qfull, attn, qrw.attn_scr, pd, n)) return false;
-        } else {
-            for (int k = 0; k < qrw.n_runs; ++k) {
-                const Q4eRows::Run& u = qrw.runs[k];
-                if (u.r0 < r0 || u.r0 >= r0 + n) continue;
-                if (!select(u.slot)) return false;  // its page table and its indexer
-                const int* pb_ = qrw.d_args + 2 * u.r0 + 1;
-                const size_t T_ = size_t(u.r0 - r0);
-                I.q4e_prep(l, qfull + T_ * 2 * qw, kbuf + T_ * kvw, vsrc + T_ * kvw, y.qn, y.kn, qbuf + T_ * qw, pb_, u.n);
+        {
+            FragAqGuard aq(s);
+            if (!q4e_gemv_rows(y.q.type, y.q.p, mixed, e, qfull, 2 * qw, 2 * qw, e, n, s) ||
+                !q4e_gemv_rows(y.k.type, y.k.p, mixed, e, kbuf, kvw, kvw, e, n, s))
+                return false;
+            // v may be the raw k projection (before k's norm and rope): the prep writes it to the cache unchanged.
+            const float* vsrc = vbuf;
+            if (y.v.p) {
+                if (!q4e_gemv_rows(y.v.type, y.v.p, mixed, e, vbuf, kvw, kvw, e, n, s)) return false;
+            } else {
+                vsrc = kbuf;
+            }
+            if (!batched) {
+                I.q4e_prep(l, qfull, kbuf, vsrc, y.qn, y.kn, qbuf, pd, n);
                 bool sparse = false;
-                if (y.iq.p && !I.q4e_qsa(l, mixed + T_ * e, e, u.n, u.pos, pb_, qbuf + T_ * qw, qfull + T_ * 2 * qw, attn + T_ * qw, &sparse))
-                    return false;
-                if (!sparse && !I.q4e_attend(l, qbuf + T_ * qw, qfull + T_ * 2 * qw, attn + T_ * qw, qrw.attn_scr, pb_, u.n)) return false;
+                if (y.iq.p && !I.q4e_qsa(l, mixed, e, n, pos0 + r0, pd, qbuf, qfull, attn, &sparse)) return false;
+                if (!sparse && !I.q4e_attend(l, qbuf, qfull, attn, qrw.attn_scr, pd, n)) return false;
+            } else {
+                for (int k = 0; k < qrw.n_runs; ++k) {
+                    const Q4eRows::Run& u = qrw.runs[k];
+                    if (u.r0 < r0 || u.r0 >= r0 + n) continue;
+                    if (!select(u.slot)) return false;  // its page table and its indexer
+                    const int* pb_ = qrw.d_args + 2 * u.r0 + 1;
+                    const size_t T_ = size_t(u.r0 - r0);
+                    I.q4e_prep(l, qfull + T_ * 2 * qw, kbuf + T_ * kvw, vsrc + T_ * kvw, y.qn, y.kn, qbuf + T_ * qw, pb_, u.n);
+                    bool sparse = false;
+                    if (y.iq.p && !I.q4e_qsa(l, mixed + T_ * e, e, u.n, u.pos, pb_, qbuf + T_ * qw, qfull + T_ * 2 * qw, attn + T_ * qw, &sparse))
+                        return false;
+                    if (!sparse && !I.q4e_attend(l, qbuf + T_ * qw, qfull + T_ * 2 * qw, attn + T_ * qw, qrw.attn_scr, pb_, u.n)) return false;
+                }
             }
         }
         if (!q4e_gemv_rows(y.o.type, y.o.p, attn, qw, qrw.out + R * e, e, e, qw, n, s)) return false;
     } else {
         // This layer's own conv input (commit replays layer by layer); the second group's conv reads the first's rows.
         float* qkvbuf = qrw.qkvk + size_t(l) * size_t(row_cap) * size_t(cc.qkv_w);
-        if (!q4e_gemv_rows(y.qkv.type, y.qkv.p, mixed, e, qkvbuf + R * cc.qkv_w, cc.qkv_w, cc.qkv_w, e, n, s)) return false;
-        if (!batched) {
-            ops::conv_silu_rows(qkvbuf, I.hist[size_t(l)], y.conv, qrw.conv, cc.qkv_w, r0 + n, s, write_back && r0 + n == T, r0);
-        } else {
-            int k0 = 0, nk = 0;
-            q4e_group_runs(r0, n, &k0, &nk);
-            ops::conv_silu_runs(static_cast<const ops::RunState*>(qrw.d_runs) + size_t(l) * kQ4eBatch + k0, nk, qkvbuf, y.conv, qrw.conv,
-                                cc.qkv_w, s);
+        {
+            FragAqGuard aq(s);
+            if (!q4e_gemv_rows(y.qkv.type, y.qkv.p, mixed, e, qkvbuf + R * cc.qkv_w, cc.qkv_w, cc.qkv_w, e, n, s)) return false;
+            if (!batched) {
+                ops::conv_silu_rows(qkvbuf, I.hist[size_t(l)], y.conv, qrw.conv, cc.qkv_w, r0 + n, s, write_back && r0 + n == T, r0);
+            } else {
+                int k0 = 0, nk = 0;
+                q4e_group_runs(r0, n, &k0, &nk);
+                ops::conv_silu_runs(static_cast<const ops::RunState*>(qrw.d_runs) + size_t(l) * kQ4eBatch + k0, nk, qkvbuf, y.conv, qrw.conv,
+                                    cc.qkv_w, s);
+            }
+            ops::head_norm_rows(qrw.conv + R * cc.qkv_w, cc.qkv_w, qrw.qk + R * qkn_w, qkn_w, n, 2 * cc.n_k_head, cc.gdn_head, gdn_eps,
+                                gdn_scale, s);
+            // This layer's own alpha/beta slot (commit reads it back, coef'd).
+            const int ab_stride = 2 * cc.dt_rank;
+            float* al = qrw.ab + size_t(l) * size_t(row_cap) * ab_stride + R * ab_stride;
+            float* be = al + cc.dt_rank;
+            if (y.alpha.type == F32 && y.beta.type == F32 && e <= 2048 && cc.dt_rank <= 64) {
+                for (int at = 0; at < n; at += dec::kMaxRows)
+                    if (!dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), mixed + size_t(at) * e,
+                                       e, al + size_t(at) * ab_stride, be + size_t(at) * ab_stride, ab_stride, cc.dt_rank, e,
+                                       std::min(dec::kMaxRows, n - at), 2, s))
+                        return false;
+            } else if (!q4e_gemv_rows(y.alpha.type, y.alpha.p, mixed, e, al, ab_stride, cc.dt_rank, e, n, s) ||
+                       !q4e_gemv_rows(y.beta.type, y.beta.p, mixed, e, be, ab_stride, cc.dt_rank, e, n, s)) {
+                return false;
+            }
+            ops::gdn_coef_rows(al, be, ab_stride, y.dtb, y.ssm_a, n, cc.dt_rank, s);
+            // a split window that does not write back: the first group leaves its state in Stmp, the second starts there
+            float* S_in = split && r0 > 0 && !write_back ? qrw.Stmp : I.S[size_t(l)];
+            float* S_out = split && r0 == 0 && !write_back ? qrw.Stmp : nullptr;
+            if (!batched) {
+                ops::gdn_scan_rows(S_in, qrw.qk + R * qkn_w, qkn_w, qrw.conv + R * cc.qkv_w + 2 * qn, cc.qkv_w, al, be, ab_stride,
+                                   qrw.o + R * vn, vn, n, cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s, write_back, S_out);
+            } else {
+                int k0 = 0, nk = 0;
+                q4e_group_runs(r0, n, &k0, &nk);
+                ops::gdn_scan_runs(static_cast<const ops::RunState*>(qrw.d_runs) + size_t(l) * kQ4eBatch + k0, nk, qrw.qk, qkn_w,
+                                   qrw.conv + 2 * qn, cc.qkv_w, al - size_t(r0) * ab_stride, be - size_t(r0) * ab_stride, ab_stride, qrw.o, vn,
+                                   cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s);
+            }
+            if (!q4e_gemv_rows(y.gate.type, y.gate.p, mixed, e, qrw.z + R * vn, vn, vn, e, n, s)) return false;
         }
-        ops::head_norm_rows(qrw.conv + R * cc.qkv_w, cc.qkv_w, qrw.qk + R * qkn_w, qkn_w, n, 2 * cc.n_k_head, cc.gdn_head, gdn_eps,
-                            gdn_scale, s);
-        // This layer's own alpha/beta slot (commit reads it back, coef'd).
-        const int ab_stride = 2 * cc.dt_rank;
-        float* al = qrw.ab + size_t(l) * size_t(row_cap) * ab_stride + R * ab_stride;
-        float* be = al + cc.dt_rank;
-        if (y.alpha.type == F32 && y.beta.type == F32 && e <= 2048 && cc.dt_rank <= 64) {
-            for (int at = 0; at < n; at += dec::kMaxRows)
-                if (!dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), mixed + size_t(at) * e,
-                                   e, al + size_t(at) * ab_stride, be + size_t(at) * ab_stride, ab_stride, cc.dt_rank, e,
-                                   std::min(dec::kMaxRows, n - at), 2, s))
-                    return false;
-        } else if (!q4e_gemv_rows(y.alpha.type, y.alpha.p, mixed, e, al, ab_stride, cc.dt_rank, e, n, s) ||
-                   !q4e_gemv_rows(y.beta.type, y.beta.p, mixed, e, be, ab_stride, cc.dt_rank, e, n, s)) {
-            return false;
-        }
-        ops::gdn_coef_rows(al, be, ab_stride, y.dtb, y.ssm_a, n, cc.dt_rank, s);
-        // a split window that does not write back: the first group leaves its state in Stmp, the second starts there
-        float* S_in = split && r0 > 0 && !write_back ? qrw.Stmp : I.S[size_t(l)];
-        float* S_out = split && r0 == 0 && !write_back ? qrw.Stmp : nullptr;
-        if (!batched) {
-            ops::gdn_scan_rows(S_in, qrw.qk + R * qkn_w, qkn_w, qrw.conv + R * cc.qkv_w + 2 * qn, cc.qkv_w, al, be, ab_stride,
-                               qrw.o + R * vn, vn, n, cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s, write_back, S_out);
-        } else {
-            int k0 = 0, nk = 0;
-            q4e_group_runs(r0, n, &k0, &nk);
-            ops::gdn_scan_runs(static_cast<const ops::RunState*>(qrw.d_runs) + size_t(l) * kQ4eBatch + k0, nk, qrw.qk, qkn_w,
-                               qrw.conv + 2 * qn, cc.qkv_w, al - size_t(r0) * ab_stride, be - size_t(r0) * ab_stride, ab_stride, qrw.o, vn,
-                               cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s);
-        }
-        if (!q4e_gemv_rows(y.gate.type, y.gate.p, mixed, e, qrw.z + R * vn, vn, vn, e, n, s)) return false;
         // sigmoid_z = true (q4e's gate), not the silu(z) of gdn_gate_rows' default
         ops::gdn_gate_rows(qrw.o + R * vn, qrw.z + R * vn, y.ssm_norm, qrw.gated + R * vn, n * cc.n_v_head, cc.gdn_head, cc.eps, s, true);
         if (!q4e_gemv_rows(y.out.type, y.out.p, qrw.gated + R * vn, vn, qrw.out + R * e, e, e, vn, n, s)) return false;
@@ -1960,41 +2064,43 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
     if (ck.on && g == 0 && l < 64) (void)cudaEventRecord(ck.out[static_cast<size_t>(l)], s);
     const int np = n * nu;
     const size_t P0 = R * nu;
-    if (!q4e_gemv_rows(y.router.type, y.router.p, mixed, e, qrw.rlog + R * ne, ne, ne, e, n, s) ||
-        !dec::topk(qrw.rlog + R * ne, ne, nu, n, qrw.ids + P0, qrw.wts + P0, s) ||
-        !q4e_bell(2 * l + g, l, qrw.ids + P0, np, mixed, qrw.post_d + R * e, n * e, int(P0)))
-        return false;
-    // the resident experts: pair p = t * nu + i reads its row (x_group nu), a miss's -1 skips it, products land in its row of dn
-    const Q4e::Slab& sb = qq.slab[size_t(l)];
-    if (cudaMemsetAsync(qrw.dn + P0 * e, 0, sizeof(float) * size_t(np) * size_t(e), s) != cudaSuccess) return false;
-    if (sb.base) {
-        float *gb = qrw.gbuf + P0 * nff, *ub = qrw.ubuf + P0 * nff, *hb = qrw.hbuf + P0 * nff;
-        if (!limbo::cuda::gemv_experts_gate_up(y.geh.type, sb.base, sb.base + sb.ge, sb.blob, qq.d_sel + P0, np, mixed, hb, nff, e,
-                                               s, nu, e, qrw.ids + P0, reinterpret_cast<const float*>(y.gsc.p),
-                                               reinterpret_cast<const float*>(y.usc.p))) {
-            if (!limbo::cuda::gemv_experts(y.geh.type, sb.base, sb.blob, qq.d_sel + P0, np, mixed, e, gb, nff, e, s, nu) ||
-                !limbo::cuda::gemv_experts(y.ueh.type, sb.base + sb.ge, sb.blob, qq.d_sel + P0, np, mixed, e, ub, nff, e, s, nu))
-                return false;
-            if (y.gsc.p || y.usc.p)
-                q4e_scale_gu_kernel<<<dim3(static_cast<unsigned>((nff + 255) / 256), static_cast<unsigned>(np)), 256, 0, s>>>(
-                    gb, ub, reinterpret_cast<const float*>(y.gsc.p), reinterpret_cast<const float*>(y.usc.p), qrw.ids + P0, nff);
-            ops::swiglu(gb, ub, hb, np * nff, s);
+    {
+        FragAqGuard aq(s);
+        if (!q4e_gemv_rows(y.router.type, y.router.p, mixed, e, qrw.rlog + R * ne, ne, ne, e, n, s) ||
+            !dec::topk(qrw.rlog + R * ne, ne, nu, n, qrw.ids + P0, qrw.wts + P0, s) ||
+            !q4e_bell(2 * l + g, l, qrw.ids + P0, np, mixed, qrw.post_d + R * e, n * e, int(P0)))
+            return false;
+        // the resident experts: pair p = t * nu + i reads its row (x_group nu), a miss's -1 skips it, products land in its row of dn
+        const Q4e::Slab& sb = qq.slab[size_t(l)];
+        if (!qq.resident && qq.tail_skip > 0 && cudaMemsetAsync(qrw.dn + P0 * e, 0, sizeof(float) * size_t(np) * size_t(e), s) != cudaSuccess)
+            return false;
+        if (sb.base) {
+            float *gb = qrw.gbuf + P0 * nff, *ub = qrw.ubuf + P0 * nff, *hb = qrw.hbuf + P0 * nff;
+            if (!limbo::cuda::gemv_experts_gate_up(y.geh.type, sb.base, sb.base + sb.ge, sb.blob, qq.d_sel + P0, np, mixed, hb, nff, e,
+                                                   s, nu, e, qrw.ids + P0, reinterpret_cast<const float*>(y.gsc.p),
+                                                   reinterpret_cast<const float*>(y.usc.p))) {
+                if (!limbo::cuda::gemv_experts(y.geh.type, sb.base, sb.blob, qq.d_sel + P0, np, mixed, e, gb, nff, e, s, nu) ||
+                    !limbo::cuda::gemv_experts(y.ueh.type, sb.base + sb.ge, sb.blob, qq.d_sel + P0, np, mixed, e, ub, nff, e, s, nu))
+                    return false;
+                if (y.gsc.p || y.usc.p)
+                    q4e_scale_gu_kernel<<<dim3(static_cast<unsigned>((nff + 255) / 256), static_cast<unsigned>(np)), 256, 0, s>>>(
+                        gb, ub, reinterpret_cast<const float*>(y.gsc.p), reinterpret_cast<const float*>(y.usc.p), qrw.ids + P0, nff);
+                ops::swiglu(gb, ub, hb, np * nff, s);
+            }
+            if (!limbo::cuda::gemv_experts_down_fast(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel + P0, np, hb, qrw.dn + P0 * e,
+                                                     e, nff, s, qrw.ids + P0, reinterpret_cast<const float*>(y.dsc.p))) {
+                if (!limbo::cuda::gemv_experts(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel + P0, np, hb, nff, qrw.dn + P0 * e, e, nff, s))
+                    return false;
+                if (y.dsc.p)
+                    q4e_scale_dn_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(np)), 256, 0, s>>>(
+                        qrw.dn + P0 * e, reinterpret_cast<const float*>(y.dsc.p), qrw.ids + P0, e);
+            }
         }
-        if (!limbo::cuda::gemv_experts_down_fast(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel + P0, np, hb, qrw.dn + P0 * e,
-                                                 e, nff, s, qrw.ids + P0, reinterpret_cast<const float*>(y.dsc.p))) {
-            if (!limbo::cuda::gemv_experts(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel + P0, np, hb, nff, qrw.dn + P0 * e, e, nff, s))
-                return false;
-            if (y.dsc.p)
-                q4e_scale_dn_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(np)), 256, 0, s>>>(
-                    qrw.dn + P0 * e, reinterpret_cast<const float*>(y.dsc.p), qrw.ids + P0, e);
-        }
+        // the shared expert, beside the lane
+        if (!q4e_gemv_rows(y.sgate.type, y.sgate.p, mixed, e, qrw.gs + R * ns, ns, ns, e, n, s) ||
+            !q4e_gemv_rows(y.sup.type, y.sup.p, mixed, e, qrw.us + R * ns, ns, ns, e, n, s))
+            return false;
     }
-    // the shared expert, beside the lane
-    frag_aq_scope(s, true);
-    const bool sh_ok = q4e_gemv_rows(y.sgate.type, y.sgate.p, mixed, e, qrw.gs + R * ns, ns, ns, e, n, s) &&
-                       q4e_gemv_rows(y.sup.type, y.sup.p, mixed, e, qrw.us + R * ns, ns, ns, e, n, s);
-    frag_aq_scope(s, false);
-    if (!sh_ok) return false;
     ops::swiglu(qrw.gs + R * ns, qrw.us + R * ns, qrw.hs + R * ns, n * ns, s);
     if (!q4e_gemv_rows(y.sdown.type, y.sdown.p, qrw.hs + R * ns, ns, qrw.shared + R * e, e, e, ns, n, s)) return false;
     ops::shexp_gate_rows(y.shgate, mixed, qrw.sg + R, e, n, s);
@@ -2018,8 +2124,8 @@ bool Gpu::Impl::q4e_rows_back(int l, int r0, int n, int g) {
         q4e_scatter_kernel<<<gs, 256, 0, s>>>(qrw.dn, qrw.dn_hd + P0 * e, qq.ctl_dev[g]->miss_idx, &qq.ctl_dev[g]->n_miss, e);
     }
     if (wi >= 0) (void)cudaEventRecord(ck.w1[wi], s);
-    ops::moe_combine_rows(qrw.out + R * e, qrw.dn, qrw.d_pair + P0, qrw.wts + P0, qrw.shared + R * e, qrw.sg + R, e, nu, n, s, true);
-    ops::hc_combine_rows(qrw.st + R * size_t(hc) * e, qrw.out + R * e, qrw.inj + R * hc, hc, e, n, 1.0f / float(hc), s);
+    ops::moe_hc_combine_rows(qrw.st + R * size_t(hc) * e, qrw.dn, qrw.d_pair + P0, qrw.wts + P0, qrw.shared + R * e,
+                             qrw.sg + R, qrw.inj + R * hc, hc, e, nu, n, 1.0f / float(hc), s);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2167,10 +2273,9 @@ bool Gpu::Impl::step_q4e(int32_t token, int pos, bool head) {
     for (const Layer& y : I.L)
         if (y.ple_key.p) has_ple = true;
     const int pb = int(sq & 1u);
-    std::future<void> ple_rows;
+    PleJoinGuard ple_guard(has_ple);
     if (has_ple)
-        ple_rows = std::async(std::launch::async, [&I, token, pos, pb, sq]() {
-            q4e_unpin_this_thread();
+        PleWorker::instance().submit([&I, token, pos, pb, sq]() {
             I.q4e_ple_rows(token, pos, I.q.emb_h[pb]);
             __atomic_store_n(I.q.flag_h + Q4e::kPle + pb, sq, __ATOMIC_RELEASE);
         });
@@ -2195,8 +2300,11 @@ bool Gpu::Impl::step_q4e(int32_t token, int pos, bool head) {
         if (y.ple_key.p) {
             if (!I.q4e_wait(Q4e::kPle + pb, qq.emb_hd[pb], qq.emb, qq.n_heads * qq.np)) return fail();
             const int hcd = hc * e;
-            if (!gemv(y.ple_key, qq.emb, qq.pkey, hcd, qq.n_heads * qq.np)) return fail();
-            if (!gemv(y.ple_value, qq.emb, qq.pval, e, qq.n_heads * qq.np)) return fail();
+            {
+                FragAqGuard aq(s);
+                if (!gemv(y.ple_key, qq.emb, qq.pkey, hcd, qq.n_heads * qq.np)) return fail();
+                if (!gemv(y.ple_value, qq.emb, qq.pval, e, qq.n_heads * qq.np)) return fail();
+            }
             ops::ple_gate(qq.pkey, qq.st, qq.pval, y.ple_gk, y.ple_gq, qq.pgated, hc, e, static_cast<float>(cc.eps), s);
             if (!dec::rmsnorm(qq.pgated, y.ple_gc, qq.pnrm, e, static_cast<float>(cc.eps), 1, s, 0, 0, hc)) return fail();
             ops::ple_conv_silu(qq.pnrm, qq.phist, y.ple_conv, qq.pconv, hcd, qq.kern, qq.ngram, s);
@@ -2213,10 +2321,9 @@ bool Gpu::Impl::step_q4e(int32_t token, int pos, bool head) {
         }
         ops::hc_combine(qq.st, qq.out, qq.inj, hc, e, inv_hc, s);
 
-        // The FFN half: HC read, the MoE's device half, HC write; then the feeder serves the layer before.
+        // The FFN half: HC read, the MoE's device half (which fuses moe_combine + hc_combine into qq.st); then the feeder serves the layer before.
         if (!I.q4e_hc_read(y.hcf, qq.st)) return fail();
         if (!I.q4e_moe(l)) return fail();
-        ops::hc_combine(qq.st, qq.out, qq.inj, hc, e, inv_hc, s);
         if (ck.on) ck.launch += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_launch).count();
         if (l > 0 && !I.q4e_moe_serve(l - 1)) return fail();
     }
@@ -2312,10 +2419,9 @@ bool Gpu::Impl::ensure_q4e_rows() {
     // pinned, because the ids and the tile come back over PCIe every layer and a pageable D2H makes the driver
     // stage the copy (0.57 ms measured, against 0.1 ms for the stream sync that follows it).
     const size_t npair = size_t(row_cap) * size_t(cc.n_used);
-    if (!qrw.d_pair && !(qrw.d_pair = dalloc<int32_t>(npair))) return false;
-    if (!qrw.d_pair) return false;
-    // The combine's pos_of: `dn` is [T * n_used][n_embd] and a pair's index IS its row of it.
-    {
+    if (!qrw.d_pair) {
+        if (!(qrw.d_pair = dalloc<int32_t>(npair))) return false;
+        // The combine's pos_of: `dn` is [T * n_used][n_embd] and a pair's index IS its row of it.
         std::vector<int32_t> ident(npair);
         for (size_t i = 0; i < npair; ++i) ident[i] = static_cast<int32_t>(i);
         if (cudaMemcpy(qrw.d_pair, ident.data(), npair * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
@@ -2336,8 +2442,6 @@ bool Gpu::Impl::ensure_q4e_rows() {
 }
 
 // gemv over T rows.
-void frag_aq_scope(cudaStream_t s, bool on);
-
 static bool q4e_gemv_rows(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride,
                           int n_out, int n_in, int T, cudaStream_t s) {
     return limbo::cuda::gemv_many(type, W, x, x_stride, y, y_stride, n_out, n_in, T, false, s);
@@ -2476,12 +2580,12 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
     for (const Layer& y : I.L)
         if (y.ple_key.p) has_ple = true;
     const int pb = int(sq & 1u);
-    std::future<void> ple_rows;
+    PleJoinGuard ple_guard(has_ple);
     if (has_ple) {
-        // on a host thread into a mapped buffer, as the single step does; the block's layer waits for the flag
+        // on the persistent host worker into a mapped buffer, as the single step does; the block's layer waits for the flag
         std::array<int32_t, kQ4eRows> tk{};
         for (int t = 0; t < T; ++t) tk[size_t(t)] = tokens[t];
-        ple_rows = std::async(std::launch::async, [&I, tk, T, pos0, pb, sq]() {
+        PleWorker::instance().submit([&I, tk, T, pos0, pb, sq]() {
             const int ew = I.q.n_heads * I.q.np;
             for (int t = 0; t < T; ++t) I.q4e_ple_rows(tk[size_t(t)], pos0 + t, I.q.emb_h[pb] + size_t(t) * size_t(ew));
             __atomic_store_n(I.q.flag_h + Q4e::kPle + pb, sq, __ATOMIC_RELEASE);
@@ -2489,7 +2593,7 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
     }
 
     if (!embed_rows(I.embd.type, I.embd.p, qrw.d_tok, T, qrw.x, e, s)) return false;
-    for (int t = 0; t < T; ++t) ops::stack_fill(qrw.st + size_t(t) * pitch, qrw.x + size_t(t) * e, hc, e, s);
+    ops::stack_fill_rows(qrw.st, qrw.x, hc, e, T, s);
     // The PLE conv's history is one row's worth shared across the window's rows. The window runs on its own copy
     // so that a rejected row cannot move what a single token left behind -- and it must be SEEDED from the real
     // one, or the window's PLE conv reads whatever the carve left in that buffer. launch_q4e_commit advances the
@@ -2630,11 +2734,11 @@ bool Gpu::Impl::step_q4e_batch(const int* seq, const int32_t* tokens, const int*
     for (const Layer& y : I.L)
         if (y.ple_key.p) has_ple = true;
     const int pb = int(sq & 1u);
-    std::future<void> ple_rows;
+    PleJoinGuard ple_guard(has_ple);
     if (has_ple) {
         std::array<int32_t, kQ4eBatch> tk{};
         for (int b = 0; b < B; ++b) tk[size_t(b)] = tokens[b];
-        ple_rows = std::async(std::launch::async, [&I, tk, ps, hist, B, pb, sq]() {
+        PleWorker::instance().submit([&I, tk, ps, hist, B, pb, sq]() {
             const int ew = I.q.n_heads * I.q.np;
             for (int b = 0; b < B; ++b)
                 I.q4e_ple_rows(tk[size_t(b)], ps[size_t(b)], I.q.emb_h[pb] + size_t(b) * size_t(ew), true, hist[size_t(b)]);
@@ -2642,7 +2746,7 @@ bool Gpu::Impl::step_q4e_batch(const int* seq, const int32_t* tokens, const int*
         });
     }
     if (!embed_rows(I.embd.type, I.embd.p, qrw.d_tok, B, qrw.x, e, s)) return false;
-    for (int b = 0; b < B; ++b) ops::stack_fill(qrw.st + size_t(b) * pitch, qrw.x + size_t(b) * e, hc, e, s);
+    ops::stack_fill_rows(qrw.st, qrw.x, hc, e, B, s);
     if (!qq.eheat.empty())
         for (int b = 0; b < B; ++b) I.q4e_cache_decay();
 

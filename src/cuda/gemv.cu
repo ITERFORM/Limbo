@@ -1157,6 +1157,7 @@ bool staged_cols(uint32_t type, const GemvArgs& a, int C, cudaStream_t s) {
         case kQ2_0: return launch_staged_cols<kQ2_0>(a, C, s);
         case kMXFP4: return launch_staged_cols<kMXFP4>(a, C, s);
         case kNVFP4: return launch_staged_cols<kNVFP4>(a, C, s);
+        case kTQP6: return launch_staged_cols<kTQP6>(a, C, s);
         default: return false;
     }
 }
@@ -1406,6 +1407,13 @@ bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float
         case kIQ4_NL: return dispatch_cols<kIQ4_NL>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
         case kQ5_K: return dispatch_cols<kQ5_K>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
         case kQ4_K: return dispatch_cols<kQ4_K>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
+        case kIQ2_XXS: return dispatch_cols<kIQ2_XXS>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
+        case kIQ2_XS: return dispatch_cols<kIQ2_XS>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
+        case kIQ1_S: return dispatch_cols<kIQ1_S>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
+        case kIQ1_M: return dispatch_cols<kIQ1_M>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
+        case kMXFP4: return dispatch_cols<kMXFP4>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
+        case kNVFP4: return dispatch_cols<kNVFP4>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
+        case kTQP6: return dispatch_cols<kTQP6>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
         default: break;
     }
     // the remaining formats: one launch per column (each column is the single-column product, so the bits do not depend on C)
@@ -1539,8 +1547,11 @@ bool gemv_dual(uint32_t type, const void* W0, const void* W1, const float* x, fl
     if (!operands_ok(type, n_in, n_out)) return false;
     const int n_tail = n_in % 256;
     if (n_tail % 8 != 0) return false;
-    if (frag_takes(type, n_in, n_out, s))
-        return frag_cols(type, W0, x, n_in, y0, n_out, n_out, n_in, 1, false, s) && frag_cols(type, W1, x, n_in, y1, n_out, n_out, n_in, 1, false, s);
+    if (frag_takes(type, n_in, n_out, s)) {
+        FragAqGuard aq(s);
+        return frag_cols(type, W0, x, n_in, y0, n_out, n_out, n_in, 1, false, s) &&
+               frag_cols(type, W1, x, n_in, y1, n_out, n_out, n_in, 1, false, s);
+    }
     const bool ax = x_aligned(x);
     if (ax && type == kQ6_K && n_tail == 0 && q6k_launch(W0, W1, x, nullptr, 0, y0, y1, 0, n_out, n_in, 1, false, 2, s)) return true;
     GemvArgs a{};

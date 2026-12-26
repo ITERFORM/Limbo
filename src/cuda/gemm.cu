@@ -259,6 +259,22 @@ __global__ void act_quant_kernel(const float* x, int64_t x_stride, int rows, int
     quant_block<NT>(x[row * x_stride + b * 32 + lane], lane, row, b, rows, K, q, sc, sums);
 }
 
+// Fused silu(g) * u + act_quant in one pass: eliminates ops::swiglu launch and f.h global round-trip.
+template <int NT>
+__global__ void swiglu_act_quant_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                        int64_t stride, int rows, int K, int8_t* q, float* sc, float* sums) {
+    const int nb = K / 32;
+    const int64_t gw = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (gw >= static_cast<int64_t>(rows) * nb) return;
+    const int64_t row = gw / nb;
+    const int b = static_cast<int>(gw % nb);
+    const int64_t idx = row * stride + b * 32 + lane;
+    const float gv = g[idx];
+    const float v = (gv / (1.0f + expf(-gv))) * u[idx];
+    quant_block<NT>(v, lane, row, b, rows, K, q, sc, sums);
+}
+
 // rmsnorm_rows_kernel (ops_rows.cu) and the quantiser of its output in one pass: one block of 256 threads per row, the
 // sum of squares in double over the same element order, y written as the norm does, and a warp quantises each block
 // of 32 of y straight from the registers. Same values as the two kernels, one launch and one pass less.
@@ -337,14 +353,47 @@ bool ext_launch(uint32_t type, const Args& a, int nt, int bm, int mode, dim3 gri
 // The path depends on format, width and stream only, never on the row count: a step and every window share the bits.
 namespace {
 
-__global__ void ksplit_reduce_kernel(const float* part, int S, int T, int n_out, float* y, int ldy, bool accumulate) {
+__global__ void ksplit_reduce_kernel(const float* __restrict__ part, int S, int T, int n_out, float* __restrict__ y, int ldy, bool accumulate) {
     const int64_t n = static_cast<int64_t>(T) * n_out;
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v = part[i];
     for (int z = 1; z < S; ++z) v += part[static_cast<int64_t>(z) * n + i];
-    float* yp = y + (i / n_out) * ldy + i % n_out;
+    float* yp = (T == 1) ? (y + i) : (y + (i / n_out) * ldy + i % n_out);
     *yp = accumulate ? *yp + v : v;
+}
+
+__global__ void ksplit_reduce_f4_kernel(const float4* __restrict__ part, int S, int T, int n_out4, float4* __restrict__ y, int ldy4, bool accumulate) {
+    const int64_t n4 = static_cast<int64_t>(T) * n_out4;
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 v = part[i];
+    for (int z = 1; z < S; ++z) {
+        const float4 p = part[static_cast<int64_t>(z) * n4 + i];
+        v.x += p.x;
+        v.y += p.y;
+        v.z += p.z;
+        v.w += p.w;
+    }
+    float4* yp = (T == 1) ? (y + i) : (y + (i / n_out4) * ldy4 + i % n_out4);
+    if (accumulate) {
+        const float4 cur = *yp;
+        *yp = make_float4(cur.x + v.x, cur.y + v.y, cur.z + v.z, cur.w + v.w);
+    } else {
+        *yp = v;
+    }
+}
+
+static inline void launch_ksplit_reduce(const float* part, int S, int C, int n_out, float* y, int y_stride, bool accumulate, cudaStream_t s) {
+    if ((n_out & 3) == 0 && (y_stride & 3) == 0 && (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+        const int n_out4 = n_out >> 2, ldy4 = y_stride >> 2;
+        const int64_t n4 = static_cast<int64_t>(C) * n_out4;
+        ksplit_reduce_f4_kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, s>>>(
+            reinterpret_cast<const float4*>(part), S, C, n_out4, reinterpret_cast<float4*>(y), ldy4, accumulate);
+        return;
+    }
+    const int64_t n = static_cast<int64_t>(C) * n_out;
+    ksplit_reduce_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(part, S, C, n_out, y, y_stride, accumulate);
 }
 
 int env_int(const char* k, int d) {
@@ -369,7 +418,7 @@ struct FragScratch {
     float* part = nullptr;  // [kFragPart]
     float* h = nullptr;     // [kFragMaxIn]: gemv_swiglu's silu(g) * u
     bool wide = false;      // only matrices of >= 4096 inputs or outputs
-    bool aq_on = false;     // scoped opt-in cache (never active during graph capture)
+    int aq_depth = 0;       // ref-counted scoped opt-in cache (safe to nest; safe during graph capture)
     const float* aq_x = nullptr;
     int aq_xs = 0, aq_C = 0, aq_n_in = 0, aq_nt = 0;
     bool aq_sum = false;
@@ -390,8 +439,11 @@ void frag_aq_scope(cudaStream_t s, bool on) {
     std::lock_guard<std::mutex> lk(g_frag_mu);
     for (FragScratch& g : g_frag) {
         if (g.s == s) {
-            g.aq_on = on;
-            g.aq_x = nullptr;
+            if (on) {
+                if (g.aq_depth++ == 0) g.aq_x = nullptr;
+            } else {
+                if (g.aq_depth > 0 && --g.aq_depth == 0) g.aq_x = nullptr;
+            }
             break;
         }
     }
@@ -461,8 +513,39 @@ bool frag_swiglu(uint32_t type, const void* W, const float* g, const float* u, f
                  cudaStream_t s) {
     FragScratch f;
     if (n_out <= 0 || !frag_scratch(type, n_in, n_out, s, &f)) return false;
-    ops::swiglu(g, u, f.h, n_in, s);   // the T-row pass's own h kernel
-    return frag_cols(type, W, f.h, n_in, y, n_out, n_out, n_in, 1, accumulate, s);
+    const int nt = g_frag_nt;
+    Args a = base_args(type, W, f.xq, f.xs, 1, n_in, y, n_out, n_out);
+    a.T = 1;
+    float* xsum = gemm_needs_sums(type) ? f.xsum : nullptr;
+    a.xsum = xsum;
+    const int rb = (n_out + kBN - 1) / kBN, nst = n_in / 256;
+    int S = std::max(1, std::min(nst / 4, (g_frag_blocks + rb - 1) / rb));
+    S = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(S, static_cast<int64_t>(kFragPart / (size_t(kFragMaxCols) * n_out)))));
+    S = (nst + (nst + S - 1) / S - 1) / ((nst + S - 1) / S);
+    const int64_t warps = n_in / 32;
+    switch (nt) {
+        case 1: swiglu_act_quant_kernel<1><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(g, u, n_in, 1, n_in, f.xq, f.xs, xsum); break;
+        case 2: swiglu_act_quant_kernel<2><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(g, u, n_in, 1, n_in, f.xq, f.xs, xsum); break;
+        default: swiglu_act_quant_kernel<3><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(g, u, n_in, 1, n_in, f.xq, f.xs, xsum); break;
+    }
+    if (f.aq_depth > 0 && f.aq_x != nullptr) {
+        std::lock_guard<std::mutex> lk(g_frag_mu);
+        for (FragScratch& e : g_frag) {
+            if (e.s == s) {
+                e.aq_x = nullptr;
+                break;
+            }
+        }
+    }
+    a.ksplit = S;
+    a.part = S > 1 ? f.part : nullptr;
+    if (S > 1) a.ldy = n_out;
+    const dim3 grid(static_cast<unsigned>(rb), 1, static_cast<unsigned>(S));
+    const bool acc = accumulate && S == 1;
+    if (!(acc ? dispatch_window<kAcc>(nt, type, a, grid, s) : dispatch_window<kStore>(nt, type, a, grid, s))) return false;
+    if (S == 1) return true;
+    launch_ksplit_reduce(f.part, S, 1, n_out, y, n_out, accumulate, s);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
@@ -483,8 +566,8 @@ bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float
     S = (nst + (nst + S - 1) / S - 1) / ((nst + S - 1) / S);   // no empty slices
     const bool need_sum = xsum != nullptr;
     bool aq_hit = false;
-    if (f.aq_on) {
-        aq_hit = (f.aq_x == x && f.aq_xs == x_stride && f.aq_C == C && f.aq_n_in == n_in && f.aq_nt == nt && f.aq_sum == need_sum);
+    if (f.aq_depth > 0) {
+        aq_hit = (f.aq_x == x && f.aq_xs == x_stride && f.aq_C == C && f.aq_n_in == n_in && f.aq_nt == nt && (!need_sum || f.aq_sum));
     }
     if (!aq_hit) {
         const int64_t warps = static_cast<int64_t>(C) * (n_in / 32);
@@ -493,7 +576,7 @@ bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float
             case 2: act_quant_kernel<2><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(x, x_stride, C, n_in, f.xq, f.xs, xsum); break;
             default: act_quant_kernel<3><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(x, x_stride, C, n_in, f.xq, f.xs, xsum); break;
         }
-        if (f.aq_on) {
+        if (f.aq_depth > 0) {
             std::lock_guard<std::mutex> lk(g_frag_mu);
             for (FragScratch& g : g_frag) {
                 if (g.s == s) {
@@ -515,8 +598,7 @@ bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float
     const bool acc = accumulate && S == 1;
     if (!(acc ? dispatch_window<kAcc>(nt, type, a, grid, s) : dispatch_window<kStore>(nt, type, a, grid, s))) return false;
     if (S == 1) return true;
-    const int64_t n = static_cast<int64_t>(C) * n_out;
-    ksplit_reduce_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(f.part, S, C, n_out, y, y_stride, accumulate);
+    launch_ksplit_reduce(f.part, S, C, n_out, y, y_stride, accumulate, s);
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -25,6 +25,11 @@ void conv_silu(const float* qkv, float* hist, const float* w, float* out, int wi
 // x * (1/sqrt(sum_sq/hd + eps)) * scale, with the reference's float eps and scale.
 void head_norm(const float* in, float* out, int n_heads, int hd, float eps, float scale, cudaStream_t s);
 
+// Fused conv_silu + head_norm for single-step GDN: updates hist, writes normed Q/K directly to qk
+// (skipping global conv round-trip for Q/K), and writes V channels to conv.
+void conv_silu_head_norm(const float* qkv, float* hist, const float* w, float* conv, float* qk,
+                         int width, int n_qk_heads, int hd, float eps, float scale, cudaStream_t s);
+
 // The delta-rule recurrence for every value head (one block per head, one thread per value column).
 // qk = [q_hat | k_hat], each n_k_head * hd; v = n_v_head * hd; state S = [n_v_head][hd][hd].
 // Writes o[h*hd + j] = (S^T q)[j] * scale. Value head h reads key head h % n_k_head.
@@ -178,6 +183,13 @@ void shexp_gate_rows(const float* gw, const float* post, float* sg, int n, int T
 void moe_combine_rows(float* x, const float* dn, const int32_t* pos_of, const float* wts, const float* shared,
                       const float* sg, int n, int n_used, int T, cudaStream_t s, bool overwrite = false);
 
+// Fused MoE combine + HC stack combine: computes out = sum_i w_i * dn[row_i] + sg * shared in registers
+// and writes directly into st[t][s] += out * 2 * sigmoid(inject[t][s] * inv_hc).
+// When pos_of == nullptr, pair i of row t reads dn[t * n_used + i] (identity layout).
+void moe_hc_combine_rows(float* st, const float* dn, const int32_t* pos_of, const float* wts, const float* shared,
+                         const float* sg, const float* inject, int hc, int n, int n_used, int T, float inv_hc,
+                         cudaStream_t s);
+
 // ---- hyper-connections and the PLE block (qwen4exp; src/step.cpp hc_mix / hc_combine / ple_hash_block) ----
 
 // y[i] = silu(x[i] * scale): the HC mixer's low-rank bottleneck (scale = 1 / hc_count).
@@ -192,6 +204,7 @@ void hc_combine(float* st, const float* out, const float* inject, int hc, int n,
 
 // st[s][i] = x[i] for every stream: the token's embedding copied into the residual stack.
 void stack_fill(float* st, const float* x, int hc, int n, cudaStream_t s);
+void stack_fill_rows(float* st, const float* x, int hc, int n, int T, cudaStream_t s);
 
 // The PLE block's per-stream gate (step.cpp ple_hash_block): kn_s = rmsnorm(key_s, gk_s), qn_s = rmsnorm(st_s, gq_s);
 // s_s = (kn_s . qn_s, summed in double) / sqrt(n); gate_s = sigmoid(sign(s_s) * sqrt(max(|s_s|, 1e-6)));

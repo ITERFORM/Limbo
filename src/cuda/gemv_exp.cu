@@ -188,12 +188,15 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
     }
 }
 
-template <int RPW>
+template <int RPW, int N_IN = 512>
 __global__ void __launch_bounds__(256, EXP_DN_BLK)
     down_nvfp4_kernel(const uint8_t* __restrict__ Wd, uint64_t expert_bytes, const int32_t* __restrict__ ids,
                       const int32_t* __restrict__ true_ids, const float* __restrict__ d_scale,
                       const float* __restrict__ h, float* __restrict__ y, int n_out, int n_sel, const int32_t* __restrict__ order) {
-    constexpr int NSB = 2, RB = NSB * 144;
+    static_assert(N_IN % 128 == 0 && N_IN >= 256, "down_nvfp4_kernel requires N_IN multiple of 128");
+    constexpr int NSB = N_IN / 256;
+    constexpr int TAIL = N_IN % 256;  // 0 (512) or 128 (640)
+    constexpr int RB = NSB * 144 + (TAIL / 64) * 36;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int chunks = n_out / (8 * RPW);
     for (int item = blockIdx.x; item < chunks * n_sel; item += gridDim.x) {
@@ -202,12 +205,19 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
         const int sid = ids[slot];
         if (sid < 0) continue;
         const uint8_t* wbase = Wd + static_cast<uint64_t>(sid) * expert_bytes;
-        const float* hx = h + static_cast<int64_t>(slot) * 512;
+        const float* hx = h + static_cast<int64_t>(slot) * N_IN;
         float4 xr[NSB][2];
 #pragma unroll
         for (int s = 0; s < NSB; ++s) {
             xr[s][0] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8);
             xr[s][1] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8 + 4);
+        }
+        float4 xt0{}, xt1{};
+        if constexpr (TAIL > 0) {
+            if (lane < (TAIL / 8)) {
+                xt0 = *reinterpret_cast<const float4*>(hx + NSB * 256 + lane * 8);
+                xt1 = *reinterpret_cast<const float4*>(hx + NSB * 256 + lane * 8 + 4);
+            }
         }
         const int row0 = (chunk * 8 + warp) * RPW;
         float acc[RPW];
@@ -217,6 +227,9 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
             float a = 0.f;
 #pragma unroll
             for (int s = 0; s < NSB; ++s) a += dot8_nvfp4(wr + s * 144, lane, xr[s][0], xr[s][1]);
+            if constexpr (TAIL > 0) {
+                if (lane < (TAIL / 8)) a += dot8_nvfp4(wr + NSB * 144, lane, xt0, xt1);
+            }
             acc[r] = a;
         }
         const float v = rscatter<RPW, 16>(acc, lane);
@@ -944,15 +957,23 @@ bool gemv_experts_down_fast(uint32_t type, const void* W, uint64_t expert_bytes,
                             float* y, int n_out, int n_in, cudaStream_t s,
                             const int32_t* true_ids, const float* d_scale, const int32_t* order) {
     constexpr int RPW = EXP_DN_RPW;
-    if (n_in != 512 || n_out % (8 * RPW) != 0 || n_sel <= 0 || !g_exp_ready) return false;
+    if (n_out % (8 * RPW) != 0 || n_sel <= 0 || !g_exp_ready) return false;
     const int items = (n_out / (8 * RPW)) * n_sel;
     const int blocks = items < EXP_DN_BLK * sm_count() ? items : EXP_DN_BLK * sm_count();
     if (type == kNVFP4) {
-        down_nvfp4_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, true_ids, d_scale,
-                                                      h, y, n_out, n_sel, order);
-        return cudaGetLastError() == cudaSuccess;
+        if (n_in == 512) {
+            down_nvfp4_kernel<RPW, 512><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, true_ids, d_scale,
+                                                               h, y, n_out, n_sel, order);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (n_in == 640) {
+            down_nvfp4_kernel<RPW, 640><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, true_ids, d_scale,
+                                                               h, y, n_out, n_sel, order);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        return false;
     }
-    if (d_scale) return false;
+    if (n_in != 512 || d_scale) return false;
     if (type == kIQ3_S) {
         down_iq3s_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel, order);
         return cudaGetLastError() == cudaSuccess;

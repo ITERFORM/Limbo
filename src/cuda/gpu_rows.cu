@@ -264,7 +264,7 @@ __global__ void argmax_rows_k(const float* logits, int n, int32_t* out) {
         }
     }
     block_argmax_r(bv, bi, sv, si);
-    if (threadIdx.x == 0) out[blockIdx.x] = bi;
+    if (threadIdx.x == 0) out[blockIdx.x] = bi < n ? bi : 0;
 }
 
 }  // namespace
@@ -473,9 +473,12 @@ bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
                                                                      // verification pass feeds no next draft, so it captures nothing
         ok &= dec::rmsnorm(rw.x, y.attn_norm, rw.xn, E, epsf, T, s);
         if (y.full) {
-            ok &= gemv_many(y.q.type, y.q.p, rw.xn, E, rw.qfull, 2 * qw, 2 * qw, E, T, false, s);
-            ok &= gemv_many(y.k.type, y.k.p, rw.xn, E, rw.kbuf, kvw, kvw, E, T, false, s);
-            ok &= gemv_many(y.v.type, y.v.p, rw.xn, E, rw.vbuf, kvw, kvw, E, T, false, s);
+            {
+                FragAqGuard aq(s);
+                ok &= gemv_many(y.q.type, y.q.p, rw.xn, E, rw.qfull, 2 * qw, 2 * qw, E, T, false, s);
+                ok &= gemv_many(y.k.type, y.k.p, rw.xn, E, rw.kbuf, kvw, kvw, E, T, false, s);
+                ok &= gemv_many(y.v.type, y.v.p, rw.xn, E, rw.vbuf, kvw, kvw, E, T, false, s);
+            }
             if (!batched) {
                 attend(y, l, 0, T, rw.d_args);
             } else {
@@ -495,21 +498,24 @@ bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
             float* be = rw.be_k + gb * 64;
             fork();
             ok &= gemv_many(y.gate.type, y.gate.p, rw.xn, E, rw.z, vn, vn, E, T, false, s2);
-            ok &= gemv_many(y.qkv.type, y.qkv.p, rw.xn, E, qkv, c.qkv_w, c.qkv_w, E, T, false, s);
-            if (!batched) {
-                conv_rows_k<<<(c.qkv_w + 255) / 256, 256, 0, s>>>(qkv, c.qkv_w, I.hist[size_t(l)], y.conv, cv, c.qkv_w, c.qkv_w, T, wb);
-            } else {
-                conv_runs_k<<<dim3(unsigned((c.qkv_w + 255) / 256), unsigned(rw.n_runs)), 256, 0, s>>>(
-                    static_cast<const ops::RunState*>(rw.d_runs) + size_t(gi) * size_t(row_cap), qkv, y.conv, cv, c.qkv_w);
-            }
-            head_norm_rows_k<<<dim3(unsigned(2 * c.n_k_head), unsigned(T)), 128, 0, s>>>(cv, c.qkv_w, qkn, qkn_w, c.gdn_head, gdn_eps,
-                                                                                          gdn_scale);
-            if (y.alpha.type == F32 && y.beta.type == F32 && E <= 8192) {
-                f32_many(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), rw.xn, E, al, be, 64, c.dt_rank,
-                         E, 2);
-            } else {
-                ok &= gemv_many(y.alpha.type, y.alpha.p, rw.xn, E, al, 64, c.dt_rank, E, T, false, s);
-                ok &= gemv_many(y.beta.type, y.beta.p, rw.xn, E, be, 64, c.dt_rank, E, T, false, s);
+            {
+                FragAqGuard aq(s);
+                ok &= gemv_many(y.qkv.type, y.qkv.p, rw.xn, E, qkv, c.qkv_w, c.qkv_w, E, T, false, s);
+                if (!batched) {
+                    conv_rows_k<<<(c.qkv_w + 255) / 256, 256, 0, s>>>(qkv, c.qkv_w, I.hist[size_t(l)], y.conv, cv, c.qkv_w, c.qkv_w, T, wb);
+                } else {
+                    conv_runs_k<<<dim3(unsigned((c.qkv_w + 255) / 256), unsigned(rw.n_runs)), 256, 0, s>>>(
+                        static_cast<const ops::RunState*>(rw.d_runs) + size_t(gi) * size_t(row_cap), qkv, y.conv, cv, c.qkv_w);
+                }
+                head_norm_rows_k<<<dim3(unsigned(2 * c.n_k_head), unsigned(T)), 128, 0, s>>>(cv, c.qkv_w, qkn, qkn_w, c.gdn_head, gdn_eps,
+                                                                                              gdn_scale);
+                if (y.alpha.type == F32 && y.beta.type == F32 && E <= 8192) {
+                    f32_many(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), rw.xn, E, al, be, 64, c.dt_rank,
+                             E, 2);
+                } else {
+                    ok &= gemv_many(y.alpha.type, y.alpha.p, rw.xn, E, al, 64, c.dt_rank, E, T, false, s);
+                    ok &= gemv_many(y.beta.type, y.beta.p, rw.xn, E, be, 64, c.dt_rank, E, T, false, s);
+                }
             }
             if (!batched) {
                 scan_rows_k<<<c.n_v_head, c.gdn_head, 0, s>>>(I.S[size_t(l)], qkn, qkn_w, cv + qkn_w, c.qkv_w, al, be, 64, y.dtb, y.ssm_a, rw.o,
@@ -528,8 +534,11 @@ bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
 
         ok &= dec::rmsnorm(rw.x, y.post_norm, rw.post, E, epsf, T, s);
         if (c.n_ff > 0) {  // dense SwiGLU: x += down(silu(gate(post)) * up(post))
-            ok &= gemv_many(y.fgate.type, y.fgate.p, rw.post, E, rw.gs, c.n_ff, c.n_ff, E, T, false, s);
-            ok &= gemv_many(y.fup.type, y.fup.p, rw.post, E, rw.us, c.n_ff, c.n_ff, E, T, false, s);
+            {
+                FragAqGuard aq(s);
+                ok &= gemv_many(y.fgate.type, y.fgate.p, rw.post, E, rw.gs, c.n_ff, c.n_ff, E, T, false, s);
+                ok &= gemv_many(y.fup.type, y.fup.p, rw.post, E, rw.us, c.n_ff, c.n_ff, E, T, false, s);
+            }
             pp.mark("rows ffn gate/up");
             ops::swiglu(rw.gs, rw.us, rw.hs, T * c.n_ff, s);
             ok &= gemv_many(y.fdown.type, y.fdown.p, rw.hs, c.n_ff, rw.x, E, E, c.n_ff, T, true, s);
@@ -537,8 +546,11 @@ bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
             continue;
         }
         fork();
-        ok &= gemv_many(y.sgate.type, y.sgate.p, rw.post, E, rw.gs, c.n_ff_shexp, c.n_ff_shexp, E, T, false, s2);
-        ok &= gemv_many(y.sup.type, y.sup.p, rw.post, E, rw.us, c.n_ff_shexp, c.n_ff_shexp, E, T, false, s2);
+        {
+            FragAqGuard aq2(s2);
+            ok &= gemv_many(y.sgate.type, y.sgate.p, rw.post, E, rw.gs, c.n_ff_shexp, c.n_ff_shexp, E, T, false, s2);
+            ok &= gemv_many(y.sup.type, y.sup.p, rw.post, E, rw.us, c.n_ff_shexp, c.n_ff_shexp, E, T, false, s2);
+        }
         ops::swiglu(rw.gs, rw.us, rw.hs, T * c.n_ff_shexp, s2);
         ok &= gemv_many(y.sdown.type, y.sdown.p, rw.hs, c.n_ff_shexp, rw.shared, E, E, c.n_ff_shexp, T, false, s2);
         shexp_rows_k<<<T, 256, 0, s2>>>(y.shgate, rw.post, rw.sg, E);

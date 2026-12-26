@@ -68,9 +68,12 @@ bool Gpu::Impl::launch_step(bool head) {
         ok &= dec::rmsnorm(I.x, y.attn_norm, I.xn, c.n_embd, epsf, 1, s);
         mark("norm");
         if (y.full) {
-            ok &= I.gemv(y.q, I.xn, I.qfull, 2 * qw, c.n_embd);
-            ok &= I.gemv(y.k, I.xn, I.kbuf, c.n_head_kv * c.hd, c.n_embd);
-            ok &= I.gemv(y.v, I.xn, I.vbuf, c.n_head_kv * c.hd, c.n_embd);
+            {
+                FragAqGuard aq(s);
+                ok &= I.gemv(y.q, I.xn, I.qfull, 2 * qw, c.n_embd);
+                ok &= I.gemv(y.k, I.xn, I.kbuf, c.n_head_kv * c.hd, c.n_embd);
+                ok &= I.gemv(y.v, I.xn, I.vbuf, c.n_head_kv * c.hd, c.n_embd);
+            }
             mark("attn q/k/v gemv");
             if (I.kv.fmt == KvFormat::Q4) {
                 dec::attn_prep_q4(I.qfull, I.kbuf, I.vbuf, y.qn, y.kn, I.qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)],
@@ -106,19 +109,22 @@ bool Gpu::Impl::launch_step(bool head) {
         } else {
             fork();
             ok &= limbo::cuda::gemv(y.gate.type, y.gate.p, I.xn, I.z, vn, c.n_embd, false, s2);  // the z product beside the scan chain
-            ok &= I.gemv(y.qkv, I.xn, I.qkv, c.qkv_w, c.n_embd);
-            mark("gdn qkv gemv");
-            ops::conv_silu(I.qkv, I.hist[size_t(l)], y.conv, I.conv, c.qkv_w, s);
-            ops::head_norm(I.conv, I.qk, 2 * c.n_k_head, c.gdn_head, gdn_eps, gdn_scale, s);
-            mark("gdn conv+norm");
-            if (y.alpha.type == F32 && y.beta.type == F32 && c.n_embd <= 8192 && c.dt_rank <= 64)
-                ok &= dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), I.xn, c.n_embd, I.alpha,
-                                    I.beta, 64, c.dt_rank, c.n_embd, 1, 2, s);
-            else if (y.alpha.type == y.beta.type)
-                ok &= gemv_dual(y.alpha.type, y.alpha.p, y.beta.p, I.xn, I.alpha, I.beta, c.dt_rank, c.n_embd, s);
-            else {
-                ok &= I.gemv(y.alpha, I.xn, I.alpha, c.dt_rank, c.n_embd);
-                ok &= I.gemv(y.beta, I.xn, I.beta, c.dt_rank, c.n_embd);
+            {
+                FragAqGuard aq(s);
+                ok &= I.gemv(y.qkv, I.xn, I.qkv, c.qkv_w, c.n_embd);
+                mark("gdn qkv gemv");
+                ops::conv_silu_head_norm(I.qkv, I.hist[size_t(l)], y.conv, I.conv, I.qk, c.qkv_w,
+                                         2 * c.n_k_head, c.gdn_head, gdn_eps, gdn_scale, s);
+                mark("gdn conv+norm");
+                if (y.alpha.type == F32 && y.beta.type == F32 && c.n_embd <= 8192 && c.dt_rank <= 64)
+                    ok &= dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), I.xn, c.n_embd, I.alpha,
+                                        I.beta, 64, c.dt_rank, c.n_embd, 1, 2, s);
+                else if (y.alpha.type == y.beta.type)
+                    ok &= gemv_dual(y.alpha.type, y.alpha.p, y.beta.p, I.xn, I.alpha, I.beta, c.dt_rank, c.n_embd, s);
+                else {
+                    ok &= I.gemv(y.alpha, I.xn, I.alpha, c.dt_rank, c.n_embd);
+                    ok &= I.gemv(y.beta, I.xn, I.beta, c.dt_rank, c.n_embd);
+                }
             }
             mark("gdn alpha/beta");
             ops::gdn_scan(I.S[size_t(l)], I.qk, I.conv + 2 * c.n_k_head * c.gdn_head, I.alpha, I.beta, y.dtb, y.ssm_a,
@@ -136,11 +142,14 @@ bool Gpu::Impl::launch_step(bool head) {
         mark("norm");
         if (c.n_ff > 0) {
             // dense SwiGLU: x += down(silu(gate(post)) * up(post))
-            if (y.fgate.type == y.fup.type)
-                ok &= gemv_dual(y.fgate.type, y.fgate.p, y.fup.p, I.post, I.gbuf, I.ubuf, c.n_ff, c.n_embd, s);
-            else {
-                ok &= I.gemv(y.fgate, I.post, I.gbuf, c.n_ff, c.n_embd);
-                ok &= I.gemv(y.fup, I.post, I.ubuf, c.n_ff, c.n_embd);
+            {
+                FragAqGuard aq(s);
+                if (y.fgate.type == y.fup.type)
+                    ok &= gemv_dual(y.fgate.type, y.fgate.p, y.fup.p, I.post, I.gbuf, I.ubuf, c.n_ff, c.n_embd, s);
+                else {
+                    ok &= I.gemv(y.fgate, I.post, I.gbuf, c.n_ff, c.n_embd);
+                    ok &= I.gemv(y.fup, I.post, I.ubuf, c.n_ff, c.n_embd);
+                }
             }
             mark("ffn gate/up");
             ops::swiglu(I.gbuf, I.ubuf, I.hbuf, c.n_ff, s);
@@ -157,11 +166,14 @@ bool Gpu::Impl::launch_step(bool head) {
         }
         fork();
         // the shared expert beside the router and the routed experts
-        if (y.sgate.type == y.sup.type)
-            ok &= gemv_dual(y.sgate.type, y.sgate.p, y.sup.p, I.post, I.gs, I.us, c.n_ff_shexp, c.n_embd, s2);
-        else {
-            ok &= limbo::cuda::gemv(y.sgate.type, y.sgate.p, I.post, I.gs, c.n_ff_shexp, c.n_embd, false, s2);
-            ok &= limbo::cuda::gemv(y.sup.type, y.sup.p, I.post, I.us, c.n_ff_shexp, c.n_embd, false, s2);
+        {
+            FragAqGuard aq2(s2);
+            if (y.sgate.type == y.sup.type)
+                ok &= gemv_dual(y.sgate.type, y.sgate.p, y.sup.p, I.post, I.gs, I.us, c.n_ff_shexp, c.n_embd, s2);
+            else {
+                ok &= limbo::cuda::gemv(y.sgate.type, y.sgate.p, I.post, I.gs, c.n_ff_shexp, c.n_embd, false, s2);
+                ok &= limbo::cuda::gemv(y.sup.type, y.sup.p, I.post, I.us, c.n_ff_shexp, c.n_embd, false, s2);
+            }
         }
         ok &= gemv_swiglu(y.sdown.type, y.sdown.p, I.gs, I.us, I.shared, c.n_embd, c.n_ff_shexp, false, s2);
         ops::shexp_gate(y.shgate, I.post, I.sg, c.n_embd, s2);

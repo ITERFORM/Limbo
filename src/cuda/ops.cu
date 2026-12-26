@@ -46,6 +46,39 @@ __global__ void conv_silu_kernel(const float* qkv, float* hist, const float* w, 
     hist[2 * width + ch] = xn;
 }
 
+// Fused conv_silu + head_norm for hd == 128: one block of 128 threads per head-sized chunk.
+// Q/K blocks (blockIdx.x < n_qk_heads) normalize directly in registers into qk without touching conv;
+// V blocks write silu(acc) to conv. Exact same double reduction order as head_norm_kernel.
+__global__ void __launch_bounds__(128) conv_silu_head_norm_k(
+    const float* __restrict__ qkv, float* __restrict__ hist, const float* __restrict__ w,
+    float* __restrict__ conv, float* __restrict__ qk, int width, int n_qk_heads, float eps, float scale) {
+    const int b = blockIdx.x, d = threadIdx.x;
+    const int ch = b * 128 + d;
+    if (ch >= width) return;
+    const float h0 = hist[ch], h1 = hist[width + ch], h2 = hist[2 * width + ch], xn = qkv[ch];
+    const float* wc = w + static_cast<int64_t>(ch) * 4;
+    float acc = 0.f;
+    acc += wc[0] * h0;
+    acc += wc[1] * h1;
+    acc += wc[2] * h2;
+    acc += wc[3] * xn;
+    const float v = silu_f(acc);
+    hist[ch] = h1;
+    hist[width + ch] = h2;
+    hist[2 * width + ch] = xn;
+    if (b < n_qk_heads) {
+        __shared__ double sm[32];
+        const double vd = static_cast<double>(v);
+        const double ss = block_sum(vd * vd, sm);
+        __shared__ float s_inv;
+        if (d == 0) s_inv = static_cast<float>(1.0 / sqrt(ss / 128.0 + static_cast<double>(eps))) * scale;
+        __syncthreads();
+        qk[ch] = v * s_inv;
+    } else {
+        conv[ch] = v;
+    }
+}
+
 __global__ void head_norm_kernel(const float* in, float* out, int hd, float eps, float scale) {
     __shared__ double sm[32];
     const float* src = in + static_cast<int64_t>(blockIdx.x) * hd;
@@ -306,30 +339,6 @@ __global__ void silu_scale_kernel(const float* x, float* y, int n, float scale) 
     if (i < n) y[i] = silu_f(x[i] * scale);
 }
 
-__global__ void hc_gate_mix_kernel(const float* xn, const float* gate, float* mixed, int hc, int n, float inv_hc) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float acc = 0.f;
-    for (int s = 0; s < hc; ++s) acc += xn[static_cast<int64_t>(s) * n + i] * sigmoid_f(gate[static_cast<int64_t>(s) * n + i]);
-    mixed[i] = acc * inv_hc;
-}
-
-__global__ void hc_combine_kernel(float* st, const float* out, const float* inject, int hc, int n, float inv_hc) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    for (int s = 0; s < hc; ++s) {
-        const float w = 2.0f * sigmoid_f(inject[s] * inv_hc);
-        float* row = st + static_cast<int64_t>(s) * n + i;
-        *row = *row + out[i] * w;
-    }
-}
-
-__global__ void stack_fill_kernel(float* st, const float* x, int hc, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    for (int s = 0; s < hc; ++s) st[static_cast<int64_t>(s) * n + i] = x[i];
-}
-
 // One block per stream: the stream's kn and qn norms, their dot in double (the reference sums in double),
 // the signed-square-root gate and the value's broadcast. The norms are the reference's rmsnorm (ss in double).
 __global__ void ple_gate_kernel(const float* key, const float* st, const float* val, const float* gk, const float* gq,
@@ -534,6 +543,16 @@ void head_norm(const float* in, float* out, int n_heads, int hd, float eps, floa
     head_norm_kernel<<<n_heads, 128, 0, s>>>(in, out, hd, eps, scale);
 }
 
+void conv_silu_head_norm(const float* qkv, float* hist, const float* w, float* conv, float* qk,
+                         int width, int n_qk_heads, int hd, float eps, float scale, cudaStream_t s) {
+    if (hd == 128 && (width & 127) == 0 && n_qk_heads * 128 <= width) {
+        conv_silu_head_norm_k<<<width / 128, 128, 0, s>>>(qkv, hist, w, conv, qk, width, n_qk_heads, eps, scale);
+        return;
+    }
+    conv_silu(qkv, hist, w, conv, width, s);
+    head_norm(conv, qk, n_qk_heads, hd, eps, scale, s);
+}
+
 void gdn_scan(float* S, const float* qk, const float* v, const float* alpha, const float* beta, const float* dt_bias,
               const float* ssm_a, float* o, int n_v_head, int n_k_head, int hd, int dt_rank, float scale,
               cudaStream_t s) {
@@ -601,15 +620,15 @@ void silu_scale(const float* x, float* y, int n, float scale, cudaStream_t s) {
 }
 
 void hc_gate_mix(const float* xn, const float* gate, float* mixed, int hc, int n, float inv_hc, cudaStream_t s) {
-    hc_gate_mix_kernel<<<(n + 255) / 256, 256, 0, s>>>(xn, gate, mixed, hc, n, inv_hc);
+    hc_gate_mix_rows(xn, gate, mixed, hc, n, 1, inv_hc, s);
 }
 
 void hc_combine(float* st, const float* out, const float* inject, int hc, int n, float inv_hc, cudaStream_t s) {
-    hc_combine_kernel<<<(n + 255) / 256, 256, 0, s>>>(st, out, inject, hc, n, inv_hc);
+    hc_combine_rows(st, out, inject, hc, n, 1, inv_hc, s);
 }
 
 void stack_fill(float* st, const float* x, int hc, int n, cudaStream_t s) {
-    stack_fill_kernel<<<(n + 255) / 256, 256, 0, s>>>(st, x, hc, n);
+    stack_fill_rows(st, x, hc, n, 1, s);
 }
 
 void ple_gate(const float* key, const float* st, const float* val, const float* gk, const float* gq, float* gated,
@@ -674,6 +693,33 @@ void hc_gate_mix_rows(const float* xn, const float* gate, float* mixed, int hc, 
         return;
     }
     hc_gate_mix_rows_kernel<<<dim3(unsigned((n + 255) / 256), unsigned(T)), 256, 0, s>>>(xn, gate, mixed, hc, n, T, inv_hc);
+}
+
+__global__ void stack_fill_rows_f4_k(float4* __restrict__ st, const float4* __restrict__ x, int hc, int n4, int T) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n4 || t >= T) return;
+    const float4 v = x[static_cast<int64_t>(t) * n4 + i];
+    const int64_t base = static_cast<int64_t>(t) * hc * n4 + i;
+    for (int s = 0; s < hc; ++s) st[base + static_cast<int64_t>(s) * n4] = v;
+}
+
+__global__ void stack_fill_rows_kernel(float* __restrict__ st, const float* __restrict__ x, int hc, int n, int T) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n || t >= T) return;
+    const float v = x[static_cast<int64_t>(t) * n + i];
+    const int64_t base = static_cast<int64_t>(t) * hc * n + i;
+    for (int s = 0; s < hc; ++s) st[base + static_cast<int64_t>(s) * n] = v;
+}
+
+void stack_fill_rows(float* st, const float* x, int hc, int n, int T, cudaStream_t s) {
+    if (T <= 0) return;
+    if ((n & 3) == 0 && (reinterpret_cast<uintptr_t>(st) & 15u) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
+        const int n4 = n >> 2;
+        stack_fill_rows_f4_k<<<dim3(unsigned((n4 + 255) / 256), unsigned(T)), 256, 0, s>>>(
+            reinterpret_cast<float4*>(st), reinterpret_cast<const float4*>(x), hc, n4, T);
+        return;
+    }
+    stack_fill_rows_kernel<<<dim3(unsigned((n + 255) / 256), unsigned(T)), 256, 0, s>>>(st, x, hc, n, T);
 }
 
 void hc_combine_rows(float* st, const float* out, const float* inject, int hc, int n, int T, float inv_hc,
