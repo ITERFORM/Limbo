@@ -1219,6 +1219,10 @@ struct FragScratch {
     float* part = nullptr;  // [kFragPart]
     float* h = nullptr;     // [kFragMaxIn]: gemv_swiglu's silu(g) * u
     bool wide = false;      // only matrices of >= 4096 inputs or outputs
+    bool aq_on = false;     // scoped opt-in cache (never active during graph capture)
+    const float* aq_x = nullptr;
+    int aq_xs = 0, aq_C = 0, aq_n_in = 0, aq_nt = 0;
+    bool aq_sum = false;
 };
 
 // 16-row tiles, one stage buffer, 4 warps of 32 weight rows (the fastest of the four forms measured)
@@ -1231,6 +1235,17 @@ std::mutex g_frag_mu;
 std::vector<FragScratch> g_frag;
 
 }  // namespace
+
+void frag_aq_scope(cudaStream_t s, bool on) {
+    std::lock_guard<std::mutex> lk(g_frag_mu);
+    for (FragScratch& g : g_frag) {
+        if (g.s == s) {
+            g.aq_on = on;
+            g.aq_x = nullptr;
+            break;
+        }
+    }
+}
 
 bool frag_reserve(cudaStream_t s, std::string* err, bool wide_only) {
     if (g_frag_on <= 0 || dev_max_smem() <= 49152) return true;
@@ -1315,11 +1330,32 @@ bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float
     int S = std::max(1, std::min(nst / 4, (g_frag_blocks + rb - 1) / rb));
     S = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(S, static_cast<int64_t>(kFragPart / (size_t(kFragMaxCols) * n_out)))));
     S = (nst + (nst + S - 1) / S - 1) / ((nst + S - 1) / S);   // no empty slices
-    const int64_t warps = static_cast<int64_t>(C) * (n_in / 32);
-    switch (nt) {
-        case 1: act_quant_kernel<1><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(x, x_stride, C, n_in, f.xq, f.xs, xsum); break;
-        case 2: act_quant_kernel<2><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(x, x_stride, C, n_in, f.xq, f.xs, xsum); break;
-        default: act_quant_kernel<3><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(x, x_stride, C, n_in, f.xq, f.xs, xsum); break;
+    const bool need_sum = xsum != nullptr;
+    bool aq_hit = false;
+    if (f.aq_on) {
+        aq_hit = (f.aq_x == x && f.aq_xs == x_stride && f.aq_C == C && f.aq_n_in == n_in && f.aq_nt == nt && f.aq_sum == need_sum);
+    }
+    if (!aq_hit) {
+        const int64_t warps = static_cast<int64_t>(C) * (n_in / 32);
+        switch (nt) {
+            case 1: act_quant_kernel<1><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(x, x_stride, C, n_in, f.xq, f.xs, xsum); break;
+            case 2: act_quant_kernel<2><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(x, x_stride, C, n_in, f.xq, f.xs, xsum); break;
+            default: act_quant_kernel<3><<<static_cast<unsigned>((warps + 7) / 8), 256, 0, s>>>(x, x_stride, C, n_in, f.xq, f.xs, xsum); break;
+        }
+        if (f.aq_on) {
+            std::lock_guard<std::mutex> lk(g_frag_mu);
+            for (FragScratch& g : g_frag) {
+                if (g.s == s) {
+                    g.aq_x = x;
+                    g.aq_xs = x_stride;
+                    g.aq_C = C;
+                    g.aq_n_in = n_in;
+                    g.aq_nt = nt;
+                    g.aq_sum = need_sum;
+                    break;
+                }
+            }
+        }
     }
     a.ksplit = S;
     a.part = S > 1 ? f.part : nullptr;
