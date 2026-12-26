@@ -130,8 +130,8 @@ int main() {
     // linear-attention layers x (S: value heads x state x state fp32 + conv history: (kernel - 1) rows of the qkv width,
     // fp32), each part 256-byte aligned, counted from the file's geometry: 30 x (2,097,152 + 98,304) on the 35B-A3B
     const limbo::model::Geometry& geo = model->geometry();
-    uint64_t n_gdn = 0;
-    for (int l = 0; l < geo.n_layer_main; ++l) n_gdn += !geo.is_full_attention(l);
+    uint64_t n_gdn = 0, n_full = 0;
+    for (int l = 0; l < geo.n_layer_main; ++l) (geo.is_full_attention(l) ? n_full : n_gdn)++;
     const auto up = [](uint64_t n) { return (n + 255) & ~uint64_t(255); };
     const uint64_t s_bytes = uint64_t(geo.ssm_dt_rank) * uint64_t(geo.ssm_state) * uint64_t(geo.ssm_state) * 4;
     const uint64_t qkv_w = uint64_t(2 * geo.ssm_groups + geo.ssm_dt_rank) * uint64_t(geo.ssm_state);
@@ -143,10 +143,12 @@ int main() {
                                    ? uint64_t(geo.ple_conv_kernel - 1) * uint64_t(geo.ple_ngram) * uint64_t(geo.hc_count) *
                                          uint64_t(geo.n_embd) * 4
                                    : 0;
-    char size_what[128];
-    std::snprintf(size_what, sizeof size_what, "a snapshot is %llu x (%llu + %llu) + %llu bytes", (unsigned long long)n_gdn,
-                  (unsigned long long)s_bytes, (unsigned long long)hist_bytes, (unsigned long long)ple_bytes);
-    CHECK(n_gdn > 0 && sb == n_gdn * (up(s_bytes) + up(hist_bytes)) + up(ple_bytes), size_what);
+    const uint64_t qring_bytes = (g.is_q4e() && geo.idx_kpool > 0) ? uint64_t(16) * 128 * 2 : 0;
+    char size_what[160];
+    std::snprintf(size_what, sizeof size_what, "a snapshot is %llu x (%llu + %llu) + %llu + %llu x %llu bytes",
+                  (unsigned long long)n_gdn, (unsigned long long)s_bytes, (unsigned long long)hist_bytes,
+                  (unsigned long long)ple_bytes, (unsigned long long)n_full, (unsigned long long)qring_bytes);
+    CHECK(n_gdn > 0 && sb == n_gdn * (up(s_bytes) + up(hist_bytes)) + up(ple_bytes) + n_full * up(qring_bytes), size_what);
     std::printf("     one snapshot: %llu bytes (%.2f MiB)\n", (unsigned long long)sb, double(sb) / 1048576.0);
     CHECK(g.set_snapshot_slots(3) == 3 && g.snapshot_slots() == 3, "three snapshot slots allocate");
     std::printf("     3 slots: %.1f MiB of VRAM (state_vram_bytes %llu)\n", 3.0 * double(sb) / 1048576.0, (unsigned long long)g.state_vram_bytes());
