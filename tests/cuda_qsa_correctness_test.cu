@@ -373,7 +373,7 @@ void run_attention_case(const AttnCase& c, const char* label) {
     const float scale = 1.0f / std::sqrt(float(kHD));
     bool ok = qsa::attention_rows(d_q, nullptr, nullptr, d_qfull, d_out, d_scr, d_sel, d_pos0, nullptr, 0,
                                   c.T, c.kp, c.n_top, c.n_head, c.n_kv, scale, 0,
-                                  d_kq, d_ks, d_vq, d_vs, 0, nullptr, nullptr, nullptr, nullptr);
+                                  d_kq, d_ks, d_vq, d_vs);
     CHECK(ok, label);
     CUDA_OK(cudaDeviceSynchronize());
 
@@ -438,7 +438,7 @@ std::vector<float> run_device(const AttnCase& c) {
     const float scale = 1.0f / std::sqrt(float(kHD));
     qsa::attention_rows(d_q, nullptr, nullptr, d_qfull, d_out, d_scr, d_sel, d_pos0, nullptr, 0,
                        c.T, c.kp, c.n_top, c.n_head, c.n_kv, scale, 0,
-                       d_kq, d_ks, d_vq, d_vs, 0, nullptr, nullptr, nullptr, nullptr);
+                       d_kq, d_ks, d_vq, d_vs);
     cudaDeviceSynchronize();
     std::vector<float> gpu(nout);
     cudaMemcpy(gpu.data(), d_out, nout * sizeof(float), cudaMemcpyDeviceToHost);

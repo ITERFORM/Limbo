@@ -27,6 +27,8 @@
 #include "limbo/cuda/kv.hpp"
 #include "limbo/kvpool.hpp"
 
+#if defined(LIMBO_HOST_KV_SPILL_API)
+
 namespace {
 
 using limbo::cuda::KvFormat;
@@ -1138,3 +1140,11 @@ int main() {
 
     return limbo::test::finish("cuda_host_kv_correctness_test");
 }
+
+#else
+
+int main() {
+    return limbo::test::cuda_skip("cuda_host_kv_correctness_test", "host KV spill API not present in this build");
+}
+
+#endif  // LIMBO_HOST_KV_SPILL_API

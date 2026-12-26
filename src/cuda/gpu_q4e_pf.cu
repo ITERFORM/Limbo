@@ -577,6 +577,50 @@ struct Q4eAq {
     }
 };
 
+__global__ void __launch_bounds__(256) hc_inject_q8_k(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                                                      int xs, float* __restrict__ y, int n_in, int T) {
+    const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (t >= T) return;
+    const int nb = n_in >> 5;
+    const uint64_t rb = uint64_t(nb) * 34ull;
+    const float4* xf = reinterpret_cast<const float4*>(x + size_t(t) * size_t(xs));
+    const int nf4 = n_in >> 2;
+    float acc[4] = {};
+    for (int f = tid; f < nf4; f += 256) {
+        const float4 xv = xf[f];
+        const int b = f >> 3;
+        const int j = f & 7;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const uint8_t* bp = W + uint64_t(h) * rb + uint64_t(b) * 34ull;
+            const float d = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(bp)));
+            const uint8_t* qp = bp + 2 + (j << 2);
+            const uint32_t qw = uint32_t(*reinterpret_cast<const unsigned short*>(qp)) |
+                                (uint32_t(*reinterpret_cast<const unsigned short*>(qp + 2)) << 16);
+            float sum = fmaf(float(static_cast<int8_t>(qw)), xv.x,
+                             fmaf(float(static_cast<int8_t>(qw >> 8)), xv.y,
+                                  fmaf(float(static_cast<int8_t>(qw >> 16)), xv.z,
+                                       float(static_cast<int8_t>(qw >> 24)) * xv.w)));
+            acc[h] = fmaf(d, sum, acc[h]);
+        }
+    }
+    __shared__ float sh[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float v = acc[h];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) sh[h][w] = v;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        float v = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v += sh[tid][i];
+        y[size_t(t) * 4 + tid] = v;
+    }
+}
+
 // Fused hc_gate_mix_rows + hc_inject_q8_k for hc == 4: reads xn ONCE instead of twice.
 __global__ void __launch_bounds__(256) hc_gate_mix_inject_q8_k(
     const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ mixed,
@@ -1239,3 +1283,22 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
 }
 
 }  // namespace limbo::cuda
+
+// ---- test launch interfaces (internal, not part of public API) -------------------------------------------------
+namespace limbo::cuda::test {
+
+void launch_hc_inject_q8_k(const uint8_t* W, const float* x, int xs, float* y, int n_in, int T, cudaStream_t s) {
+    hc_inject_q8_k<<<unsigned(T), 256, 0, s>>>(W, x, xs, y, n_in, T);
+}
+
+void launch_bf16_gemm_k(const uint16_t* W, const float* x, int xs, float* y, int ys,
+                        int n_out, int n_in, int T, int k_per, int splits, cudaStream_t s) {
+    dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits <= 1 ? 1 : splits));
+    bf16_gemm_k<<<g, 256, 0, s>>>(W, x, xs, y, ys, n_out, n_in, T, k_per);
+}
+
+void launch_splitk_sum_k(const float* part, float* y, int ys, int n_out, int T, int splits, cudaStream_t s) {
+    splitk_sum_k<<<dim3(unsigned((n_out + 255) / 256), unsigned(T)), 256, 0, s>>>(part, y, ys, n_out, T, splits);
+}
+
+}  // namespace limbo::cuda::test
