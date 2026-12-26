@@ -420,7 +420,7 @@ bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
             } else if (I.kv.fmt == KvFormat::Q8) {
                 dec::attn_prep_q8(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)],
                                   I.kv.vs[size_t(l)], at, n, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt,
-                                  nullptr, 0, rpos);
+                                  nullptr, 0, 0, nullptr, nullptr, nullptr, nullptr, rpos);
                 ok &= dec::attention_tree_q8(qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)], I.kv.vs[size_t(l)], qfull,
                                              attn, rw.attn_scr, rpos, mask, n, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
             } else if (I.kv.fmt == KvFormat::Limbus) {

@@ -281,7 +281,8 @@ template <int CHUNK>
 __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, const int32_t* sel, const int* pos0,
                             const int* pt, int vpg, int vst, int kp, int n_top, int n_head, int n_kv, float scale,
                             float* po, float* pml, int n_chunks, const int8_t* kq, const uint16_t* ks, const int8_t* vq,
-                            const uint16_t* vs) {
+                            const uint16_t* vs, int res_pages, const int8_t* hkq, const uint16_t* hks,
+                            const int8_t* hvq, const uint16_t* hvs) {
     extern __shared__ __align__(16) unsigned char sm[];
     const int c = blockIdx.x, kh = blockIdx.y, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int G = n_head / n_kv, nthr = blockDim.x;
@@ -307,7 +308,9 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
             const int p = plain ? e : e < n_top * kp ? sl[e / kp] * kp + e % kp : nv * kp + (e - n_top * kp);
             const int pg = page_of(pt, p), pp = p % kPage;
             if (kq) {
-                spos[i] = (static_cast<int64_t>(pg) * kPage + pp) * n_kv + kh;   // the K and V row
+                const bool oh = (res_pages > 0 && pg >= res_pages && hkq != nullptr);
+                const int64_t row = (static_cast<int64_t>(oh ? (pg - res_pages) : pg) * kPage + pp) * n_kv + kh;
+                spos[i] = oh ? (-1 - row) : row;
             } else {
                 spos[i] = (static_cast<int64_t>(pg) * kPage + pp) * n_kv * kHD + static_cast<int64_t>(kh) * kHD;
                 svb[i] = static_cast<int64_t>(pg) * vpg + pp + static_cast<int64_t>(kh) * kHD * vst;
@@ -317,9 +320,11 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         for (int i = w; i < nc; i += G) {
             __half2* dst = reinterpret_cast<__half2*>(skv + i * kKS + lane * 8);
             if (kq) {
-                const int64_t row = spos[i];
-                const uint2 raw = *reinterpret_cast<const uint2*>(kq + row * kHD + lane * 8);
-                const float d = __half2float(__ushort_as_half(ks[row * (kHD / 32) + (lane >> 2)]));
+                const int64_t enc = spos[i];
+                const bool oh = (enc < 0);
+                const int64_t row = oh ? (-1 - enc) : enc;
+                const uint2 raw = *reinterpret_cast<const uint2*>((oh ? hkq : kq) + row * kHD + lane * 8);
+                const float d = __half2float(__ushort_as_half((oh ? hks : ks)[row * (kHD / 32) + (lane >> 2)]));
                 const int8_t* c8 = reinterpret_cast<const int8_t*>(&raw);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) dst[j] = __floats2half2_rn(float(c8[2 * j]) * d, float(c8[2 * j + 1]) * d);
@@ -362,8 +367,10 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
             for (int idx = threadIdx.x; idx < CHUNK * kHD; idx += nthr) {
                 const int i = idx / kHD, d = idx % kHD;
                 if (i >= nc) continue;
-                const int64_t row = spos[i];
-                skv[i * kVS + d] = __float2half_rn(float(vq[row * kHD + d]) * __half2float(__ushort_as_half(vs[row * (kHD / 32) + d / 32])));
+                const int64_t enc = spos[i];
+                const bool oh = (enc < 0);
+                const int64_t row = oh ? (-1 - enc) : enc;
+                skv[i * kVS + d] = __float2half_rn(float((oh ? hvq : vq)[row * kHD + d]) * __half2float(__ushort_as_half((oh ? hvs : vs)[row * (kHD / 32) + d / 32])));
             }
         }
         for (int idx = threadIdx.x; !kq && idx < (CHUNK / 4) * kHD; idx += nthr) {
@@ -479,7 +486,8 @@ size_t attn_scratch_floats(int T, int n_head, int n_top, int kp) {
 
 bool attention_rows(const float* q, const __half* kc, const __half* vc, const float* qfull, float* out, float* scratch,
                     const int32_t* sel, const int* pos0, const int* pt, int vpitch, int T, int kp, int n_top, int n_head,
-                    int n_kv, float scale, cudaStream_t s, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs) {
+                    int n_kv, float scale, cudaStream_t s, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs,
+                    int res_pages, const int8_t* hkq, const uint16_t* hks, const int8_t* hvq, const uint16_t* hvs) {
     if (T < 1 || n_kv <= 0 || n_head % n_kv || kp <= 0 || kp % 4 || n_top < 1) return false;
     const int G = n_head / n_kv;
     if (G > 32) return false;
@@ -497,10 +505,12 @@ bool attention_rows(const float* q, const __half* kc, const __half* vc, const fl
     static KernelSmemCache smem_cfg32;
     if (smem_cfg64.ensure(attn_part_k<kSelChunk>, smem64)) {
         attn_part_k<kSelChunk><<<dim3(unsigned(nc), unsigned(n_kv), unsigned(T)), 32 * G, smem64, s>>>(
-            q, kc, vc, sel, pos0, pt, vpg, vst, kp, n_top, n_head, n_kv, scale, po, pml, nc, kq, ks, vq, vs);
+            q, kc, vc, sel, pos0, pt, vpg, vst, kp, n_top, n_head, n_kv, scale, po, pml, nc, kq, ks, vq, vs,
+            res_pages, hkq, hks, hvq, hvs);
     } else if (smem_cfg32.ensure(attn_part_k<32>, smem32)) {
         attn_part_k<32><<<dim3(unsigned(nc), unsigned(n_kv), unsigned(T)), 32 * G, smem32, s>>>(
-            q, kc, vc, sel, pos0, pt, vpg, vst, kp, n_top, n_head, n_kv, scale, po, pml, nc, kq, ks, vq, vs);
+            q, kc, vc, sel, pos0, pt, vpg, vst, kp, n_top, n_head, n_kv, scale, po, pml, nc, kq, ks, vq, vs,
+            res_pages, hkq, hks, hvq, hvs);
     } else {
         return false;
     }

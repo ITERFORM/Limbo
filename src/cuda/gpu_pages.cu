@@ -14,30 +14,39 @@ namespace limbo::cuda {
 const int* Gpu::Impl::pt() const { return st.slots.empty() ? nullptr : st.slots[size_t(st.cur)].d_pt; }
 
 // One page, every plane of every full-attention layer, dst <- src.
-void Gpu::Impl::page_copy(int dst, int src) {
+bool Gpu::Impl::page_copy(int dst, int src) {
     ++n_page_copies;
     const KvPlanes pg = kv_planes(kv.fmt, 256, 256, c.n_head_kv, c.hd);
-    auto cp = [&](void* base, uint64_t bytes) {
-        if (!base || !bytes) return;
-        uint8_t* b = static_cast<uint8_t*>(base);
-        cudaMemcpyAsync(b + uint64_t(dst) * bytes, b + uint64_t(src) * bytes, bytes, cudaMemcpyDeviceToDevice, stream);
+    const int rp = (kv.resident_pages > 0 && kv.resident_pages < pool_pages) ? kv.resident_pages : 0;
+    const bool dh = (rp > 0 && dst >= rp);
+    const bool sh = (rp > 0 && src >= rp);
+    bool ok = true;
+    auto cp = [&](void* vbase, void* hbase, uint64_t bytes) {
+        if (!bytes) return;
+        if ((dh || sh) && !hbase) return;
+        if ((!dh || !sh) && !vbase) return;
+        uint8_t* dptr = static_cast<uint8_t*>(dh ? hbase : vbase) + uint64_t(dh ? dst - rp : dst) * bytes;
+        uint8_t* sptr = static_cast<uint8_t*>(sh ? hbase : vbase) + uint64_t(sh ? src - rp : src) * bytes;
+        const cudaMemcpyKind kind = (!dh && !sh) ? cudaMemcpyDeviceToDevice : cudaMemcpyDefault;
+        if (cudaMemcpyAsync(dptr, sptr, bytes, kind, stream) != cudaSuccess) ok = false;
     };
     for (size_t l = 0; l < L.size(); ++l) {
         if (!L[l].full) continue;
         if (kv.fmt == KvFormat::F16) {
-            cp(kc[l], pg.k);
-            cp(vc[l], pg.v);
+            cp(kc[l], nullptr, pg.k);
+            cp(vc[l], nullptr, pg.v);
         } else {
-            cp(kv.kq[l], pg.k);
-            cp(kv.vq[l], pg.v);
-            cp(kv.ks[l], pg.ks);
-            cp(kv.vs[l], pg.vs);
+            cp(kv.kq[l], kv.hkq[l], pg.k);
+            cp(kv.vq[l], kv.hvq[l], pg.v);
+            cp(kv.ks[l], kv.hks[l], pg.ks);
+            cp(kv.vs[l], kv.hvs[l], pg.vs);
             if (kv.fmt == KvFormat::Limbus) {
-                cp(kv.km[l], pg.km);
-                cp(kv.vm[l], pg.vm);
+                cp(kv.km[l], nullptr, pg.km);
+                cp(kv.vm[l], nullptr, pg.vm);
             }
         }
     }
+    return ok;
 }
 
 // The live slot's table to the device through a staging ring (a slot is reused only after the copy that read it has run).
@@ -58,8 +67,19 @@ bool Gpu::Impl::pages_for(int lo, int hi) {
     if (!pool || st.slots.empty()) return false;
     std::vector<kv::PageCopy> cp;
     const bool ok = pool->write(st.cur, lo, hi, &cp);
-    for (const kv::PageCopy& x : cp) page_copy(x.dst, x.src);
-    return sync_pt() && ok;
+    bool copy_ok = true;
+    for (const kv::PageCopy& x : cp) if (!page_copy(x.dst, x.src)) copy_ok = false;
+    if (ok && kv.resident_pages > 0 && kv.resident_pages < pool->pages() && hi > lo) {
+        const int c0 = lo / kv::kPagePositions, c1 = (hi - 1) / kv::kPagePositions;
+        for (int c = c0; c <= c1; ++c) {
+            if (lo > c * kv::kPagePositions) continue;
+            kv::PageCopy ev;
+            if (pool->promote_chunk(st.cur, c, kv.resident_pages, c0, &ev)) {
+                if (!page_copy(ev.dst, ev.src)) copy_ok = false;
+            }
+        }
+    }
+    return copy_ok && sync_pt() && ok;
 }
 
 void Gpu::slot_cut(int keep) {
@@ -109,16 +129,20 @@ bool Gpu::slot_share(int from, int n) {
     if (!I.pool || from < 0 || from >= int(I.st.slots.size()) || from == I.st.cur || n < 1 || n > I.n_ctx) return false;
     std::vector<kv::PageCopy> cp;
     if (!I.pool->share(I.st.cur, from, n, &cp)) return false;
-    for (const kv::PageCopy& x : cp) I.page_copy(x.dst, x.src);
+    bool copy_ok = true;
+    for (const kv::PageCopy& x : cp) if (!I.page_copy(x.dst, x.src)) copy_ok = false;
     // the indexer's pooled keys of the shared positions (whole blocks; the one being filled travels with the checkpoint)
     if (I.qsa.ready && I.q.idx_kpool > 0 && n / I.q.idx_kpool > 0) {
         const size_t bytes = size_t(n / I.q.idx_kpool) * 128 * sizeof(__half);
         const std::vector<__half*>& src = I.st.slots[size_t(from)].qpool;
         for (size_t l = 0; l < I.qsa.pool.size() && l < src.size(); ++l)
-            if (I.qsa.pool[l] && src[l] && cudaMemcpyAsync(I.qsa.pool[l], src[l], bytes, cudaMemcpyDeviceToDevice, I.stream) != cudaSuccess)
-                return false;
+            if (I.qsa.pool[l] && src[l] && cudaMemcpyAsync(I.qsa.pool[l], src[l], bytes, cudaMemcpyDeviceToDevice, I.stream) != cudaSuccess) {
+                copy_ok = false;
+                break;
+            }
     }
     if (I.df && !I.df->share_slot(from, I.st.cur, n)) I.df->reset_slot(I.st.cur);  // the drafter's context follows the pages when it can
+    if (!copy_ok) return false;
     if (!I.sync_pt()) return false;
     // Limbus (LSP-08b): the borrower continues from `n`. Everything the lender sealed below its
     // watermark is already in the shared pages and must not be re-encoded: the watermark lands on the
