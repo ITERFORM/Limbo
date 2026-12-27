@@ -40,7 +40,7 @@ struct W {
 // What the q4e feeder hands a layer's device wait (mapped, then copied to the device): the lane's jobs -> dn rows,
 // and the PCIe share's.
 struct Q4eCtl {
-    static constexpr int kDma = 8;   // device-computed misses: the prefetched ones, then the PCIe share (at most 4)
+    static constexpr int kDma = 32;  // device-computed misses: prefetched/PCIe-share pairs (single step <= 8, window <= 32)
     int32_t n_miss = 0, n_dma = 0;
     int32_t dma_idx[kDma] = {};
     int32_t miss_idx[256] = {};
@@ -429,6 +429,13 @@ struct Gpu::Impl {
         int n_jobs = 0;   // the last window MoE's lane jobs (misses grouped by expert)
         cpu::ExpertJob jobs[2][kQ4ePairs];   // a group's jobs, alive from submit to finish (the lane keeps the pointer)
         int n_miss[2] = {};
+        int n_dma[2] = {};
+        DeviceExpertGrouper exp_grouper;  // L2-cache expert grouping for resident pairs in q4e_rows_front
+        // PCIe DMA share scratch for speculative/batched windows (up to Q4eCtl::kDma pairs across kDmaShare unique blobs)
+        float *dma_x = nullptr, *dma_g = nullptr, *dma_u = nullptr, *dma_h = nullptr, *dn_dma = nullptr;
+        int32_t *dma_slot_h = nullptr, *dma_slot_d = nullptr;
+        int32_t *dma_id_h = nullptr, *dma_id_d = nullptr;
+        int32_t *dma_row_h = nullptr, *dma_row_d = nullptr;
         int pending = 0;   // the length of the last write_back = false window, what commit() may take a prefix of
         int pos0 = 0;      // its first position
         int last_T = 0;    // the rows of the last window (or 1: a plain row) whose residuals st holds

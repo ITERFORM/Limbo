@@ -155,6 +155,16 @@ bool load_profile(std::string_view arch, int64_t n_embd, int64_t n_vocab, MainOp
             else if (k == "vision_max_tokens") set_if("cfg.vision_max_tokens", [&] { o.cfg.vision_max_tokens = std::atoi(v.c_str()); });
             else if (k == "vision_threads") set_if("cfg.vision_threads", [&] { o.cfg.vision_threads = std::atoi(v.c_str()); });
             else if (k == "max_tokens") set_if("cfg.default_max_tokens", [&] { o.cfg.default_max_tokens = std::atoi(v.c_str()); });
+            else if (k == "threads") set_if("threads", [&] { o.threads = std::max(1, std::atoi(v.c_str())); });
+            else if (k == "kv_resident") set_if("kv_resident", [&] { o.kv_resident = std::max(0, std::atoi(v.c_str())); });
+            else if (k.starts_with("env.") && k.size() > 4) {
+                const std::string ev = k.substr(4);
+                // Only set if not already explicitly provided in the operator's shell environment.
+                if (std::getenv(ev.c_str()) == nullptr) {
+                    ::setenv(ev.c_str(), v.c_str(), 0);
+                    did.emplace_back(k);
+                }
+            }
             // unknown keys are ignored: a profile may carry forward-compatible notes
         }
         if (applied) {

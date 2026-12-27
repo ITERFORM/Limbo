@@ -226,15 +226,24 @@ class AutofitPlan:
     env: dict[str, str]
     pruned_knobs: list[str]
     reasons: list[str]
+    checkpoints: int = 8
+    threads: int = 6
+    kv_resident: int = 0
+    wide_horizon: int = 127
+    ext_gate: float = 1.015
+    ext_max: int = 4
+    bypass_min: int = 7
 
     def to_flags(self, model: str = "") -> list[str]:
         flags: list[str] = []
         if model:
             flags += ["-m" if Path(model).is_file() else "-hf", model]
         flags += ["--ctx", str(self.ctx), "--kv", self.kv]
+        if self.kv_resident > 0:
+            flags += ["--kv-resident", str(self.kv_resident)]
         if self.arch != "inkling2_loop":
             flags += ["--prefill-planes", str(self.prefill_planes)]
-        flags += ["--slots", str(self.slots), "--spec", self.spec]
+        flags += ["--slots", str(self.slots), "--checkpoints", str(self.checkpoints), "--threads", str(self.threads), "--spec", self.spec]
         if self.spec in ("auto", "dflash", "dspark") and self.arch != "inkling2_loop":
             flags += ["--draft-quant", self.draft_quant]
         flags += ["--vram-reserve-mib", str(self.vram_reserve_mib)]
@@ -249,29 +258,34 @@ class AutofitPlan:
         safe_arch = "".join(c for c in (self.arch or "unknown") if c.isalnum() or c in "_-.").lstrip(".") or "unknown"
         lines = [
             f"# auto-settled by hw_autofit.py for {self.hw.gpu_name} (sm_{self.hw.sm}, {self.hw.vram_total_mib} MiB VRAM)",
-            "# explicit --flags always override this file; delete or overwrite to re-autofit",
-        ]
-        if self.env:
-            env_line = " ".join(f"{k}={v}" for k, v in sorted(self.env.items()))
-            lines.append(f"# recommended env: {env_line}")
-        lines += [
-            f"arch           = {safe_arch}",
+            "# explicit --flags and shell env vars always override this file; delete or overwrite to re-autofit",
+            f"arch             = {safe_arch}",
         ]
         if n_embd > 0:
-            lines.append(f"n_embd         = {n_embd}")
+            lines.append(f"n_embd           = {n_embd}")
         if n_vocab > 0:
-            lines.append(f"n_vocab        = {n_vocab}")
+            lines.append(f"n_vocab          = {n_vocab}")
         lines += [
-            f"ctx            = {self.ctx}",
-            f"kv             = {self.kv}",
-            f"prefill_planes = {self.prefill_planes}",
-            f"spec           = {self.spec}",
-            f"draft_quant    = {self.draft_quant}",
-            f"slots          = {self.slots}",
+            f"ctx              = {self.ctx}",
+            f"kv               = {self.kv}",
+            f"prefill_planes   = {self.prefill_planes}",
+            f"spec             = {self.spec}",
+            f"draft_quant      = {self.draft_quant}",
+            f"slots            = {self.slots}",
+            f"checkpoints      = {self.checkpoints}",
+            f"threads          = {self.threads}",
             f"vram_reserve_mib = {self.vram_reserve_mib}",
+            f"wide_horizon     = {self.wide_horizon}",
+            f"ext_gate         = {self.ext_gate}",
+            f"ext_max          = {self.ext_max}",
+            f"bypass_min       = {self.bypass_min}",
         ]
+        if self.kv_resident > 0:
+            lines.append(f"kv_resident      = {self.kv_resident}")
         if corpus:
-            lines.append(f"corpus         = {corpus}")
+            lines.append(f"corpus           = {corpus}")
+        for k, v in sorted(self.env.items()):
+            lines.append(f"env.{k} = {v}")
         return "\n".join(lines) + "\n"
 
     def install_profile(self, *, n_embd: int = 0, n_vocab: int = 0, corpus: str = "") -> str:
@@ -435,6 +449,12 @@ def build_autofit_plan(
         env["LIMBO_LANE_GENERIC"] = "1"
         reasons.append("CPU lacks AVX2: portable scalar lane enabled")
 
+    threads = max(4, hw.cpu_logical - 2) if hw.cpu_logical >= 8 else max(1, hw.cpu_logical)
+    checkpoints = 4 if (tiered_moe and hw.vram_total_mib <= 16384) else 8
+    kv_resident = 16384 if (arch == "qwen4exp" and tiered_moe and chosen_kv == "q8" and chosen_ctx >= 32768) else 0
+    if kv_resident > 0:
+        reasons.append(f"tiered Q4E Q8 KV: kv_resident={kv_resident} keeps hot KV in VRAM and spills cold pages to RAM for more resident experts")
+
     return AutofitPlan(
         hw=hw,
         arch=arch,
@@ -449,6 +469,9 @@ def build_autofit_plan(
         env=env,
         pruned_knobs=sorted(set(pruned)),
         reasons=reasons,
+        checkpoints=checkpoints,
+        threads=threads,
+        kv_resident=kv_resident,
     )
 
 

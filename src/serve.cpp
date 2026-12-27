@@ -84,8 +84,11 @@ bool introlevel_settle(const std::string& root, const std::string& model, const 
         std::fprintf(stderr, "%s: autofit requires a resolved .gguf model file; skipping\n", prog.c_str());
         return false;
     }
-    // Opt-in full measurement sweep (LIMBO_INTROLEVEL_SWEEP=1); otherwise use instant hardware autofit.
-    if (allow_full_sweep && std::getenv("LIMBO_INTROLEVEL_SWEEP") != nullptr) {
+    // Run the full measurement sweep on first boot when no profile exists (disable with LIMBO_INTROLEVEL_SWEEP=0
+    // or --no-introlevel); falls back cleanly to instant hw_autofit if specbench/gguf_info is absent or fails.
+    const char* sweep_env = std::getenv("LIMBO_INTROLEVEL_SWEEP");
+    const bool want_sweep = allow_full_sweep && !(sweep_env && std::string_view(sweep_env) == "0");
+    if (want_sweep) {
         const std::filesystem::path specbench = std::filesystem::path(root) / "bench" / "specbench" / "specbench.py";
         const std::filesystem::path gguf_info = std::filesystem::path(root) / "build" / "bin" / "tools" / "gguf_info";
         if (std::filesystem::exists(specbench) && std::filesystem::exists(gguf_info)) {
@@ -94,7 +97,7 @@ bool introlevel_settle(const std::string& root, const std::string& model, const 
                 " --server " + shell_quote((std::filesystem::path(root) / "build" / "bin" / "tools" / prog).string()) +
                 " --full-sweep --emit-profile --install-profile --profile tools --port 8090";
             if (!corpus.empty()) cmd += " --corpus " + shell_quote(corpus);
-            std::printf("%s: no profile matched — running full fitting sweep (LIMBO_INTROLEVEL_SWEEP=1) ...\n", prog.c_str());
+            std::printf("%s: no profile matched — running first-boot introlevel fitting sweep (LIMBO_INTROLEVEL_SWEEP=0 for instant hw_autofit) ...\n", prog.c_str());
             std::fflush(stdout);
             const int rc = std::system(cmd.c_str());
             if (rc == 0) return true;
@@ -2793,7 +2796,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         } else if (is("--host") && (v = val())) o.host = v;
         else if (is("--port") && (v = val())) o.port = std::atoi(v);
         else if (is("--ctx") && (v = val())) { o.ctx = std::string(v) == "max" ? 0 : std::string(v) == "auto" ? -1 : std::max(1, std::atoi(v)); set_fields.insert("ctx"); }
-        else if ((is("-t") || is("--threads")) && (v = val())) o.threads = std::atoi(v);
+        else if ((is("-t") || is("--threads")) && (v = val())) { o.threads = std::atoi(v); set_fields.insert("threads"); }
         else if (is("--model-name") && (v = val())) o.name = v;
         else if (is("--max-tokens") && (v = val())) { o.cfg.default_max_tokens = std::atoi(v); set_fields.insert("cfg.default_max_tokens"); }
         else if (is("--temperature") && (v = val())) temperature = std::atof(v);

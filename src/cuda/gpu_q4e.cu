@@ -249,6 +249,15 @@ __global__ void q4e_scatter_kernel(float* dn, const float* packed, const int32_t
     if (j < n) dn[static_cast<int64_t>(idx[m]) * n + j] = __ldcv(packed + static_cast<int64_t>(m) * n + j);
 }
 
+// Gather `count` activation rows from `src[row_idx[p]]` into contiguous `dst[p]` for window PCIe DMA experts.
+__global__ void q4e_gather_rows_kernel(float* __restrict__ dst, const float* __restrict__ src,
+                                       const int32_t* __restrict__ row_idx, int count, int n) {
+    const int p = blockIdx.y;
+    if (p >= count) return;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n) dst[static_cast<int64_t>(p) * n + j] = src[static_cast<int64_t>(row_idx[p]) * n + j];
+}
+
 }  // namespace
 
 // The PLE window and hash (step.cpp ple_hash_block): the token and its predecessors, a missing or EOS
@@ -1118,6 +1127,9 @@ void Gpu::Impl::q4e_cache_close() {
             s.ram = nullptr;
         }
     if (qq.dma_ids_h) { (void)cudaFreeHost(qq.dma_ids_h); qq.dma_ids_h = nullptr; }
+    if (qrw.dma_slot_h) { (void)cudaFreeHost(qrw.dma_slot_h); qrw.dma_slot_h = nullptr; }
+    if (qrw.dma_id_h) { (void)cudaFreeHost(qrw.dma_id_h); qrw.dma_id_h = nullptr; }
+    if (qrw.dma_row_h) { (void)cudaFreeHost(qrw.dma_row_h); qrw.dma_row_h = nullptr; }
     for (auto*& p : qpf.emb_h) if (p) { (void)cudaFreeHost(p); p = nullptr; }
     for (auto*& p : qpf.eptr_h) if (p) { (void)cudaFreeHost(p); p = nullptr; }
     if (qpf.cnt_h) { (void)cudaFreeHost(qpf.cnt_h); qpf.cnt_h = nullptr; }
@@ -2076,9 +2088,14 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
             return false;
         if (sb.base) {
             float *gb = qrw.gbuf + P0 * nff, *ub = qrw.ubuf + P0 * nff, *hb = qrw.hbuf + P0 * nff;
+            // Group resident pairs by expert slot so shared experts across rows stay hot in L2 cache.
+            const int32_t* exp_order = (n >= 2 && np <= DeviceExpertGrouper::kMaxPairs &&
+                                        qrw.exp_grouper.build_order(qq.d_sel + P0, np, s))
+                                           ? qrw.exp_grouper.order()
+                                           : nullptr;
             if (!limbo::cuda::gemv_experts_gate_up(y.geh.type, sb.base, sb.base + sb.ge, sb.blob, qq.d_sel + P0, np, mixed, hb, nff, e,
                                                    s, nu, e, qrw.ids + P0, reinterpret_cast<const float*>(y.gsc.p),
-                                                   reinterpret_cast<const float*>(y.usc.p))) {
+                                                   reinterpret_cast<const float*>(y.usc.p), exp_order)) {
                 if (!limbo::cuda::gemv_experts(y.geh.type, sb.base, sb.blob, qq.d_sel + P0, np, mixed, e, gb, nff, e, s, nu) ||
                     !limbo::cuda::gemv_experts(y.ueh.type, sb.base + sb.ge, sb.blob, qq.d_sel + P0, np, mixed, e, ub, nff, e, s, nu))
                     return false;
@@ -2088,7 +2105,7 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
                 ops::swiglu(gb, ub, hb, np * nff, s);
             }
             if (!limbo::cuda::gemv_experts_down_fast(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel + P0, np, hb, qrw.dn + P0 * e,
-                                                     e, nff, s, qrw.ids + P0, reinterpret_cast<const float*>(y.dsc.p))) {
+                                                     e, nff, s, qrw.ids + P0, reinterpret_cast<const float*>(y.dsc.p), exp_order)) {
                 if (!limbo::cuda::gemv_experts(y.deh.type, sb.base + 2 * sb.ge, sb.blob, qq.d_sel + P0, np, hb, nff, qrw.dn + P0 * e, e, nff, s))
                     return false;
                 if (y.dsc.p)
@@ -2121,6 +2138,10 @@ bool Gpu::Impl::q4e_rows_back(int l, int r0, int n, int g) {
     if (!qq.resident) {
         if (!q4e_wait(Q4e::kDone + 2 * l + g, qq.ctl_d[g], qq.ctl_dev[g], Q4eCtl::kHead + n * nu)) return false;
         const dim3 gs(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(n * nu));
+        if (qq.dma_min > 0 && qrw.dn_dma) {
+            const dim3 gd(static_cast<unsigned>((e + 255) / 256), Q4eCtl::kDma);
+            q4e_scatter_kernel<<<gd, 256, 0, s>>>(qrw.dn, qrw.dn_dma, qq.ctl_dev[g]->dma_idx, &qq.ctl_dev[g]->n_dma, e);
+        }
         q4e_scatter_kernel<<<gs, 256, 0, s>>>(qrw.dn, qrw.dn_hd + P0 * e, qq.ctl_dev[g]->miss_idx, &qq.ctl_dev[g]->n_miss, e);
     }
     if (wi >= 0) (void)cudaEventRecord(ck.w1[wi], s);
@@ -2181,46 +2202,134 @@ bool Gpu::Impl::q4e_rows_submit(int l, int r0, int n, int g, bool last) {
         }
         nm = w;
     }
+    // Group misses by unique expert, then optionally offload up to kDmaShare RAM-resident unique experts
+    // (preferring those shared by the most rows in the window) onto dma_stream in parallel with the CPU lane.
+    int n_unique = 0;
+    int32_t uniq_ex[kQ4ePairs];
+    Q4e::Blob uniq_src[kQ4ePairs];
+    int uniq_cnt[kQ4ePairs] = {};
+    bool uniq_ram[kQ4ePairs] = {};
+    int miss_grp[kQ4ePairs];
+    const Q4e::Slab& sb = qq.slab[size_t(l)];
+    for (int a = 0; a < nm; ++a) {
+        int u = -1;
+        for (int k = 0; k < n_unique; ++k) {
+            if (uniq_ex[k] == ms[a].ex) { u = k; break; }
+        }
+        if (u < 0) {
+            u = n_unique++;
+            uniq_ex[u] = ms[a].ex;
+            uniq_src[u] = ms[a].src;
+            uniq_cnt[u] = 0;
+            if (sb.ram) {
+                const int32_t rt = sb.ram_slot_of[static_cast<uint32_t>(ms[a].ex)];
+                uniq_ram[u] = (rt >= 0 && sb.ram_ready[size_t(rt)] && ms[a].src.g == sb.ram_ptr[size_t(rt)]);
+            }
+        }
+        miss_grp[a] = u;
+        ++uniq_cnt[u];
+    }
+
+    // Pick up to kDmaShare RAM-resident unique experts for the PCIe share (highest row reuse first).
+    bool is_dma_grp[kQ4ePairs] = {};
+    int dma_grp_list[Q4e::kDmaShare];
+    int n_dma_exp = 0, n_dma_pairs = 0;
+    if (qq.dma_min > 0 && n_unique >= qq.dma_min && sb.ram && qq.dma_buf && qrw.dma_x) {
+        const int want = std::min(Q4e::kDmaShare, std::max(1, int(qq.pcie_share * float(n_unique) + 0.5f)));
+        for (int pick = 0; pick < want; ++pick) {
+            int best = -1;
+            for (int u = 0; u < n_unique; ++u) {
+                if (is_dma_grp[u] || !uniq_ram[u]) continue;
+                if (n_dma_pairs + uniq_cnt[u] > Q4eCtl::kDma) continue;
+                if (best < 0 || uniq_cnt[u] > uniq_cnt[best]) best = u;
+            }
+            if (best < 0) break;
+            is_dma_grp[best] = true;
+            dma_grp_list[n_dma_exp++] = best;
+            n_dma_pairs += uniq_cnt[best];
+        }
+    }
+
     cpu::ExpertJob* jobs = qrw.jobs[g];
     Q4eCtl& ctl = *qq.ctl_h[g];
     int n_miss = 0, n_jobs = 0;
-    {
-        bool taken[kQ4ePairs] = {};
+    for (int u = 0; u < n_unique; ++u) {
+        if (is_dma_grp[u]) continue;
+        cpu::ExpertJob& job = jobs[n_jobs++];
+        job.w.gate = uniq_src[u].g;
+        job.w.up = uniq_src[u].u;
+        job.w.down = uniq_src[u].d;
+        job.w.gate_type = y.geh.type;
+        job.w.up_type = y.ueh.type;
+        job.w.down_type = y.deh.type;
+        job.w.n_embd = e;
+        job.w.n_ff = nff;
+        job.act_row = qrw.miss_row + P0 + n_miss;
+        job.out = qrw.dn_h + static_cast<size_t>(P0 + n_miss) * e;
+        job.g_scale = y.gscale_h.empty() ? 1.0f : y.gscale_h[size_t(uniq_ex[u])];
+        job.u_scale = y.uscale_h.empty() ? 1.0f : y.uscale_h[size_t(uniq_ex[u])];
+        job.dn_scale = y.dscale_h.empty() ? 1.0f : y.dscale_h[size_t(uniq_ex[u])];
+        job.nrows = 0;
         for (int a = 0; a < nm; ++a) {
-            if (taken[a]) continue;
-            cpu::ExpertJob& job = jobs[n_jobs++];
-            job.w.gate = ms[a].src.g;
-            job.w.up = ms[a].src.u;
-            job.w.down = ms[a].src.d;
-            job.w.gate_type = y.geh.type;
-            job.w.up_type = y.ueh.type;
-            job.w.down_type = y.deh.type;
-            job.w.n_embd = e;
-            job.w.n_ff = nff;
-            job.act_row = qrw.miss_row + P0 + n_miss;
-            job.out = qrw.dn_h + static_cast<size_t>(P0 + n_miss) * e;
-            // NVFP4: the lane scales its own products by the expert's global scale; a non-NVFP4 job gets 1.0 (no-op).
-            job.g_scale = y.gscale_h.empty() ? 1.0f : y.gscale_h[size_t(ms[a].ex)];
-            job.u_scale = y.uscale_h.empty() ? 1.0f : y.uscale_h[size_t(ms[a].ex)];
-            job.dn_scale = y.dscale_h.empty() ? 1.0f : y.dscale_h[size_t(ms[a].ex)];
-            job.nrows = 0;
-            for (int b = a; b < nm; ++b) {
-                if (taken[b] || ms[b].ex != ms[a].ex) continue;
-                taken[b] = true;
-                qrw.miss_row[P0 + n_miss] = ms[b].row;
-                ctl.miss_idx[n_miss] = ms[b].pair;
-                ++n_miss;
-                ++job.nrows;
-            }
+            if (miss_grp[a] != u) continue;
+            qrw.miss_row[P0 + n_miss] = ms[a].row;
+            ctl.miss_idx[n_miss] = ms[a].pair;
+            ++n_miss;
+            ++job.nrows;
         }
     }
     qrw.n_jobs = n_jobs;
     std::string lerr;
     const auto t_lane = std::chrono::steady_clock::now();
     ctl.n_miss = n_miss;
-    ctl.n_dma = 0;
+    ctl.n_dma = n_dma_pairs;
     qrw.n_miss[g] = n_miss;
+    qrw.n_dma[g] = n_dma_pairs;
+    // Submit CPU lane FIRST so CPU workers start immediately before we enqueue PCIe DMA work.
     if (n_miss > 0 && !qq.lane->submit(qrw.post + static_cast<size_t>(r0) * e, n, jobs, n_jobs, &lerr)) return false;
+
+    if (n_dma_pairs > 0) {
+        cudaStream_t ds = qq.dma_stream;
+        int dp = 0;
+        for (int k = 0; k < n_dma_exp; ++k) {
+            const int u = dma_grp_list[k];
+            if (cudaMemcpyAsync(qq.dma_buf + uint64_t(k) * qq.dma_blob, uniq_src[u].g, sb.blob, cudaMemcpyHostToDevice, ds) != cudaSuccess)
+                return false;
+            for (int a = 0; a < nm; ++a) {
+                if (miss_grp[a] != u) continue;
+                qrw.dma_slot_h[dp] = k;
+                qrw.dma_id_h[dp] = uniq_ex[u];
+                qrw.dma_row_h[dp] = ms[a].row;
+                ctl.dma_idx[dp] = ms[a].pair;
+                ++dp;
+            }
+        }
+        const float* mixed = qrw.mixed + size_t(r0) * size_t(e);
+        q4e_gather_rows_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(n_dma_pairs)), 256, 0, ds>>>(
+            qrw.dma_x, mixed, qrw.dma_row_d, n_dma_pairs, e);
+        if (!limbo::cuda::gemv_experts_gate_up(y.geh.type, qq.dma_buf, qq.dma_buf + sb.ge, qq.dma_blob, qrw.dma_slot_d, n_dma_pairs,
+                                               qrw.dma_x, qrw.dma_h, nff, e, ds, 1, e, qrw.dma_id_d,
+                                               reinterpret_cast<const float*>(y.gsc.p), reinterpret_cast<const float*>(y.usc.p))) {
+            if (!limbo::cuda::gemv_experts(y.geh.type, qq.dma_buf, qq.dma_blob, qrw.dma_slot_d, n_dma_pairs, qrw.dma_x, e, qrw.dma_g, nff, e, ds, 1) ||
+                !limbo::cuda::gemv_experts(y.ueh.type, qq.dma_buf + sb.ge, qq.dma_blob, qrw.dma_slot_d, n_dma_pairs, qrw.dma_x, e, qrw.dma_u, nff, e, ds, 1))
+                return false;
+            if (y.gsc.p || y.usc.p)
+                q4e_scale_gu_kernel<<<dim3(static_cast<unsigned>((nff + 255) / 256), static_cast<unsigned>(n_dma_pairs)), 256, 0, ds>>>(
+                    qrw.dma_g, qrw.dma_u, reinterpret_cast<const float*>(y.gsc.p), reinterpret_cast<const float*>(y.usc.p), qrw.dma_id_d, nff);
+            ops::swiglu(qrw.dma_g, qrw.dma_u, qrw.dma_h, n_dma_pairs * nff, ds);
+        }
+        if (!limbo::cuda::gemv_experts_down_fast(y.deh.type, qq.dma_buf + 2 * sb.ge, qq.dma_blob, qrw.dma_slot_d, n_dma_pairs,
+                                                 qrw.dma_h, qrw.dn_dma, e, nff, ds, qrw.dma_id_d,
+                                                 reinterpret_cast<const float*>(y.dsc.p))) {
+            if (!limbo::cuda::gemv_experts(y.deh.type, qq.dma_buf + 2 * sb.ge, qq.dma_blob, qrw.dma_slot_d, n_dma_pairs,
+                                           qrw.dma_h, nff, qrw.dn_dma, e, nff, ds))
+                return false;
+            if (y.dsc.p)
+                q4e_scale_dn_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(n_dma_pairs)), 256, 0, ds>>>(
+                    qrw.dn_dma, reinterpret_cast<const float*>(y.dsc.p), qrw.dma_id_d, e);
+        }
+        qq.dma_n += uint64_t(n_dma_exp);
+    }
     if (ck.on) ck.sync += std::chrono::duration<double, std::milli>(t_lane - t_bell).count();
     return true;
 }
@@ -2231,6 +2340,7 @@ bool Gpu::Impl::q4e_rows_finish(int l, int g, bool last) {
     Q4eClock& ck = Q4eClock::get();
     const auto t0 = std::chrono::steady_clock::now();
     if (qrw.n_miss[g] > 0) q.lane->wait();
+    if (qrw.n_dma[g] > 0 && cudaStreamSynchronize(q.dma_stream) != cudaSuccess) return false;
     if (ck.on) ck.lane += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     q4e_done(2 * l + g);
     if (last) q4e_pr_poll(l);
@@ -2438,6 +2548,21 @@ bool Gpu::Impl::ensure_q4e_rows() {
                       cudaHostGetDevicePointer(reinterpret_cast<void**>(&qrw.dn_hd), qrw.dn_h, 0) != cudaSuccess))
         return false;
     if (!qrw.d_am && !(qrw.d_am = dalloc<int32_t>(size_t(row_cap)))) return false;
+    if (!qrw.dma_x && q.dma_buf) {
+        constexpr size_t kD = Q4eCtl::kDma;
+        if (!(qrw.dma_x = dalloc<float>(kD * size_t(cc.n_embd))) ||
+            !(qrw.dn_dma = dalloc<float>(kD * size_t(cc.n_embd))) ||
+            !(qrw.dma_g = dalloc<float>(kD * size_t(cc.n_ff_exp))) ||
+            !(qrw.dma_u = dalloc<float>(kD * size_t(cc.n_ff_exp))) ||
+            !(qrw.dma_h = dalloc<float>(kD * size_t(cc.n_ff_exp))) ||
+            cudaHostAlloc(reinterpret_cast<void**>(&qrw.dma_slot_h), sizeof(int32_t) * kD, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(reinterpret_cast<void**>(&qrw.dma_slot_d), qrw.dma_slot_h, 0) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void**>(&qrw.dma_id_h), sizeof(int32_t) * kD, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(reinterpret_cast<void**>(&qrw.dma_id_d), qrw.dma_id_h, 0) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void**>(&qrw.dma_row_h), sizeof(int32_t) * kD, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(reinterpret_cast<void**>(&qrw.dma_row_d), qrw.dma_row_h, 0) != cudaSuccess)
+            return false;
+    }
     return true;
 }
 
