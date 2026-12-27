@@ -47,13 +47,12 @@ double now_s() {
 
 #ifdef __linux__
 // Best-effort Linux low-latency scheduling:
-//  1) apply_linux_nice(): called before backend open so worker pools inherit the best allowed negative nice
-//     (e.g. -11 under ulimit -e 31, down to -15 under root/CAP_SYS_NICE) while background prefetchers still
-//     drop themselves via nice(+10).
-//  2) apply_linux_main_rt(): called right before service.serve() (after worker pools & probes exist) to put
-//     ONLY the main serve / CUDA-submission thread on gentle SCHED_RR (prio 10, SCHED_RESET_ON_FORK) when
-//     RLIMIT_RTPRIO permits — sub-10 us wakeup on PREEMPT/zen kernels without starving desktop or audio.
-// Opt-out: LIMBO_RT=off (or LIMBO_RT=nice to skip SCHED_RR).
+//  1) apply_linux_nice(): called before backend open so main + worker pools share the best allowed negative
+//     nice (e.g. -11 under ulimit -e 31, down to -15 under root/CAP_SYS_NICE) under SCHED_OTHER — beating
+//     background desktop jobs without SCHED_RR -> SCHED_OTHER spin-wait priority inversion.
+//  2) apply_linux_main_rt(): opt-in via LIMBO_RT=rr (not default: when the main thread busy-spins in
+//     q4e_bell_wait / cpu_lane_pool::wait for SCHED_OTHER workers, SCHED_RR causes priority inversion).
+// Opt-out: LIMBO_RT=off.
 int apply_linux_nice() {
     if (const char* env = std::getenv("LIMBO_RT")) {
         if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) return 0;
@@ -70,11 +69,8 @@ int apply_linux_nice() {
 }
 
 int apply_linux_main_rt() {
-    if (const char* env = std::getenv("LIMBO_RT")) {
-        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0 ||
-            std::strcmp(env, "nice") == 0)
-            return 0;
-    }
+    const char* env = std::getenv("LIMBO_RT");
+    if (!env || std::strcmp(env, "rr") != 0) return 0;
     struct rlimit rl {};
     int max_rt = 0;
     if (geteuid() == 0) max_rt = 10;

@@ -197,6 +197,10 @@ void Gpu::release_slot(int slot) {
     if (!I.pool || slot < 0 || slot >= int(I.st.slots.size())) return;
     I.pool->cut(slot, 0);
     if (slot == I.st.cur) I.sync_pt();
+    if (I.kv.fmt == KvFormat::Limbus && size_t(slot) < I.seal_w.size()) {
+        I.seal_w[size_t(slot)] = kSealSinkTokens;
+        if (slot == I.st.cur) I.seal_w_push(kSealSinkTokens, I.stream);
+    }
     if (I.df) I.df->reset_slot(slot);
 }
 

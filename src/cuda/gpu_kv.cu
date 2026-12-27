@@ -362,25 +362,31 @@ bool Gpu::Impl::carve_slot_ring(Slot& h, uint8_t* blob_base, uint8_t*& at, uint6
 bool Gpu::Impl::carve_slot_edges(Slot& h, uint8_t* blob_base, uint8_t*& at, uint64_t blob_b, size_t n_layers) {
     if (kv.fmt != KvFormat::Limbus) return true;
     if (!blob_base || !at || at < blob_base) return false;
-    // One K + transposed V edge plane per full-attention layer, the F16 layout, sized over the fixed
-    // sink+ring window (kv_planes is the canonical geometry). Carved from the slot's blob after the
-    // sections set_slots carves before; a no-op when the format is not Limbus.
+    // One K + transposed V edge plane and one K + V circular staging ring per full-attention layer.
+    // Carved from the slot's blob after the sections set_slots carves before; a no-op when not Limbus.
     const KvPlanes pl = kv_planes(KvFormat::Limbus, kSealSinkTokens + kSealRingTokens, 256, c.n_head_kv, c.hd);
+    const uint64_t stage_b = uint64_t(cuda::kSealStagePositions) * uint64_t(c.n_head_kv) * uint64_t(c.hd) * sizeof(float);
     uint64_t need = 0;
     for (size_t l = 0; l < n_layers; ++l) {
         if (!L[l].full) continue;
-        need += up256(pl.sk) + up256(pl.sv);
+        need += up256(pl.sk) + up256(pl.sv) + 2 * up256(stage_b);
     }
     const uint64_t used = static_cast<uint64_t>(at - blob_base);
     if (used > blob_b || need > blob_b - used) return false;  // the blob ran out of room: the slot keeps no edges
     h.lek.assign(n_layers, nullptr);
     h.lev.assign(n_layers, nullptr);
+    h.kstage.assign(n_layers, nullptr);
+    h.vstage.assign(n_layers, nullptr);
     for (size_t l = 0; l < n_layers; ++l) {
         if (!L[l].full) continue;
         h.lek[l] = reinterpret_cast<__half*>(at);
         at += up256(pl.sk);
         h.lev[l] = reinterpret_cast<__half*>(at);
         at += up256(pl.sv);
+        h.kstage[l] = reinterpret_cast<float*>(at);
+        at += up256(stage_b);
+        h.vstage[l] = reinterpret_cast<float*>(at);
+        at += up256(stage_b);
     }
     return true;
 }

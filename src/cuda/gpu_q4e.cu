@@ -2828,10 +2828,8 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
     }
     if (!I.q4e_rows_finish(nl - 1, split ? 1 : 0, true)) return fail();
     if (!I.q4e_end()) return false;
-    if (I.kv.fmt == KvFormat::Limbus) {
-        for (int k = 0; k < qrw.n_runs; ++k)
-            if (qrw.runs[k].n == 1 && !I.seal_progress(qrw.runs[k].slot, qrw.runs[k].pos + 1)) return false;
-    }
+    qrw.n_runs = 0;
+    if (write_back && I.kv.fmt == KvFormat::Limbus && !I.seal_progress(I.st.cur, pos0 + T)) return false;
 
     // A window that IS the accepted sequence (write_back) advanced its own copy of the PLE conv history; hand it
     // back. ple_conv_silu_rows has no write_back -- it always rolls the history it is given -- so the window's

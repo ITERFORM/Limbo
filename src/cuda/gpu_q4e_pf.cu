@@ -1056,7 +1056,6 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     std::vector<cudaEvent_t> evs;
     auto ev_at = [&](size_t i) -> cudaEvent_t { return evs[i]; };
     const size_t kSt = 0, kC = size_t(2 * nl), kSec = size_t(4 * nl);
-    if (limbus) I.seal_w[size_t(I.st.cur)] = std::max(lim_w_init, seal_watermark_next(pos0 + n, n_ctx));
     if (plog) {
         evs.resize(kSec + size_t(nl) * size_t(nmb) * 7);
         for (cudaEvent_t& v : evs) cudaEventCreate(&v);
@@ -1443,8 +1442,7 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l) + 1), s);
         if (cudaEventRecord(qpf.done[b], s) != cudaSuccess) return false;
         if (l + 1 < nl) {
-            if (limbus) I.seal_w[size_t(I.st.cur)] = std::max(lim_w_init, seal_watermark_next(pos0 + n, n_ctx));
-    if (plog) {   // the copy's own time: the wait for the buffer's last reader first
+            if (plog) {   // the copy's own time: the wait for the buffer's last reader first
                 cudaStreamWaitEvent(qq.cstream, qpf.done[b ^ 1], 0);
                 cudaEventRecord(ev_at(kSt + 2 * size_t(l + 1)), qq.cstream);
             }

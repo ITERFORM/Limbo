@@ -33,6 +33,7 @@ struct Sizes {
     std::vector<uint64_t> swa_stash_layer; // per ring-layer stash K+V plane bytes (per-layer KV widths)
     uint64_t swa_stash = 0;    // bytes of one slot's whole stash (sum of swa_stash_layer)
     uint64_t edge = 0;         // bytes of one full-attention layer's Limbus edge planes (lek+lev), LSP-08b
+    uint64_t stage = 0;        // bytes of one full-attention layer's Limbus staging rings (kstage+vstage)
     // qwen4exp's sparse indexer, per full-attention layer: the ring of raw keys (the block being filled: checkpointed and a
     // slot's own) and the pooled block keys (positional like K/V: a slot's own, copied when a prefix is shared)
     uint64_t qring = 0, qpool = 0;
@@ -76,11 +77,14 @@ Sizes sizes_of(const I_& I) {
         z.qring = 16 * 128 * sizeof(__half);
         z.qpool = (uint64_t(I.n_ctx) / uint64_t(I.q.idx_kpool) + 1) * 128 * sizeof(__half);
     }
-    // Limbus edge planes (LSP-08b): per full-attention layer, the sink + moving ring as exact BF16 (K rows +
-    // transposed V). kv_planes is the canonical geometry; sk/sv are sized from the fixed sink+ring window.
+    // Limbus edge planes + circular staging rings (LSP-08b): per full-attention layer, the sink + moving
+    // ring as exact BF16 (K rows + transposed V) and the 512-row FP32 staging rings (per-slot so concurrent
+    // slots never corrupt each other's unsealed blocks).
     if (I.kv.fmt == KvFormat::Limbus) {
-        const KvPlanes pl = kv_planes(KvFormat::Limbus, I.n_ctx, 256, c.n_head_kv, c.hd);
-        z.edge = pl.sk + pl.sv;
+        const KvPlanes pl = kv_planes(KvFormat::Limbus, kSealSinkTokens + kSealRingTokens, 256, c.n_head_kv, c.hd);
+        z.edge = up(pl.sk) + up(pl.sv);
+        const uint64_t st_b = uint64_t(kSealStagePositions) * uint64_t(c.n_head_kv) * uint64_t(c.hd) * sizeof(float);
+        z.stage = 2 * up(st_b);
     }
     return z;
 }
@@ -164,8 +168,8 @@ void Gpu::Impl::state_sizes() {
     uint64_t swa_blob = 0;
     for (uint64_t b : z.swa_ring_layer) swa_blob += up(b);
     for (uint64_t b : z.swa_stash_layer) swa_blob += up(b);
-    // the Limbus edge planes are a per-slot carve too (one K + transposed V per full-attention layer)
-    const uint64_t edge_blob = z.edge ? uint64_t(z.n_full) * up(z.edge) : 0;
+    // the Limbus edge + staging planes are a per-slot carve too (K/V edges + K/V staging rings per full-attention layer)
+    const uint64_t edge_blob = (z.edge + z.stage) ? uint64_t(z.n_full) * (z.edge + z.stage) : 0;
     st.slot_bytes = st.snap_bytes + uint64_t(z.n_full) * up(z.qpool) + swa_blob + edge_blob
                     + uint64_t(n_chunks() + 1) * sizeof(int32_t);
 }
@@ -302,6 +306,7 @@ int Gpu::slot() const { return p_->st.cur; }
 int Gpu::set_slots(int want, uint64_t keep_free_bytes) {
     Impl& I = *p_;
     if (!I.state_ready()) return 0;
+    I.state_sizes();
     want = std::max(1, std::min(want, Impl::kMaxSlots));
     while (int(I.st.slots.size()) > want && int(I.st.slots.size()) - 1 > I.st.cur) {  // never the live slot
         Impl::Slot& h = I.st.slots.back();
@@ -321,6 +326,7 @@ int Gpu::set_slots(int want, uint64_t keep_free_bytes) {
     const size_t n_pt = size_t(I.n_chunks() + 1) * sizeof(int32_t);
     const uint64_t blob_b = I.st.slot_bytes - n_pt;  // recurrent state, then the indexer's pooled keys
     if (z.qring && !I.ensure_qsa()) return int(I.st.slots.size());  // slot 0's keys are made while it is the only one
+    if (I.kv.fmt == KvFormat::Limbus && !I.ensure_seal_staging()) return int(I.st.slots.size());  // slot 0's edges + staging rings too
     if (want > 1 && !I.q4e && !I.ensure_rows()) cudaGetLastError();  // the batched pass's workspace; without it rows take turns
     while (int(I.st.slots.size()) < want) {
         // The MTP K/V arena is a fixed carve taken up front by mtp_load (mtp_pool_ensure), not per slot; an extra slot costs
@@ -405,9 +411,11 @@ bool Gpu::Impl::select(int h) {
     // The live members go into the leaving slot, the arriving slot's into the live members.
     a.S.swap(I.S), I.S.swap(b.S);
     a.hist.swap(I.hist), I.hist.swap(b.hist);
-    // Limbus edge planes travel with the slot (LSP-08b), exactly like S/hist.
+    // Limbus edge planes and staging rings travel with the slot (LSP-08b), exactly like S/hist.
     a.lek.swap(I.lek), I.lek.swap(b.lek);
     a.lev.swap(I.lev), I.lev.swap(b.lev);
+    a.kstage.swap(I.kstage), I.kstage.swap(b.kstage);
+    a.vstage.swap(I.vstage), I.vstage.swap(b.vstage);
     // The arriving slot's sealed watermark becomes the live device watermark: the next Limbus pass pushes it
     // again, but loading it here keeps a replayed captured graph on the right ring / sealed-interior split.
     if (I.kv.fmt == KvFormat::Limbus && !I.seal_w.empty()) I.seal_w_push(I.seal_w[h], I.stream);

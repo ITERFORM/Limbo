@@ -915,11 +915,12 @@ struct Gpu::Impl {
         // SWA ring plane pointers for this slot (LSP-09): one per sliding layer, null for full/linear.
         // Swapped with the live rk/rv on select_slot, exactly like S and hist.
         std::vector<float*> rk, rv;
-        // Limbus edge planes for this slot (LSP-08b): one K (lek) + transposed V (lev) plane per
-        // full-attention layer (exact BF16 sink + moving ring). Swapped with the live lek/lev on
-        // select_slot, exactly like S and hist. Slot 0 keeps its edges in the live Impl members until it
-        // is selected away from; extra slots' are carved from the blob (set_slots via carve_slot_edges).
+        // Limbus edge planes (exact BF16 sink + moving ring) and circular staging rings for this slot
+        // (LSP-08b): one K + V plane per full-attention layer. Swapped with the live lek/lev and
+        // kstage/vstage on select_slot, exactly like S and hist, so concurrent slots never overwrite
+        // each other's unsealed staging rows.
         std::vector<__half*> lek, lev;
+        std::vector<float*> kstage, vstage;
         // This slot's ring write heads (logical positions), swapped with ring_ov's on select.
         std::vector<int> ring_write_pos;
         // This slot's stash planes (LSP-09): one K+V plane per sliding layer, carved from the slot's

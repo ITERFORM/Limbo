@@ -1345,9 +1345,13 @@ bool Gpu::Impl::seal_progress(int slot, int pos_hi) {
     // The slot's page table maps the sealed blocks' logical pages onto the physical pages they were allocated
     // to; a slot with no table yet seals through the identity layout, which the kernels accept (pt null).
     const int* pt = (slot >= 0 && slot < (int)st.slots.size()) ? st.slots[slot].d_pt : nullptr;
+    const std::vector<float*>& ks_vec =
+        (slot == st.cur || slot < 0 || slot >= (int)st.slots.size()) ? kstage : st.slots[size_t(slot)].kstage;
+    const std::vector<float*>& vs_vec =
+        (slot == st.cur || slot < 0 || slot >= (int)st.slots.size()) ? vstage : st.slots[size_t(slot)].vstage;
     for (size_t l = 0; l < L.size(); ++l) {
-        if (!L[l].full || !kstage[l]) continue;
-        ok &= dec::seal_encode_blocks(kstage[l], vstage[l], reinterpret_cast<uint8_t*>(kv.kq[l]), kv.ks[l], kv.km[l],
+        if (!L[l].full || l >= ks_vec.size() || !ks_vec[l] || !vs_vec[l]) continue;
+        ok &= dec::seal_encode_blocks(ks_vec[l], vs_vec[l], reinterpret_cast<uint8_t*>(kv.kq[l]), kv.ks[l], kv.km[l],
                                       reinterpret_cast<uint8_t*>(kv.vq[l]), kv.vs[l], kv.vm[l], n_ctx, c.n_head_kv, c.hd,
                                       n_blocks, b0, b1 - b0, cuda::kSealStagePositions - 1, pt, stream);
     }
