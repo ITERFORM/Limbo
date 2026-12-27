@@ -1746,7 +1746,7 @@ static bool launch_iq4xs_fast(const uint8_t* W, const float* x, int x_stride, fl
 static bool bf16_fast_enabled() {
     static const bool enabled = []() {
         const char* v = std::getenv("LIMBO_GEMV_BF16_FAST");
-        return !(v && v[0] ==  0 && v[1] == \0);
+        return !(v && v[0] == '0' && v[1] == '\0');
     }();
     return enabled;
 }
@@ -1754,7 +1754,7 @@ static bool bf16_fast_enabled() {
 static bool q8_0_fast_enabled() {
     static const bool enabled = []() {
         const char* v = std::getenv("LIMBO_GEMV_Q8_0_FAST");
-        return !(v && v[0] == 0 && v[1] == \0);
+        return !(v && v[0] == '0' && v[1] == '\0');
     }();
     return enabled;
 }
