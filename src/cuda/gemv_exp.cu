@@ -674,7 +674,7 @@ __device__ __forceinline__ float decode_dot_iq3xxs(const uint8_t* sb, int ib32, 
 }
 
 template <int RPW>
-__global__ void __launch_bounds__(256, EXP_GU_BLK)
+__global__ void __launch_bounds__(256, 3)
     gate_up_iq3xxs_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu, uint64_t expert_bytes,
                           const int32_t* __restrict__ ids, const float* __restrict__ x, float* __restrict__ h, int n_out,
                           int n_sel, int slots_per_row, int x_stride, const int32_t* __restrict__ order) {
@@ -684,8 +684,6 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
     __shared__ uint4 s_sg[256];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ib32 = lane >> 2, l = lane & 3;
-    float4 xr[NSB][2];
-    int xrow = -1;
     s_g[threadIdx.x] = d_g3xxs[threadIdx.x];
     if (threadIdx.x < 128) s_ks[threadIdx.x] = d_ksigns_e[threadIdx.x];
     fill_sign_table(s_sg);
@@ -700,25 +698,24 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
         const uint64_t eoff = static_cast<uint64_t>(sid) * expert_bytes;
         const int row0 = (chunk * 8 + warp) * RPW;
         const int want = slots_per_row > 0 ? slot / slots_per_row : 0;
-        if (want != xrow) {
-            xrow = want;
-            const float* xp = x + static_cast<int64_t>(want) * x_stride;
-#pragma unroll
-            for (int s = 0; s < NSB; ++s) {
-                xr[s][0] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
-                xr[s][1] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
-            }
-        }
+        const float* xp = x + static_cast<int64_t>(want) * x_stride;
+
         float acc[2 * RPW];
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) {
+        for (int k = 0; k < 2 * RPW; ++k) acc[k] = 0.f;
+
+        // Loop order s -> r -> z keeps only one super-block's x0/x1 live (8 regs vs 64 regs for xr[8][2]).
 #pragma unroll
-            for (int z = 0; z < 2; ++z) {
-                const uint8_t* wr = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB;
-                float a = 0.f;
+        for (int s = 0; s < NSB; ++s) {
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
 #pragma unroll
-                for (int s = 0; s < NSB; ++s) a += decode_dot_iq3xxs(wr + s * BS, ib32, l, s_g, s_ks, s_sg, xr[s][0], xr[s][1]);
-                acc[2 * r + z] = a;
+            for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    const uint8_t* sb = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB + s * BS;
+                    acc[2 * r + z] += decode_dot_iq3xxs(sb, ib32, l, s_g, s_ks, s_sg, x0, x1);
+                }
             }
         }
         const float v = rscatter<2 * RPW, 16>(acc, lane);
@@ -943,8 +940,9 @@ bool gemv_experts_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_
         return cudaGetLastError() == cudaSuccess;
     }
     if (type == kIQ3_XXS) {
-        gate_up_iq3xxs_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
-                                                          ids, x, h, n_out, n_sel, slots_per_row, x_stride, order);
+        const int bx = items < 3 * sm_count() ? items : 3 * sm_count();
+        gate_up_iq3xxs_kernel<RPW><<<bx, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
+                                                      ids, x, h, n_out, n_sel, slots_per_row, x_stride, order);
         return cudaGetLastError() == cudaSuccess;
     }
     if (type == kIQ1_S) {
