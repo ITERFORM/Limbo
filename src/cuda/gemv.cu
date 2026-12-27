@@ -1327,6 +1327,8 @@ bool gemv_narrow(uint32_t type, const void* W, const float* x, int x_stride, flo
 }
 
 static bool launch_q5k_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C, bool accumulate, cudaStream_t s);
+static bool launch_q4k_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C, bool accumulate, cudaStream_t s);
+static bool launch_iq4xs_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C, bool accumulate, cudaStream_t s);
 
 bool gemv(uint32_t type, const void* W, const float* x, float* y, int n_out, int n_in, bool accumulate,
           cudaStream_t s) {
@@ -1344,6 +1346,11 @@ bool gemv(uint32_t type, const void* W, const float* x, float* y, int n_out, int
     const bool ax = x_aligned(x);
     if (ax && type == kQ6_K && n_tail == 0 &&
         q6k_launch(W, nullptr, x, nullptr, 0, y, nullptr, 0, n_out, n_in, 1, accumulate, 1, s)) return true;
+    if (ax && n_tail == 0) {
+        const auto* wf = static_cast<const uint8_t*>(W);
+        if (type == kQ4_K && launch_q4k_fast(wf, x, n_in, y, n_out, n_out, n_in, 1, accumulate, s)) return true;
+        if (type == kIQ4_XS && launch_iq4xs_fast(wf, x, n_in, y, n_out, n_out, n_in, 1, accumulate, s)) return true;
+    }
     GemvArgs a{};
     a.W = static_cast<const uint8_t*>(W);
     a.row_bytes = row_bytes_of(type, n_in);
@@ -1477,6 +1484,260 @@ static bool launch_q5k_fast(const uint8_t* W, const float* x, int x_stride, floa
     return cudaGetLastError() == cudaSuccess;
 }
 
+// Fast L1-broadcast multi-row / multi-column GEMV kernels for Q4_K and IQ4_XS (C = 1..16 via <=5-col slices, WP = 4, R = 4).
+// Opt out with LIMBO_GEMV_Q4K_FAST=0 / LIMBO_GEMV_IQ4XS_FAST=0.
+static bool q4k_fast_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("LIMBO_GEMV_Q4K_FAST");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
+static bool iq4xs_fast_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("LIMBO_GEMV_IQ4XS_FAST");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
+template <int C_COLS, int WP, int R>
+__global__ void __launch_bounds__(WP * 32)
+gemv_q4k_ldg_k(const uint8_t* __restrict__ W, uint64_t rb,
+               const float* __restrict__ x, int x_stride,
+               float* __restrict__ y, int y_stride,
+               int n_out, int n_sb, bool acc) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row0 = (blockIdx.x * WP + warp) * R;
+    if (row0 >= n_out) return;
+
+    const int j = lane >> 3;          // 0..3 (64-element group)
+    const int half = (lane >> 2) & 1; // 0: low nibbles, 1: high nibbles
+    const int l0 = (lane & 3) * 8;    // 0, 8, 16, 24
+    const int is = 2 * j + half;
+    const int qs_off = 16 + 32 * j + l0;
+    const int x_base = j * 64 + half * 32 + l0;
+
+    float sum[R][C_COLS];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c) sum[r][c] = 0.f;
+
+    const int nrows = (row0 + R <= n_out) ? R : (n_out - row0);
+
+    for (int b = 0; b < n_sb; ++b) {
+        float xv[C_COLS][8];
+        float xsum[C_COLS];
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c) {
+            const float* xp = x + static_cast<int64_t>(c) * x_stride + b * 256 + x_base;
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
+            xv[c][0] = x0.x; xv[c][1] = x0.y; xv[c][2] = x0.z; xv[c][3] = x0.w;
+            xv[c][4] = x1.x; xv[c][5] = x1.y; xv[c][6] = x1.z; xv[c][7] = x1.w;
+            xsum[c] = (x0.x + x0.y) + (x0.z + x0.w) + (x1.x + x1.y) + (x1.z + x1.w);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r >= nrows) break;
+            const uint8_t* sb = W + static_cast<uint64_t>(row0 + r) * rb + b * 144;
+            const float d = h2f(sb);
+            const float dmin = h2f(sb + 2);
+            const uint8_t* sc12 = sb + 4;
+            uint32_t scv, mnv;
+            if (is < 4) {
+                scv = sc12[is] & 63;
+                mnv = sc12[is + 4] & 63;
+            } else {
+                scv = (sc12[is + 4] & 0xF) | ((sc12[is - 4] >> 6) << 4);
+                mnv = (sc12[is + 4] >> 4) | ((sc12[is] >> 6) << 4);
+            }
+            const float dl = d * static_cast<float>(scv);
+            const float ml = dmin * static_cast<float>(mnv);
+
+            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(sb + qs_off));
+            const uint8_t* qb = reinterpret_cast<const uint8_t*>(&qv);
+
+            float qdot[C_COLS];
+#pragma unroll
+            for (int c = 0; c < C_COLS; ++c) qdot[c] = 0.f;
+
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float q = static_cast<float>(half ? (qb[i] >> 4) : (qb[i] & 0xF));
+#pragma unroll
+                for (int c = 0; c < C_COLS; ++c) qdot[c] = fmaf(q, xv[c][i], qdot[c]);
+            }
+#pragma unroll
+            for (int c = 0; c < C_COLS; ++c) {
+                sum[r][c] = fmaf(dl, qdot[c], sum[r][c]);
+                sum[r][c] = fmaf(-ml, xsum[c], sum[r][c]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= nrows) break;
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c) {
+            float v = sum[r][c];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) {
+                float* yp = y + static_cast<int64_t>(c) * y_stride + (row0 + r);
+                *yp = acc ? (*yp + v) : v;
+            }
+        }
+    }
+}
+
+template <int C_COLS, int WP, int R>
+__global__ void __launch_bounds__(WP * 32)
+gemv_iq4xs_ldg_k(const uint8_t* __restrict__ W, uint64_t rb,
+                 const float* __restrict__ x, int x_stride,
+                 float* __restrict__ y, int y_stride,
+                 int n_out, int n_sb, bool acc) {
+    // Bank-conflict-free float LUT (16 * 32 * 4 B = 2 KiB): every lane hits its own bank (| lane).
+    __shared__ float s_nl[16 * 32];
+    for (int i = threadIdx.x; i < 16 * 32; i += WP * 32)
+        s_nl[i] = static_cast<float>(d_iq4nl[i >> 5]);
+    __syncthreads();
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row0 = (blockIdx.x * WP + warp) * R;
+    if (row0 >= n_out) return;
+
+    const int ib = lane >> 2;
+    const int k8 = (lane & 3) * 8;
+    const int qs_off = 8 + ib * 16 + (k8 & 15);
+    const bool hi = (k8 >= 16);
+    const int sl_off = 4 + (ib >> 1);
+    const int sl_shift = 4 * (ib & 1);
+    const int sh_shift = 2 * ib;
+    const int x_base = ib * 32 + k8;
+
+    float sum[R][C_COLS];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c) sum[r][c] = 0.f;
+
+    const int nrows = (row0 + R <= n_out) ? R : (n_out - row0);
+
+    for (int b = 0; b < n_sb; ++b) {
+        float xv[C_COLS][8];
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c) {
+            const float* xp = x + static_cast<int64_t>(c) * x_stride + b * 256 + x_base;
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
+            xv[c][0] = x0.x; xv[c][1] = x0.y; xv[c][2] = x0.z; xv[c][3] = x0.w;
+            xv[c][4] = x1.x; xv[c][5] = x1.y; xv[c][6] = x1.z; xv[c][7] = x1.w;
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r >= nrows) break;
+            const uint8_t* sb = W + static_cast<uint64_t>(row0 + r) * rb + b * 136;
+            const float d = h2f(sb);
+            const uint16_t sh = *reinterpret_cast<const uint16_t*>(sb + 2);
+            const uint8_t sl = sb[sl_off];
+            const int ls = ((sl >> sl_shift) & 0xf) | (((sh >> sh_shift) & 3) << 4);
+            const float dl = d * static_cast<float>(ls - 32);
+
+            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(sb + qs_off));
+            const uint8_t* qb = reinterpret_cast<const uint8_t*>(&qv);
+
+            float row_dot[C_COLS];
+#pragma unroll
+            for (int c = 0; c < C_COLS; ++c) row_dot[c] = 0.f;
+
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int nb = hi ? (qb[i] >> 4) : (qb[i] & 0xf);
+                const float wv = s_nl[(nb << 5) | lane];
+#pragma unroll
+                for (int c = 0; c < C_COLS; ++c) row_dot[c] = fmaf(wv, xv[c][i], row_dot[c]);
+            }
+#pragma unroll
+            for (int c = 0; c < C_COLS; ++c) sum[r][c] = fmaf(dl, row_dot[c], sum[r][c]);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= nrows) break;
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c) {
+            float v = sum[r][c];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) {
+                float* yp = y + static_cast<int64_t>(c) * y_stride + (row0 + r);
+                *yp = acc ? (*yp + v) : v;
+            }
+        }
+    }
+}
+
+static bool launch_q4k_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride,
+                            int n_out, int n_in, int C, bool acc, cudaStream_t s) {
+    if (!q4k_fast_enabled() || C < 1 || C > 16 || n_out < 1024 || n_in <= 0 || (n_in & 255) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(W) & 7u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0) return false;
+    if (C > 1 && (x_stride & 3) != 0) return false;
+    const int n_sb = n_in >> 8;
+    const uint64_t rb = static_cast<uint64_t>(n_sb) * 144u;
+    const unsigned grid = static_cast<unsigned>((n_out + 15) / 16);
+    for (int at = 0; at < C;) {
+        const int rem = C - at;
+        const int slices = (rem + 4) / 5;
+        const int n = (rem + slices - 1) / slices;
+        const float* xa = x + static_cast<int64_t>(at) * x_stride;
+        float* ya = y + static_cast<int64_t>(at) * y_stride;
+        switch (n) {
+            case 1: gemv_q4k_ldg_k<1, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 2: gemv_q4k_ldg_k<2, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 3: gemv_q4k_ldg_k<3, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 4: gemv_q4k_ldg_k<4, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 5: gemv_q4k_ldg_k<5, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            default: return false;
+        }
+        at += n;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool launch_iq4xs_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride,
+                              int n_out, int n_in, int C, bool acc, cudaStream_t s) {
+    if (!iq4xs_fast_enabled() || C < 1 || C > 16 || n_out < 1024 || n_in <= 0 || (n_in & 255) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(W) & 7u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0) return false;
+    if (C > 1 && (x_stride & 3) != 0) return false;
+    const int n_sb = n_in >> 8;
+    const uint64_t rb = static_cast<uint64_t>(n_sb) * 136u;
+    const unsigned grid = static_cast<unsigned>((n_out + 15) / 16);
+    for (int at = 0; at < C;) {
+        const int rem = C - at;
+        const int slices = (rem + 4) / 5;
+        const int n = (rem + slices - 1) / slices;
+        const float* xa = x + static_cast<int64_t>(at) * x_stride;
+        float* ya = y + static_cast<int64_t>(at) * y_stride;
+        switch (n) {
+            case 1: gemv_iq4xs_ldg_k<1, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 2: gemv_iq4xs_ldg_k<2, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 3: gemv_iq4xs_ldg_k<3, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 4: gemv_iq4xs_ldg_k<4, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 5: gemv_iq4xs_ldg_k<5, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            default: return false;
+        }
+        at += n;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
                bool accumulate, cudaStream_t s) {
     if (!operands_ok(type, n_in, n_out) || C < 1 || C > 16) return false;
@@ -1486,6 +1747,11 @@ bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float
     // takes an unaligned column too), else up to 8 FP32
     if (type == kQ5_K && launch_q5k_fast(static_cast<const uint8_t*>(W), x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
     if (n_tail == 0 && frag_cols(type, W, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
+    if (n_tail == 0) {
+        const auto* wf = static_cast<const uint8_t*>(W);
+        if (type == kQ4_K && launch_q4k_fast(wf, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
+        if (type == kIQ4_XS && launch_iq4xs_fast(wf, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
+    }
     if (C > 8) return false;
     // every column path left (q6k columns, R4, the float4 loop below) moves each column's x through 16-byte-aligned
     // transactions: each column's start must be naturally aligned, whatever x_stride is. A column that is not takes
@@ -1682,6 +1948,16 @@ bool gemv_dual(uint32_t type, const void* W0, const void* W1, const float* x, fl
     }
     const bool ax = x_aligned(x);
     if (ax && type == kQ6_K && n_tail == 0 && q6k_launch(W0, W1, x, nullptr, 0, y0, y1, 0, n_out, n_in, 1, false, 2, s)) return true;
+    if (ax && n_tail == 0 && ((reinterpret_cast<uintptr_t>(W0) | reinterpret_cast<uintptr_t>(W1)) & 7u) == 0) {
+        if (type == kQ4_K &&
+            launch_q4k_fast(static_cast<const uint8_t*>(W0), x, n_in, y0, n_out, n_out, n_in, 1, false, s) &&
+            launch_q4k_fast(static_cast<const uint8_t*>(W1), x, n_in, y1, n_out, n_out, n_in, 1, false, s))
+            return true;
+        if (type == kIQ4_XS &&
+            launch_iq4xs_fast(static_cast<const uint8_t*>(W0), x, n_in, y0, n_out, n_out, n_in, 1, false, s) &&
+            launch_iq4xs_fast(static_cast<const uint8_t*>(W1), x, n_in, y1, n_out, n_out, n_in, 1, false, s))
+            return true;
+    }
     GemvArgs a{};
     a.W = static_cast<const uint8_t*>(W0);
     a.W2 = static_cast<const uint8_t*>(W1);

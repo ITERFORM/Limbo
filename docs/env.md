@@ -18,6 +18,8 @@ See also: [README.md](../README.md) · [arch_caps.hpp](../include/limbo/cuda/arc
 | `LIMBO_SWA_RING` | off | any set value | Enable sliding-window attention circular ring overlay. | `src/cuda/gpu_kv.cu` |
 | `LIMBO_GEMV_STAGED` | auto (`1` on `sm_80+`, `0` below) | `0`, `1` | Use `cp.async`-staged GEMV (`1`) or direct GEMV (`0`). | `src/cuda/gemv.cu` |
 | `LIMBO_GEMV_Q5K_FAST` | `1` (on) | `0`, `1` | Use L1-broadcast multi-row `Q5_K` GEMV (`gemv_q5k_ldg_k`, `n_out >= 1024`, `C = 1..16`). | `src/cuda/gemv.cu` |
+| `LIMBO_GEMV_Q4K_FAST` | `1` (on) | `0`, `1` | Use L1-broadcast multi-row `Q4_K` GEMV (`gemv_q4k_ldg_k`, `n_out >= 1024`, `C = 1..16`, non-frag fallback). | `src/cuda/gemv.cu` |
+| `LIMBO_GEMV_IQ4XS_FAST` | `1` (on) | `0`, `1` | Use L1-broadcast multi-row `IQ4_XS` GEMV (`gemv_iq4xs_ldg_k`, `n_out >= 1024`, `C = 1..16`, non-frag fallback). | `src/cuda/gemv.cu` |
 | `LIMBO_GEMV_R4_COLS` | `2` | int | Minimum columns to enable 4-rows-per-warp GEMV. | `src/cuda/gemv.cu` |
 | `LIMBO_GEMV_R4_ROWS` | `2048` | int | Minimum rows to enable 4-rows-per-warp GEMV. | `src/cuda/gemv.cu` |
 | `LIMBO_NARROW` | — | — | Narrow-matrix GEMV tuning switch. | `src/cuda/gemv.cu` |
