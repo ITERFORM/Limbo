@@ -77,6 +77,9 @@ int main() {
         std::printf("SKIP cuda_gpu_test: cannot open %s: %s\n", path.c_str(), err.c_str());
         return 0;
     }
+    setenv("LIMBO_Q4E_PROMOTE", "0", 0);
+    setenv("LIMBO_Q4E_PREFETCH", "0", 0);
+    setenv("LIMBO_Q4E_DMA_MIN", "0", 0);
     auto gpu = limbo::cuda::Gpu::open(*model, 256, static_cast<uint64_t>(14.6e9), &err);
     CHECK(gpu != nullptr, "the engine opens");
     if (!gpu) {

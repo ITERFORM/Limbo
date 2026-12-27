@@ -9,9 +9,11 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -102,8 +104,20 @@ int main() {
 
         touch(idents, "{\"chk-Q4_K_M.gguf\": \"" + h2 + "\"}");
         const fs::path link = r / "snapshots" / "abc123" / "chk-Q4_K_M.gguf";
-        unsetenv("LIMBO_HF_UPDATE");   // no terminal here: no question, the outdated copy stays
-        ok = limbo::hf::model("fresh/chk-GGUF:Q4_K_M", &path, &err);
+        unsetenv("LIMBO_HF_UPDATE");   // redirect stdin to /dev/null so this tests the non-TTY path even in a terminal
+        {
+            const int saved_stdin = ::dup(STDIN_FILENO);
+            const int devnull = ::open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                (void)::dup2(devnull, STDIN_FILENO);
+                ::close(devnull);
+            }
+            ok = limbo::hf::model("fresh/chk-GGUF:Q4_K_M", &path, &err);
+            if (saved_stdin >= 0) {
+                (void)::dup2(saved_stdin, STDIN_FILENO);
+                ::close(saved_stdin);
+            }
+        }
         CHECK(ok && fs::exists(path) && fs::exists(r / "blobs" / h1), "a changed file with nobody to ask is kept, not replaced");
         setenv("LIMBO_HF_UPDATE", "no", 1);
         ok = limbo::hf::model("fresh/chk-GGUF:Q4_K_M", &path, &err);

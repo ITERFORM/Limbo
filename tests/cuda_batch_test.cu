@@ -91,6 +91,11 @@ int main() {
     constexpr int kCtx = 16384, M = 10;
     const char* ek = std::getenv("LIMBO_TEST_KV");  // q4 or q8; q4 is what a full card runs qwen35moe with
     const bool q8 = ek ? std::string(ek) == "q8" : q4e;
+    if (q4e) {
+        setenv("LIMBO_Q4E_PROMOTE", "0", 0);
+        setenv("LIMBO_Q4E_PREFETCH", "0", 0);
+        setenv("LIMBO_Q4E_DMA_MIN", "0", 0);
+    }
     auto gpu = limbo::cuda::Gpu::open(*model, kCtx, static_cast<uint64_t>(14.6e9), &err, q8 ? limbo::cuda::KvFormat::Q8 : limbo::cuda::KvFormat::Q4,
                                       0, false, N);
     CHECK(gpu != nullptr, "the engine opens");

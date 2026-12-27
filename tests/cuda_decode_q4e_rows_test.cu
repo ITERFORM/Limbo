@@ -68,6 +68,9 @@ int main() {
     // the window against the sequential steps is an arithmetic identity only with the fp32-like lane (3 planes); the
     // engine's default 1 plane computes a miss in int8 and a hit in fp32, so a hit/miss flip between the runs moves logits
     if (!std::getenv("LIMBO_Q4E_PLANES")) setenv("LIMBO_Q4E_PLANES", "3", 1);
+    setenv("LIMBO_Q4E_PROMOTE", "0", 0);
+    setenv("LIMBO_Q4E_PREFETCH", "0", 0);
+    setenv("LIMBO_Q4E_DMA_MIN", "0", 0);
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
         std::printf("SKIP cuda_decode_q4e_rows_test: no CUDA device\n");

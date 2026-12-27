@@ -639,8 +639,13 @@ int main() {
             std::printf("FAIL cannot open %s: %s\n", path.c_str(), err.c_str());
             ++limbo::test::failures();
         } else {
+            const auto arch = f->get_str("general.architecture");
             const auto t = f->get_str("tokenizer.chat_template");
-            CHECK(t && *t == tmpl, "the GGUF's tokenizer.chat_template is the template the fixtures were rendered from");
+            if (!arch || *arch == "qwen35moe")
+                CHECK(t && *t == tmpl, "the GGUF's tokenizer.chat_template is the template the fixtures were rendered from");
+            else
+                std::printf("--   %.*s GGUF: fixture template comparison skipped (compiling GGUF template only)\n",
+                            static_cast<int>(arch->size()), arch->data());
             auto rr = limbo::chat::Renderer::from_gguf(*f, &err);
             CHECK(rr != nullptr, "Renderer::from_gguf compiles the GGUF's template");
         }

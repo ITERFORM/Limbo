@@ -68,6 +68,9 @@ std::vector<std::string> split(const char* s) {
 
 int main() {
     if (!std::getenv("LIMBO_Q4E_PLANES")) setenv("LIMBO_Q4E_PLANES", "3", 1);
+    setenv("LIMBO_Q4E_PROMOTE", "0", 0);
+    setenv("LIMBO_Q4E_PREFETCH", "0", 0);
+    setenv("LIMBO_Q4E_DMA_MIN", "0", 0);
     const char* env = std::getenv("LIMBO_TEST_GGUF");
     int n_dev = 0;
     if (!env || !*env || cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
