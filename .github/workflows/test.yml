@@ -107,4 +107,6 @@ jobs:
       - name: Compile CUDA test binaries
         run: |
           BINS=$(for f in tests/cuda_*_test.cu; do echo "build/bin/tests/$(basename "${f%.cu}")"; done | tr '\n' ' ')
-          make -j"$(nproc)" CUDA_ARCH="$CUDA_ARCH" $BINS
+          # Build static libraries in parallel first, then cap final sm_89 fatbin links to avoid runner OOM.
+          make -j"$(nproc)" CUDA_ARCH="$CUDA_ARCH" build/liblimbo.a build/liblimbo_cuda.a
+          make -j2 CUDA_ARCH="$CUDA_ARCH" $BINS
