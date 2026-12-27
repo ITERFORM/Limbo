@@ -682,6 +682,116 @@ const std::array<float, 256>& ue4m3_half_tab() {
     return t;
 }
 
+// Pre-packed NVFP4 activation slice for one column: eliminates vperm2i128 and scalar scale
+// broadcasts from the inner r * nb * c loop. Fits in L1/L2 (<= 48 KB for K=2048, ncols=24).
+struct alignas(32) Nvfp4ActPack {
+    static constexpr int kMaxK = 4096;
+    static constexpr int kMaxNb = kMaxK / 64;
+    int8_t a02[kMaxCols][kMaxNb][32];  // [lo128(block 2*bi) | lo128(block 2*bi+1)]
+    int8_t a13[kMaxCols][kMaxNb][32];  // [hi128(block 2*bi) | hi128(block 2*bi+1)]
+    float da[kMaxCols][kMaxNb][8];     // [da0,da0,da0,da0, da1,da1,da1,da1]
+};
+
+LIMBO_AVX2 LIMBO_AI void nvfp4_pack_act(const ActQ& a, const int* cols, int ncols, Nvfp4ActPack& pk) {
+    const int K = a.K, nb = K / 64, n32 = K / 32;
+    for (int c = 0; c < ncols; ++c) {
+        const size_t col = size_t(cols[c]);
+        const int8_t* aq = a.q + col * size_t(K);
+        const float* ad = a.d + col * size_t(n32);
+        for (int bi = 0; bi < nb; ++bi) {
+            const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq + 64 * bi));
+            const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq + 64 * bi + 32));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(pk.a02[c][bi]), _mm256_permute2x128_si256(a0, a1, 0x20));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(pk.a13[c][bi]), _mm256_permute2x128_si256(a0, a1, 0x31));
+            const __m256 vda = _mm256_set_m128(_mm_set1_ps(ad[2 * bi + 1]), _mm_set1_ps(ad[2 * bi]));
+            _mm256_store_ps(pk.da[c][bi], vda);
+        }
+    }
+}
+
+// 2-row unrolled kernel for 1..4 columns starting at c0: loads packed activations ONCE per 2 rows,
+// keeps all 8 accumulators (acc0[4], acc1[4]) in YMM registers with zero stack spills, and doubles
+// FMA/maddubs ILP on Zen 2's dual 256-bit execution pipes.
+template <int NC>
+LIMBO_AVX2 LIMBO_AI void nvfp4_row2_packed(const uint8_t* rp0, const uint8_t* rp1, int nb, const Nvfp4ActPack& pk,
+                                           int c0, const float* uetab, __m256* acc0, __m256* acc1) {
+    const __m256i fp4_lut = _mm256_setr_epi8(
+        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int bi = 0; bi < nb; ++bi) {
+        const uint8_t* b0 = rp0 + size_t(bi) * 36;
+        const uint8_t* b1 = rp1 + size_t(bi) * 36;
+        const __m256 vd02_0 = _mm256_set_m128(_mm_set1_ps(uetab[b0[2]]), _mm_set1_ps(uetab[b0[0]]));
+        const __m256 vd13_0 = _mm256_set_m128(_mm_set1_ps(uetab[b0[3]]), _mm_set1_ps(uetab[b0[1]]));
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + 4));
+        const __m256i wlo0 = _mm256_shuffle_epi8(fp4_lut, _mm256_and_si256(v0, m4));
+        const __m256i whi0 = _mm256_shuffle_epi8(fp4_lut, _mm256_and_si256(_mm256_srli_epi16(v0, 4), m4));
+        const __m256i w02_0 = _mm256_unpacklo_epi64(wlo0, whi0);
+        const __m256i w13_0 = _mm256_unpackhi_epi64(wlo0, whi0);
+        const __m256i wa02_0 = _mm256_abs_epi8(w02_0);
+        const __m256i wa13_0 = _mm256_abs_epi8(w13_0);
+
+        const __m256 vd02_1 = _mm256_set_m128(_mm_set1_ps(uetab[b1[2]]), _mm_set1_ps(uetab[b1[0]]));
+        const __m256 vd13_1 = _mm256_set_m128(_mm_set1_ps(uetab[b1[3]]), _mm_set1_ps(uetab[b1[1]]));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + 4));
+        const __m256i wlo1 = _mm256_shuffle_epi8(fp4_lut, _mm256_and_si256(v1, m4));
+        const __m256i whi1 = _mm256_shuffle_epi8(fp4_lut, _mm256_and_si256(_mm256_srli_epi16(v1, 4), m4));
+        const __m256i w02_1 = _mm256_unpacklo_epi64(wlo1, whi1);
+        const __m256i w13_1 = _mm256_unpackhi_epi64(wlo1, whi1);
+        const __m256i wa02_1 = _mm256_abs_epi8(w02_1);
+        const __m256i wa13_1 = _mm256_abs_epi8(w13_1);
+
+        for (int c = 0; c < NC; ++c) {
+            const int ci = c0 + c;
+            const __m256i a02 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pk.a02[ci][bi]));
+            const __m256i a13 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pk.a13[ci][bi]));
+            const __m256 vda = _mm256_load_ps(pk.da[ci][bi]);
+            const __m256i p02_0 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa02_0, _mm256_sign_epi8(a02, w02_0)), ones);
+            const __m256i p13_0 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa13_0, _mm256_sign_epi8(a13, w13_0)), ones);
+            const __m256i p02_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa02_1, _mm256_sign_epi8(a02, w02_1)), ones);
+            const __m256i p13_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa13_1, _mm256_sign_epi8(a13, w13_1)), ones);
+            acc0[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p02_0), _mm256_mul_ps(vd02_0, vda), acc0[c]);
+            acc0[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p13_0), _mm256_mul_ps(vd13_0, vda), acc0[c]);
+            acc1[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p02_1), _mm256_mul_ps(vd02_1, vda), acc1[c]);
+            acc1[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p13_1), _mm256_mul_ps(vd13_1, vda), acc1[c]);
+        }
+    }
+}
+
+template <int NC>
+LIMBO_AVX2 LIMBO_AI void nvfp4_row1_packed(const uint8_t* rp, int nb, const Nvfp4ActPack& pk,
+                                           int c0, const float* uetab, __m256* acc) {
+    const __m256i fp4_lut = _mm256_setr_epi8(
+        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int bi = 0; bi < nb; ++bi) {
+        const uint8_t* b = rp + size_t(bi) * 36;
+        const __m256 vd02 = _mm256_set_m128(_mm_set1_ps(uetab[b[2]]), _mm_set1_ps(uetab[b[0]]));
+        const __m256 vd13 = _mm256_set_m128(_mm_set1_ps(uetab[b[3]]), _mm_set1_ps(uetab[b[1]]));
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 4));
+        const __m256i w_lo = _mm256_shuffle_epi8(fp4_lut, _mm256_and_si256(v, m4));
+        const __m256i w_hi = _mm256_shuffle_epi8(fp4_lut, _mm256_and_si256(_mm256_srli_epi16(v, 4), m4));
+        const __m256i w02 = _mm256_unpacklo_epi64(w_lo, w_hi);
+        const __m256i w13 = _mm256_unpackhi_epi64(w_lo, w_hi);
+        const __m256i wa02 = _mm256_abs_epi8(w02);
+        const __m256i wa13 = _mm256_abs_epi8(w13);
+        for (int c = 0; c < NC; ++c) {
+            const int ci = c0 + c;
+            const __m256i a02 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pk.a02[ci][bi]));
+            const __m256i a13 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pk.a13[ci][bi]));
+            const __m256 vda = _mm256_load_ps(pk.da[ci][bi]);
+            const __m256i p02 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa02, _mm256_sign_epi8(a02, w02)), ones);
+            const __m256i p13 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa13, _mm256_sign_epi8(a13, w13)), ones);
+            acc[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p02), _mm256_mul_ps(vd02, vda), acc[c]);
+            acc[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p13), _mm256_mul_ps(vd13, vda), acc[c]);
+        }
+    }
+}
+
 template <int NC>
 LIMBO_AVX2 LIMBO_AI void nvfp4_row(const uint8_t* rp, const ActQ& a, const int* cols, const float* uetab, __m256* acc) {
     const int K = a.K, nb = K / 64, n32 = K / 32;
@@ -726,6 +836,50 @@ LIMBO_AVX2 LIMBO_AI void nvfp4_row(const uint8_t* rp, const ActQ& a, const int* 
 LIMBO_AVX2 void gemv_nvfp4_avx2(const uint8_t* W, uint64_t row_bytes, int nrows, const ActQ& a,
                                 const int* cols, int ncols, float* y, int ldy) {
     const float* uetab = ue4m3_half_tab().data();
+    if (a.K <= Nvfp4ActPack::kMaxK && ncols <= kMaxCols) {
+        thread_local Nvfp4ActPack pk;
+        nvfp4_pack_act(a, cols, ncols, pk);
+        const int nb = a.K / 64;
+        int r = 0;
+        for (; r + 1 < nrows; r += 2) {
+            const uint8_t* rp0 = W + uint64_t(r) * row_bytes;
+            const uint8_t* rp1 = rp0 + row_bytes;
+            if (r + 3 < nrows) {
+                _mm_prefetch(reinterpret_cast<const char*>(rp1 + row_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(rp1 + 2 * row_bytes), _MM_HINT_T0);
+            }
+            for (int c0 = 0; c0 < ncols; c0 += 4) {
+                const int n = std::min(4, ncols - c0);
+                __m256 acc0[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+                __m256 acc1[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+                switch (n) {
+                    case 1: nvfp4_row2_packed<1>(rp0, rp1, nb, pk, c0, uetab, acc0, acc1); break;
+                    case 2: nvfp4_row2_packed<2>(rp0, rp1, nb, pk, c0, uetab, acc0, acc1); break;
+                    case 3: nvfp4_row2_packed<3>(rp0, rp1, nb, pk, c0, uetab, acc0, acc1); break;
+                    default: nvfp4_row2_packed<4>(rp0, rp1, nb, pk, c0, uetab, acc0, acc1); break;
+                }
+                for (int c = 0; c < n; ++c) {
+                    y[size_t(c0 + c) * size_t(ldy) + size_t(r)] = hsum256(acc0[c]);
+                    y[size_t(c0 + c) * size_t(ldy) + size_t(r + 1)] = hsum256(acc1[c]);
+                }
+            }
+        }
+        if (r < nrows) {
+            const uint8_t* rp = W + uint64_t(r) * row_bytes;
+            for (int c0 = 0; c0 < ncols; c0 += 4) {
+                const int n = std::min(4, ncols - c0);
+                __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+                switch (n) {
+                    case 1: nvfp4_row1_packed<1>(rp, nb, pk, c0, uetab, acc); break;
+                    case 2: nvfp4_row1_packed<2>(rp, nb, pk, c0, uetab, acc); break;
+                    case 3: nvfp4_row1_packed<3>(rp, nb, pk, c0, uetab, acc); break;
+                    default: nvfp4_row1_packed<4>(rp, nb, pk, c0, uetab, acc); break;
+                }
+                for (int c = 0; c < n; ++c) y[size_t(c0 + c) * size_t(ldy) + size_t(r)] = hsum256(acc[c]);
+            }
+        }
+        return;
+    }
     for (int r = 0; r < nrows; ++r) {
         const uint8_t* rp = W + uint64_t(r) * row_bytes;
         for (int c0 = 0; c0 < ncols; c0 += 4) {

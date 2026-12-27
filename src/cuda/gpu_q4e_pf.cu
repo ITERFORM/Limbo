@@ -568,7 +568,7 @@ struct Q4eAq {
     int T = 0, n_in = 0, nt = 0;
     bool sum = false;
     bool matches(const float* x, int t, int n, int planes, bool need_sum) const {
-        return src == x && T == t && n_in == n && nt == planes && sum == need_sum;
+        return src == x && T == t && n_in == n && nt == planes && (!need_sum || sum);
     }
     void set(const float* x, int t, int n, int planes, bool need_sum) {
         src = x;
@@ -1179,8 +1179,25 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             mark(l, mb, 0);
             if (l == ple_layer) {
                 const float* emb = qpf.emb + size_t(b0) * ew;
-                if (!q4e_mm(y.ple_key, emb, ew, qpf.pkey, pitch, pitch, ew, T) ||
-                    !q4e_mm(y.ple_value, emb, ew, qpf.pval, e, e, ew, T))
+                const int nt_pf = q4e_pf_planes();
+                auto mm_aq = [&](const W& w, const float* x, int xs, float* out, int ys, int n_out, int n_in, Q4eAq& aq) -> bool {
+                    if (w.type != uint32_t(Type::BF16) && w.type != uint32_t(Type::F32) &&
+                        gemm_supported(w.type) && n_in % 128 == 0 && xs == n_in && ys == n_out &&
+                        size_t(T) * size_t(n_in) <= qpf.qelems) {
+                        const bool need_sum = gemm_needs_sums(w.type);
+                        if (!aq.matches(x, T, n_in, nt_pf, need_sum)) {
+                            if (!(need_sum ? act_quant_sums(x, T, n_in, nt_pf, qpf.xq, qpf.xs, qpf.xsum, s)
+                                           : act_quant(x, T, n_in, nt_pf, qpf.xq, qpf.xs, s)))
+                                return false;
+                            aq.set(x, T, n_in, nt_pf, need_sum);
+                        }
+                        return gemm(w.type, w.p, qpf.xq, qpf.xs, nt_pf, T, out, n_out, n_in, false, s, need_sum ? qpf.xsum : nullptr);
+                    }
+                    return q4e_mm(w, x, xs, out, ys, n_out, n_in, T);
+                };
+                Q4eAq aq_ple;
+                if (!mm_aq(y.ple_key, emb, ew, qpf.pkey, pitch, pitch, ew, aq_ple) ||
+                    !mm_aq(y.ple_value, emb, ew, qpf.pval, e, e, ew, aq_ple))
                     return false;
                 ops::ple_gate_rows(qpf.pkey, st, qpf.pval, y.ple_gk, y.ple_gq, qpf.pgated, hc, e, T, eps, s);
                 if (!dec::rmsnorm(qpf.pgated, y.ple_gc, qpf.pnrm, e, eps, T, s, pitch, pitch, hc)) return false;
@@ -1209,13 +1226,30 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                 layer_staged = true;
             }
         }
+        const int nt_pf = q4e_pf_planes();
+        auto mm_aq_m = [&](const W& w, const float* x, int xs, float* out, int ys, int n_out, int n_in, Q4eAq& aq) -> bool {
+            if (w.type != uint32_t(Type::BF16) && w.type != uint32_t(Type::F32) &&
+                gemm_supported(w.type) && n_in % 128 == 0 && xs == n_in && ys == n_out &&
+                size_t(T) * size_t(n_in) <= qpf.qelems) {
+                const bool need_sum = gemm_needs_sums(w.type);
+                if (!aq.matches(x, T, n_in, nt_pf, need_sum)) {
+                    if (!(need_sum ? act_quant_sums(x, T, n_in, nt_pf, qpf.xq, qpf.xs, qpf.xsum, s)
+                                   : act_quant(x, T, n_in, nt_pf, qpf.xq, qpf.xs, s)))
+                        return false;
+                    aq.set(x, T, n_in, nt_pf, need_sum);
+                }
+                return gemm(w.type, w.p, qpf.xq, qpf.xs, nt_pf, T, out, n_out, n_in, false, s, need_sum ? qpf.xsum : nullptr);
+            }
+            return q4e_mm(w, x, xs, out, ys, n_out, n_in, T);
+        };
         if (y.full) {
-                if (!q4e_mm(y.q, qpf.mixed, e, qpf.qfull, 2 * qw, 2 * qw, e, T) ||
-                    !q4e_mm(y.k, qpf.mixed, e, qpf.kbuf, kvw, kvw, e, T))
+                Q4eAq aq_mix;
+                if (!mm_aq_m(y.q, qpf.mixed, e, qpf.qfull, 2 * qw, 2 * qw, e, aq_mix) ||
+                    !mm_aq_m(y.k, qpf.mixed, e, qpf.kbuf, kvw, kvw, e, aq_mix))
                     return false;
                 const float* vsrc = qpf.vbuf;
                 if (y.v.p) {
-                    if (!q4e_mm(y.v, qpf.mixed, e, qpf.vbuf, kvw, kvw, e, T)) return false;
+                    if (!mm_aq_m(y.v, qpf.mixed, e, qpf.vbuf, kvw, kvw, e, aq_mix)) return false;
                 } else {
                     vsrc = qpf.kbuf;
                 }
@@ -1229,8 +1263,8 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                 const int kp = qq.idx_kpool, n_top = kp > 0 ? std::max(1, qq.idx_top_k / kp) : 0;
                 if (y.iq.p && kp > 0) {
                     const int heads = qq.idx_heads;
-                    if (!q4e_mm(y.ik, qpf.mixed, e, qpf.ikraw, 128, 128, e, T) ||
-                        !q4e_mm(y.iq, qpf.mixed, e, qpf.iqraw, heads * 128, heads * 128, e, T) ||
+                    if (!mm_aq_m(y.ik, qpf.mixed, e, qpf.ikraw, 128, 128, e, aq_mix) ||
+                        !mm_aq_m(y.iq, qpf.mixed, e, qpf.iqraw, heads * 128, heads * 128, e, aq_mix) ||
                         !qsa::index_rows_par(qpf.ikraw, qpf.iqraw, y.ikn, y.iqn, qsa.ring[size_t(l)], qsa.pool[size_t(l)],
                                              qpf.iqn, pos0 + b0, T, kp, heads, cc.rope_dim, cc.rope_base, s))
                         return false;
@@ -1285,22 +1319,23 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                 if (!q4e_mm(y.o, qpf.attn, qw, qpf.out, e, e, qw, T)) return false;
             } else {
                 GdnClock& gk = g_gdn_clock;
+                Q4eAq aq_gdn;
                 gk.mark(s);
-                if (!q4e_mm(y.qkv, qpf.mixed, e, qpf.qkv, cc.qkv_w, cc.qkv_w, e, T)) return false;
+                if (!mm_aq_m(y.qkv, qpf.mixed, e, qpf.qkv, cc.qkv_w, cc.qkv_w, e, aq_gdn)) return false;
                 gk.mark(s);
                 ops::conv_silu_rows(qpf.qkv, I.hist[size_t(l)], y.conv, qpf.conv, cc.qkv_w, T, s, true);
                 ops::head_norm_rows(qpf.conv, cc.qkv_w, qpf.qk, qkn_w, T, 2 * cc.n_k_head, cc.gdn_head, gdn_eps, gdn_scale,
                                     s);
                 gk.mark(s);
-                if (!q4e_mm(y.alpha, qpf.mixed, e, qpf.al, cc.dt_rank, cc.dt_rank, e, T) ||
-                    !q4e_mm(y.beta, qpf.mixed, e, qpf.be, cc.dt_rank, cc.dt_rank, e, T))
+                if (!mm_aq_m(y.alpha, qpf.mixed, e, qpf.al, cc.dt_rank, cc.dt_rank, e, aq_gdn) ||
+                    !mm_aq_m(y.beta, qpf.mixed, e, qpf.be, cc.dt_rank, cc.dt_rank, e, aq_gdn))
                     return false;
                 ops::gdn_coef_rows(qpf.al, qpf.be, cc.dt_rank, y.dtb, y.ssm_a, T, cc.dt_rank, s);
                 gk.mark(s);
                 ops::gdn_scan_rows(I.S[size_t(l)], qpf.qk, qkn_w, qpf.conv + 2 * qn, cc.qkv_w, qpf.al, qpf.be, cc.dt_rank,
                                    qpf.o, vn, T, cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s, true);
                 gk.mark(s);
-                if (!q4e_mm(y.gate, qpf.mixed, e, qpf.z, vn, vn, e, T)) return false;
+                if (!mm_aq_m(y.gate, qpf.mixed, e, qpf.z, vn, vn, e, aq_gdn)) return false;
                 ops::gdn_gate_rows(qpf.o, qpf.z, y.ssm_norm, qpf.gated, T * cc.n_v_head, cc.gdn_head, cc.eps, s, true);
                 gk.mark(s);
                 if (!q4e_mm(y.out, qpf.gated, vn, qpf.out, e, e, vn, T)) return false;

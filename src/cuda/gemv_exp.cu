@@ -113,25 +113,32 @@ __device__ __forceinline__ float ue4m3_fast(uint8_t x) {
               : static_cast<float>(man) * 0x1.0p-10f;
 }
 
-// Decode 8 NVFP4 elements (one half of a 16-element sub-block) and dot against x0, x1.
-__device__ __forceinline__ float dot8_nvfp4(const uint8_t* sb, int lane, const float4& x0, const float4& x1) {
+// Decode 8 NVFP4 elements (one half of a 16-element sub-block) via PTX prmt.b32 (__byte_perm)
+// + single 64-bit __ldg load, and dot against x0, x1 with fused FMA.
+__device__ __forceinline__ float dot8_nvfp4(const uint8_t* __restrict__ sb, int lane, const float4& x0, const float4& x1) {
     const int b = lane >> 3, s = (lane >> 1) & 3;
     const uint8_t* p = sb + b * 36;
-    const float d = ue4m3_fast(p[s]);
+    const float d = ue4m3_fast(__ldg(p + s));
     const uint32_t* qw = reinterpret_cast<const uint32_t*>(p + 4 + s * 8);
-    const uint32_t q0 = qw[0], q1 = qw[1];
-    const int sh = (lane & 1) ? 4 : 0;
-    float w[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t nib = ((i < 4 ? q0 : q1) >> (8 * (i & 3) + sh)) & 15u;
-        const int m = int(nib & 7u), e2 = m >> 1, m1 = m & 1;
-        const int mag = e2 ? ((2 + m1) << (e2 - 1)) : m1;
-        const float v = __int2float_rn(mag);
-        w[i] = __uint_as_float(__float_as_uint(v) ^ (nib & 8u ? 0x80000000u : 0u));
-    }
-    float psum = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w;
-    psum += w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w;
+    const uint32_t r0 = __ldg(qw), r1 = __ldg(qw + 1);
+    const uint32_t q0 = (lane & 1) ? (r0 >> 4) : r0;
+    const uint32_t q1 = (lane & 1) ? (r1 >> 4) : r1;
+    const uint32_t sel0 = (q0 & 7u) | (((q0 >> 8) & 7u) << 4) | (((q0 >> 16) & 7u) << 8) | (((q0 >> 24) & 7u) << 12);
+    const uint32_t sel1 = (q1 & 7u) | (((q1 >> 8) & 7u) << 4) | (((q1 >> 16) & 7u) << 8) | (((q1 >> 24) & 7u) << 12);
+    const uint32_t m0 = __byte_perm(0x03020100u, 0x0C080604u, sel0);
+    const uint32_t m1 = __byte_perm(0x03020100u, 0x0C080604u, sel1);
+    auto sgn_f = [](uint32_t mag, uint32_t sbit) -> float {
+        const float v = __uint2float_rn(mag);
+        return __uint_as_float(__float_as_uint(v) ^ (sbit ? 0x80000000u : 0u));
+    };
+    float psum = fmaf(sgn_f(m0 & 0xffu, q0 & 0x8u), x0.x,
+                 fmaf(sgn_f((m0 >> 8) & 0xffu, q0 & 0x800u), x0.y,
+                 fmaf(sgn_f((m0 >> 16) & 0xffu, q0 & 0x80000u), x0.z,
+                      sgn_f(m0 >> 24, q0 & 0x8000000u) * x0.w)));
+    psum = fmaf(sgn_f(m1 & 0xffu, q1 & 0x8u), x1.x,
+           fmaf(sgn_f((m1 >> 8) & 0xffu, q1 & 0x800u), x1.y,
+           fmaf(sgn_f((m1 >> 16) & 0xffu, q1 & 0x80000u), x1.z,
+           fmaf(sgn_f(m1 >> 24, q1 & 0x8000000u), x1.w, psum))));
     return d * psum;
 }
 
