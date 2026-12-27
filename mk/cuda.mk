@@ -135,7 +135,7 @@ $(warning limbo cuda is OFF ($(_cuda_off)) but src/cuda/*.cu exists: kernel, CUD
 endif
 endif
 
-NVCCFLAGS ?= -std=c++20 -O2 $(CUDA_GENCODE) -lineinfo -Xcompiler -Wall,-Wextra,-Werror
+NVCCFLAGS ?= -std=c++20 -O2 $(CUDA_GENCODE) -lineinfo --Werror all-warnings -Xcompiler -Wall,-Wextra,-Werror
 
 # ---- the report --------------------------------------------------------------------------------------------------------
 .PHONY: cuda-info cuda-flags

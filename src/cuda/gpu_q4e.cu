@@ -2821,7 +2821,7 @@ bool Gpu::Impl::step_q4e_batch(const int* seq, const int32_t* tokens, const int*
     const Cfg& cc = c;
     Q4e& qq = q;
     cudaStream_t s = stream;
-    const int e = cc.n_embd, hc = qq.hc, pitch = hc * e;
+    const int e = cc.n_embd, hc = qq.hc;
     if (!I.ensure_q4e_rows() || n_runs < 1 || n_runs > kQ4eBatch || !I.ensure_dec_scratch()) return false;
     int B = 0;
     for (int k = 0; k < n_runs; ++k) {

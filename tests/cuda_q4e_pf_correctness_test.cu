@@ -62,7 +62,6 @@ Err compare(const std::vector<float>& gpu, const std::vector<double>& ref, doubl
 
 
 
-inline float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 inline uint16_t f2h(float f) { __half x = __float2half(f); uint16_t u; std::memcpy(&u, &x, 2); return u; }
 
 inline float bf16_to_f32(uint16_t h) { uint32_t bits = uint32_t(h) << 16; float f; std::memcpy(&f, &bits, 4); return f; }
