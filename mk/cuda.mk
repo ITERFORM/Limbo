@@ -242,11 +242,11 @@ $(CUDA_STAMP): cuda-stamp-check
 
 $(OBJ)/cuda/%.o: src/cuda/%.cu $(CUDA_STAMP)
 	@mkdir -p $(dir $@)
-	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) -MD -MF $(@:.o=.d) -c $< -o $@
+	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) -MD -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
 $(OBJ)/cuda/%.o: src/cuda/%.cpp $(CUDA_STAMP)
 	@mkdir -p $(dir $@)
-	$(NVCC) -std=c++20 -O3 -Xcompiler -O3$(_xcomp_native),-Wall,-Wextra,-Werror $(CPPFLAGS) -MD -MF $(@:.o=.d) -x c++ -c $< -o $@
+	$(NVCC) -std=c++20 -O3 -Xcompiler -O3$(_xcomp_native),-Wall,-Wextra,-Werror $(CPPFLAGS) -MD -MF $(@:.o=.d) -MT $@ -x c++ -c $< -o $@
 
 -include $(CUDA_DEPS)
 

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 # Limbo — GNU Make, the same shape as Ariadne (PLAN.md §4).
 #
-#   make            liblimbo.a
+#   make            liblimbo.a (+ liblimbo_cuda.a and limbo_serve_gpu / limbo when CUDA is available)
 #   make test       every tests/*_test.cpp as a standalone binary, all run
 #   make tools      every tools/*.cpp as a standalone binary
 #   make oracle     oracle/oracle_dump, which links the operator's llama.cpp build (never liblimbo)
@@ -70,7 +70,7 @@ TOOL_BINS := $(patsubst tools/%.cpp,$(BIN)/tools/%,$(TOOL_SRCS))
 # The mk/*.mk fragments are included BEFORE `all` is defined, and the first target in cuda.mk (cuda-info)
 # would otherwise become the default goal: bare `make` printed the CUDA report and built nothing. Pin it.
 .DEFAULT_GOAL := all
-all: $(LIB)
+all: $(LIB) $(if $(CUDA_LIB),$(CUDA_LIB) $(BIN)/tools/limbo_serve_gpu $(BIN)/limbo,)
 lib: $(LIB)
 tools: $(TOOL_BINS)
 
@@ -162,7 +162,5 @@ gtest:
 
 clean:
 	rm -rf $(BUILD)
-
--include $(DEPS)
 
 -include $(DEPS)
