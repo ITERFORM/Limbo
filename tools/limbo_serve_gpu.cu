@@ -49,7 +49,10 @@
 #include <memory>
 #include <string>
 
+#include <cstdlib>
+
 #include "limbo/cuda/backend.hpp"
+#include "limbo/cuda/vision_backend.hpp"
 #include "limbo/model.hpp"
 #include "limbo/serve.hpp"
 #include "limbo/suffix.hpp"
@@ -122,6 +125,13 @@ int main(int argc, char** argv) {
                 return 2;
             }
             plan.corpus = corpus.get();
+        }
+        if (!o.cfg.mmproj.empty()) {
+            const char* vg = std::getenv("LIMBO_VISION_GPU");
+            if (vg && vg[0] == '1' && vg[1] == '\0') {
+                limbo::register_vision_backend(
+                    limbo::cuda::make_cuda_vision_backend(o.cfg.vision_threads > 0 ? o.cfg.vision_threads : 4));
+            }
         }
         auto b = limbo::cuda::GpuBackend::open({o.model}, o.ctx, static_cast<uint64_t>(o.min_free_gb * 1e9), &e, plan);
         if (!b) {
