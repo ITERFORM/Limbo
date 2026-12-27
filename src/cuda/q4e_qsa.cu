@@ -45,7 +45,24 @@ __device__ __forceinline__ float rope128(float v, int p, int rope_dim, double ba
     if (d < rope_dim) {
         const int i = d < pairs ? d : d - pairs;
         const double theta = double(p) / pow(base, 2.0 * i / double(rope_dim));
-        const float c = float(cos(theta)), s = float(sin(theta));
+        double sd, cd;
+        sincos(theta, &sd, &cd);
+        const float c = float(cd), s = float(sd);
+        const float a = sv[i], b = sv[i + pairs];
+        r = d < pairs ? __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s)) : __fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c));
+    }
+    __syncthreads();
+    return r;
+}
+
+// NeoX rotation with precomputed (c, s) for the thread's pair.
+__device__ __forceinline__ float rope128_cs(float v, int rope_dim, float c, float s, float* sv) {
+    const int d = threadIdx.x, pairs = rope_dim / 2;
+    sv[d] = v;
+    __syncthreads();
+    float r = v;
+    if (d < rope_dim) {
+        const int i = d < pairs ? d : d - pairs;
         const float a = sv[i], b = sv[i + pairs];
         r = d < pairs ? __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s)) : __fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c));
     }
@@ -54,14 +71,17 @@ __device__ __forceinline__ float rope128(float v, int p, int rope_dim, double ba
 }
 
 // One block of 128 threads, the rows in order: each row's raw key into the ring, the block it completes pooled,
-// and its query normed and rotated.
+// and its query normed and rotated. Hoists double pow() once per thread and sincos() once per row (shared by all heads).
 __global__ void index_k(const float* kraw, const float* qraw, const float* ikn, const float* iqn, __half* ring,
                         __half* pool, float* qn, const int* pos0, int T, int kp, int heads, int rope_dim, double base) {
     __shared__ double sh[4];
     __shared__ float sv[kDim];
     const int d = threadIdx.x;
+    const int pairs = rope_dim / 2;
+    const double inv_freq = (d < rope_dim) ? (1.0 / pow(base, 2.0 * (d < pairs ? d : d - pairs) / double(rope_dim))) : 0.0;
+    const int p0 = pos0[0];
     for (int t = 0; t < T; ++t) {
-        const int pos = pos0[0] + t;
+        const int pos = p0 + t;
         ring[size_t(pos & 15) * kDim + d] = __float2half_rn(kraw[size_t(t) * kDim + d]);
         __syncthreads();
         if ((pos + 1) % kp == 0) {
@@ -69,13 +89,27 @@ __global__ void index_k(const float* kraw, const float* qraw, const float* ikn, 
             float m = 0.0f;
             for (int i = 0; i < kp; ++i) m = __fadd_rn(m, h2f(ring[size_t((j * kp + i) & 15) * kDim + d]));
             m = __fmul_rn(m, 1.0f / float(kp));
+            float kc = 1.0f, ks = 0.0f;
+            if (d < rope_dim) {
+                double sd, cd;
+                sincos(double(j * kp) * inv_freq, &sd, &cd);
+                kc = float(cd);
+                ks = float(sd);
+            }
             float y = rms128(m, ikn, sh);
-            y = rope128(y, j * kp, rope_dim, base, sv);
+            y = rope128_cs(y, rope_dim, kc, ks, sv);
             pool[size_t(j) * kDim + d] = __float2half_rn(y);
+        }
+        float qc = 1.0f, qs = 0.0f;
+        if (d < rope_dim) {
+            double sd, cd;
+            sincos(double(pos) * inv_freq, &sd, &cd);
+            qc = float(cd);
+            qs = float(sd);
         }
         for (int h = 0; h < heads; ++h) {
             float y = rms128(qraw[(size_t(t) * heads + h) * kDim + d], iqn, sh);
-            y = rope128(y, pos, rope_dim, base, sv);
+            y = rope128_cs(y, rope_dim, qc, qs, sv);
             qn[(size_t(t) * heads + h) * kDim + d] = y;
         }
         __syncthreads();
