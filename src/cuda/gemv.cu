@@ -1342,6 +1342,9 @@ bool gemv(uint32_t type, const void* W, const float* x, float* y, int n_out, int
     const int n_tail = n_in % 256;
     if (n_tail % 8 != 0) return false;
     // the fragment kernel when it takes the product (gemm.cu): a step's row has a window column's bits
+    // For large Q6_K matrices (e.g. lm_head), the L1-broadcast kernel hits >400 GB/s without act_quant/ksplit.
+    if (type == kQ6_K && n_tail == 0 && n_out >= 16384 && x_aligned(x) &&
+        q6k_launch(W, nullptr, x, nullptr, 0, y, nullptr, 0, n_out, n_in, 1, accumulate, 1, s)) return true;
     if (frag_cols(type, W, x, n_in, y, n_out, n_out, n_in, 1, accumulate, s)) return true;
     // x is loaded through float4s by everything below (the Q6_K specialisation included): an unaligned base takes the
     // scalar-x kernel instead, which computes the same product without a vector load
@@ -1978,6 +1981,11 @@ bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float
     // up to 16 columns through the fragment kernel when it takes the product (it reads x one float at a time, so it
     // takes an unaligned column too), else up to 8 FP32
     if (type == kQ5_K && launch_q5k_fast(static_cast<const uint8_t*>(W), x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
+    if (type == kQ6_K && n_tail == 0 && n_out >= 16384 && C <= 6) {
+        bool cols_al = true;
+        for (int c = 0; c < C && cols_al; ++c) cols_al = x_aligned(x + static_cast<int64_t>(c) * x_stride);
+        if (cols_al && q6k_launch(W, nullptr, x, nullptr, x_stride, y, nullptr, y_stride, n_out, n_in, C, accumulate, 1, s)) return true;
+    }
     if (n_tail == 0 && frag_cols(type, W, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
     if (n_tail == 0) {
         const auto* wf = static_cast<const uint8_t*>(W);

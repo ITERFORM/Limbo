@@ -439,7 +439,7 @@ bool Gpu::Impl::ensure_q4e_pf() {
     // ships those weights quantised): the quantiser's scratch below is sized by it
     const size_t kmax = std::max({e, pitch, qw, vn, nff, ns, ew});
     qpf.qelems = std::max(F * kmax, pairs * nff);
-    qpf.xq = dalloc<int8_t>(3 * qpf.qelems);
+    qpf.xq = dalloc<int8_t>(size_t(q4e_pf_planes()) * qpf.qelems);
     qpf.xs = f(qpf.qelems / 32 + 64);
     qpf.xsum = f(qpf.qelems / 16 + 64);
     qpf.lists.cnt = dalloc<int32_t>(size_t(cc.n_expert));
