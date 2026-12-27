@@ -1406,6 +1406,11 @@ void Gpu::Impl::q4e_cache_admit(int l, const int32_t* sel, const int32_t* dslot,
     for (int i = 0; i < n_used; ++i) {
         if (is_hit[i]) continue;
         const uint32_t e = static_cast<uint32_t>(sel[i]);
+        // If this miss is the VRAM victim currently in-flight to s.ram_spare from q4e_swap(), finish that
+        // fast D2H copy (~0.05 ms) instead of falling back to the mmap'd NVMe file (+2.6..7.8 ms page fault).
+        if (s.ram && s.pr_on && s.pr_v == int32_t(e)) {
+            if (cudaEventSynchronize(qq.pr_ev[size_t(l)]) == cudaSuccess) q4e_pr_finish(l);
+        }
         const int32_t t = s.ram ? s.ram_slot_of[e] : -1;
         const uint8_t* r = nullptr;
         if (t >= 0) {
@@ -1456,7 +1461,7 @@ void Gpu::Impl::q4e_cache_admit(int l, const int32_t* sel, const int32_t* dslot,
             int vs = s.used < s.n_slots ? s.used++ : coldest_slot();
             int32_t v = vs >= 0 ? s.expert_of[size_t(vs)] : -1;
             (void)rt;
-            static const float hyst = std::getenv("LIMBO_Q4E_HYST") ? std::max(0.0f, float(std::atof(std::getenv("LIMBO_Q4E_HYST")))) : 0.5f;
+            static const float hyst = std::getenv("LIMBO_Q4E_HYST") ? std::max(0.0f, float(std::atof(std::getenv("LIMBO_Q4E_HYST")))) : 1.5f;
             if (v >= 0 && !(heat[static_cast<uint32_t>(e)] > heat[static_cast<uint32_t>(v)] + hyst)) vs = -1;
             if (vs >= 0 && q4e_swap(l, e, vs, false)) {
                 (void)cudaEventRecord(qq.pr_ev[size_t(l)], qq.cstream);

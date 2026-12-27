@@ -216,7 +216,17 @@ flowchart TD
 | `--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n` | `0` (off), `1.75`, `4`, `2048` | Opt-in DRY sequence repetition penalty (exempts EOG/`</think>`) |
 | `--think-orbit-guard on\|off`, `--think-soft-budget`, `--think-hard-budget` | `on`, `0`, `0` | Catastrophic-loop `</think>` boundary guard (zero edit during normal reasoning) |
 | `--api-key KEY` | off | Bearer auth |
-| `-v`, `-vv` | off | Event logging |
+| `-v`, `-vv`, `--dev-trace` | off | Event logging (`--dev-trace` / `LIMBO_DEV_TRACE=1` turns on every GPU kernel, DMA, MoE, QSA, GDN, PLE & DFlash2 micro-profiler) |
+
+### Deep into the Limbus (developer telemetry)
+
+Pass `--dev-trace` (or `LIMBO_DEV_TRACE=1`) to expose the entire execution stack live — PCIe `stage` vs GPU `compute`, per-op `moe` / `hc` / `gdn` / `full attention` (`index` / `dense` / `sparse`) / `PLE row cache` milliseconds, decode GPU-vs-CPU-lane timings, DFlash2 kernel timings, and L2 carve diagnostics:
+
+```bash
+limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 --dev-trace
+```
+
+Every individual profiler (`LIMBO_Q4E_PF_LOG=1`, `LIMBO_Q4E_TIME=1`, `LIMBO_DF_PROF=1`, `LIMBO_V=1`, `LIMBO_SPEC_RING=1`, `LIMBO_REF_TIME=1`) and how to read its output is documented in [docs/env.md](docs/env.md#deep-into-the-limbus--developer-telemetry--profiling).
 
 ---
 

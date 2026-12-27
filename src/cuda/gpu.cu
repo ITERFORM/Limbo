@@ -162,7 +162,7 @@ static std::string geometry_refusal(const Cfg& c, int n_ctx, bool dense, bool q4
 // GEOMETRY-REFUSAL-END
 
 std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err, KvFormat kv_fmt, int pool_pages,
-                               bool q4e_mtp, int slots, int max_ctx_arg, int kv_resident) {
+                               bool q4e_mtp, int slots, int max_ctx_arg, int kv_resident, bool defer_q4e_cache) {
     std::unique_ptr<Gpu> g(new Gpu());
     g->p_ = std::make_unique<Impl>();
     Impl& I = *g->p_;
@@ -824,59 +824,6 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
             if (err) *err = "gpu: cannot allocate the qwen4exp prompt pass's workspace";
             return nullptr;
         }
-        size_t cache_free = 0, cache_total = 0;
-        (void)cudaMemGetInfo(&cache_free, &cache_total);
-        uint64_t headroom = 512ull << 20;   // + the server's --vram-reserve-mib (256): ~768 MiB stay free
-        if (const char* h = std::getenv("LIMBO_Q4E_HEADROOM_MB")) headroom = uint64_t(std::atoll(h)) << 20;
-        uint64_t vram_budget = cache_free > headroom ? uint64_t(cache_free) - headroom : 0;
-        // what the backend makes after this: the K/V pool of n_ctx positions in the format it asked for (f16, Q8 or Limbus), the
-        // sparse indexer's pool and the split-decode partials, ~3 KiB a position; and the MTP block
-        {
-            const KvFormat pf_fmt = kv_fmt == KvFormat::Limbus ? KvFormat::Limbus
-                                  : kv_fmt == KvFormat::Q8     ? KvFormat::Q8
-                                                               : KvFormat::F16;
-            const int kv_res_pos = (kv_resident > 0 && pf_fmt == KvFormat::Q8) ? std::min(n_ctx, kv_resident) : n_ctx;
-            uint64_t kv_b = 0;
-            if (pf_fmt == KvFormat::Limbus) {
-                const int pg = (n_ctx + 512 + 255) / 256;
-                uint64_t n_full = 0;
-                for (const Layer& y : I.L)
-                    if (y.full) ++n_full;
-                // Sealed pool + 1 slot edges + per-layer kstage/vstage (512 * n_head_kv * hd * 2 * 4B).
-                kv_b = I.pool_bytes(KvFormat::Limbus, pg) +
-                       n_full * uint64_t(kSealStagePositions) * uint64_t(I.c.n_head_kv) * uint64_t(I.c.hd) * 8ULL;
-            } else {
-                kv_b = uint64_t(kv_res_pos + 512) * (I.page_bytes(pf_fmt) / 256);
-            }
-            const uint64_t ctx_b = kv_b + uint64_t(n_ctx + 512) * 3072;
-            vram_budget = vram_budget > ctx_b ? vram_budget - ctx_b : 0;
-            uint64_t pf = 0;
-            // the MTP layer beside the slab (its tensors, its K/V and rows), from an external file or built-in blk.<mtp_layer>
-            if (q4e_mtp && q4e_mtp_available(m)) {
-                const std::string mp = q4e_mtp_path(m);
-                if (!mp.empty()) {
-                    struct stat st{};
-                    // the file's tensors, then the K/V and the scratch the load allocates: the same two terms the
-                    // built-in route books, so neither route can be the one that reserved too little
-                    if (::stat(mp.c_str(), &st) == 0)
-                        pf += uint64_t(st.st_size) + q4e_mtp_kv_bytes(m, n_ctx) + kQ4eMtpScratchBytes;
-                } else {
-                    pf += q4e_mtp_builtin_bytes(m, n_ctx);
-                }
-            }
-            if (const char* m = std::getenv("LIMBO_Q4E_PF_MB")) pf = uint64_t(std::atoll(m)) << 20;
-            vram_budget = vram_budget > pf ? vram_budget - pf : 0;
-            I.q.mtp_reserve = pf;   // the block the backend then loads is measured against this (gpu_backend.cu)
-        }
-        // more slots than one: their state and the checkpoints the server takes (two a slot, eight at least) come after the slab too
-        if (slots > 1) {
-            const uint64_t extra = uint64_t(slots - 1) * I.st.slot_bytes + uint64_t(std::max(8, 2 * slots)) * I.st.snap_bytes;
-            vram_budget = vram_budget > extra ? vram_budget - extra : 0;
-        }
-        if (const char* g = std::getenv("LIMBO_Q4E_CACHE_GB")) vram_budget = uint64_t(std::atof(g) * 1e9);
-        // The RAM tier: by default the complement of the VRAM slab, as far as the box can pin it (q4e_cache_open).
-        uint64_t ram_budget = UINT64_MAX;
-        if (const char* g = std::getenv("LIMBO_Q4E_RAM_GB")) ram_budget = uint64_t(std::atof(g) * 1e9);
         for (const auto& f : m.shards()) {
             Impl::Q4e::Shard sh;
             sh.base = f->base();
@@ -898,16 +845,65 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
                 I.q.profile_path = dir + "/" + base + "." + std::to_string(m.shards()[0]->size()) + ".routing";
             }
         }
-        if (!I.q4e_cache_open(vram_budget, ram_budget, err)) return nullptr;
+        if (!defer_q4e_cache) {
+            size_t cache_free = 0, cache_total = 0;
+            (void)cudaMemGetInfo(&cache_free, &cache_total);
+            uint64_t headroom = 512ull << 20;
+            if (const char* h = std::getenv("LIMBO_Q4E_HEADROOM_MB")) headroom = uint64_t(std::atoll(h)) << 20;
+            uint64_t vram_budget = cache_free > headroom ? uint64_t(cache_free) - headroom : 0;
+            // what the backend makes after this: the K/V pool of n_ctx positions in the format it asked for (f16, Q8 or Limbus), the
+            // sparse indexer's pool and the split-decode partials, ~3 KiB a position; and the MTP block
+            {
+                const KvFormat pf_fmt = kv_fmt == KvFormat::Limbus ? KvFormat::Limbus
+                                      : kv_fmt == KvFormat::Q8     ? KvFormat::Q8
+                                                                   : KvFormat::F16;
+                const int kv_res_pos = (kv_resident > 0 && pf_fmt == KvFormat::Q8) ? std::min(n_ctx, kv_resident) : n_ctx;
+                uint64_t kv_b = 0;
+                if (pf_fmt == KvFormat::Limbus) {
+                    const int pg = (n_ctx + 512 + 255) / 256;
+                    uint64_t n_full = 0;
+                    for (const Layer& y : I.L)
+                        if (y.full) ++n_full;
+                    kv_b = I.pool_bytes(KvFormat::Limbus, pg) +
+                           n_full * uint64_t(kSealStagePositions) * uint64_t(I.c.n_head_kv) * uint64_t(I.c.hd) * 8ULL;
+                } else {
+                    kv_b = uint64_t(kv_res_pos + 512) * (I.page_bytes(pf_fmt) / 256);
+                }
+                const uint64_t ctx_b = kv_b + uint64_t(n_ctx + 512) * 3072;
+                vram_budget = vram_budget > ctx_b ? vram_budget - ctx_b : 0;
+                uint64_t pf = 0;
+                if (q4e_mtp && q4e_mtp_available(m)) {
+                    const std::string mp = q4e_mtp_path(m);
+                    if (!mp.empty()) {
+                        struct stat st{};
+                        if (::stat(mp.c_str(), &st) == 0)
+                            pf += uint64_t(st.st_size) + q4e_mtp_kv_bytes(m, n_ctx) + kQ4eMtpScratchBytes;
+                    } else {
+                        pf += q4e_mtp_builtin_bytes(m, n_ctx);
+                    }
+                }
+                if (const char* m = std::getenv("LIMBO_Q4E_PF_MB")) pf = uint64_t(std::atoll(m)) << 20;
+                vram_budget = vram_budget > pf ? vram_budget - pf : 0;
+                I.q.mtp_reserve = pf;
+            }
+            if (slots > 1) {
+                const uint64_t extra = uint64_t(slots - 1) * I.st.slot_bytes + uint64_t(std::max(8, 2 * slots)) * I.st.snap_bytes;
+                vram_budget = vram_budget > extra ? vram_budget - extra : 0;
+            }
+            if (const char* g = std::getenv("LIMBO_Q4E_CACHE_GB")) vram_budget = uint64_t(std::atof(g) * 1e9);
+            uint64_t ram_budget = UINT64_MAX;
+            if (const char* g = std::getenv("LIMBO_Q4E_RAM_GB")) ram_budget = uint64_t(std::atof(g) * 1e9);
+            if (!I.q4e_cache_open(vram_budget, ram_budget, err)) return nullptr;
+        }
     }
     g->reset();
-    if (q4e) {
+    if (q4e && !defer_q4e_cache) {
         if (!g->q4e_warm(err)) return nullptr;
         g->reset();
     }
     CU_TRY(cudaStreamSynchronize(I.stream), "init");
     // the weights are on the card (or in the RAM tier): the mapping's pages the load touched go back to the page cache
-    if (q4e) m.drop_resident();
+    if (q4e && !defer_q4e_cache) m.drop_resident();
 
     size_t free_a = 0, total_a = 0;
     cudaMemGetInfo(&free_a, &total_a);
@@ -948,10 +944,33 @@ void Gpu::reset() {
     cudaStreamSynchronize(I.stream);
 }
 
+bool Gpu::open_q4e_cache(uint64_t reserve_bytes, std::string* err) {
+    Impl& I = *p_;
+    if (!I.q4e) return true;
+    size_t cache_free = 0, cache_total = 0;
+    (void)cudaMemGetInfo(&cache_free, &cache_total);
+    uint64_t vram_budget = cache_free > reserve_bytes ? uint64_t(cache_free) - reserve_bytes : 0;
+    if (const char* g = std::getenv("LIMBO_Q4E_CACHE_GB")) vram_budget = uint64_t(std::atof(g) * 1e9);
+    uint64_t ram_budget = UINT64_MAX;
+    if (const char* g = std::getenv("LIMBO_Q4E_RAM_GB")) ram_budget = uint64_t(std::atof(g) * 1e9);
+    if (!I.q4e_cache_open(vram_budget, ram_budget, err)) return false;
+    if (!q4e_warm(err)) return false;
+    reset();
+    if (const cudaError_t e = cudaStreamSynchronize(I.stream); e != cudaSuccess) {
+        if (err) *err = std::string("open_q4e_cache sync: ") + cudaGetErrorString(e);
+        return false;
+    }
+    size_t free_a = 0, total_a = 0;
+    cudaMemGetInfo(&free_a, &total_a);
+    I.free_after = free_a;
+    return true;
+}
+
 bool Gpu::reserve_scratch() {
     Impl& I = *p_;
     bool ok = I.ensure_dec_scratch();
     if (I.pf_able) ok = I.ensure_prefill(I.pf_chunk) && ok;
+    if (I.q4e) ok = I.ensure_q4e_rows() && ok;
     return ok;
 }
 

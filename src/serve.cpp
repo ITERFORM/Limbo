@@ -929,8 +929,11 @@ Service::Service(Backend& backend, const tok::Tokenizer& tok, const chat::Render
         const uint64_t reserve = uint64_t(std::max(0, cfg_.vram_reserve_mib)) << 20;
         const uint64_t budget = free_now > reserve ? free_now - reserve : 0;
         const int held = snap_b > 0 ? be_.snapshot_slots() : 0;  // taken by the backend at open: already off the free memory
-        int fit = 1;
-        while (fit < want_slots && uint64_t(fit) * slot_b + uint64_t(std::max(0, (fit + 1) * kMinCk - held)) * snap_b <= budget) ++fit;
+        const int held_slots = std::max(1, be_.slots());         // slots already allocated by the backend at open
+        int fit = std::min(want_slots, held_slots);
+        while (fit < want_slots &&
+               uint64_t(std::max(0, fit + 1 - held_slots)) * slot_b +
+               uint64_t(std::max(0, (fit + 1) * kMinCk - held)) * snap_b <= budget) ++fit;
         want_slots = fit;
     }
     int n_slots = 1;
@@ -3011,7 +3014,7 @@ void usage(const MainSpec& spec) {
                  "                   [--model-name NAME] [--max-tokens N (0: to the context end)] [--temperature T] [--top-k K]\n"
                  "                   [--top-p P] [--min-p P] [--presence-penalty P] [--dry-multiplier M (default 0: off)] [--dry-base B (1.75)]\n"
                  "                   [--dry-allowed-length L (4)] [--dry-penalty-last-n N (2048)] [--think-orbit-guard on|off (default on)]\n"
-                 "                   [--think-soft-budget N (0)] [--think-hard-budget N (0)] (sampling defaults: the model file's) [--log-prompts] [--quiet] [-v | -vv]\n"
+                 "                   [--think-soft-budget N (0)] [--think-hard-budget N (0)] (sampling defaults: the model file's) [--log-prompts] [--quiet] [-v | -vv | --dev-trace]\n"
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
                  "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap N (0: automatic)] [--preserve-thinking on|off]\n"
                  "                   [--slots auto|N (requests served side by side, as many as fit up to 8; aliases --parallel -np --sessions)] [--vram-reserve-mib 256]%s\n",
@@ -3129,13 +3132,29 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
             o.cfg.api_keys.emplace_back(v);
         } else if (is("--log-prompts")) o.cfg.log_prompts = true;
         else if (is("-v") || is("--verbose")) o.cfg.verbose = std::max(o.cfg.verbose, 1);
-        else if (is("-vv")) o.cfg.verbose = 2;
-        else if (is("-vvv") || is("--vvv")) { o.cfg.verbose = 2; vlog::note_pace(); }
+        else if (is("-vv")) o.cfg.verbose = std::max(o.cfg.verbose, 2);
+        else if (is("-vvv") || is("--vvv")) { o.cfg.verbose = std::max(o.cfg.verbose, 2); vlog::note_pace(); }
+        else if (is("--dev-trace")) {
+            o.cfg.verbose = 3;
+            ::setenv("LIMBO_Q4E_PF_LOG", "1", 0);
+            ::setenv("LIMBO_Q4E_TIME", "1", 0);
+            ::setenv("LIMBO_DF_PROF", "1", 0);
+            ::setenv("LIMBO_V", "1", 0);
+            ::setenv("LIMBO_SPEC_RING", "1", 0);
+        }
         else if (is("--quiet")) o.cfg.log = false;
         else {
             usage(spec);
             return 2;
         }
+    }
+    if (const char* dt = std::getenv("LIMBO_DEV_TRACE"); dt && std::atoi(dt) != 0) {
+        o.cfg.verbose = std::max(o.cfg.verbose, 3);
+        ::setenv("LIMBO_Q4E_PF_LOG", "1", 0);
+        ::setenv("LIMBO_Q4E_TIME", "1", 0);
+        ::setenv("LIMBO_DF_PROF", "1", 0);
+        ::setenv("LIMBO_V", "1", 0);
+        ::setenv("LIMBO_SPEC_RING", "1", 0);
     }
     if (spec.gpu && o.spec != "auto" && o.spec != "mtp" && o.spec != "ngram" && o.spec != "dflash" && o.spec != "dspark" &&
         o.spec != "off") {

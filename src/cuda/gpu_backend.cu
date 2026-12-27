@@ -100,8 +100,9 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
         if (err) *err = "cannot register the pipeline backends";
         return nullptr;
     }
-    // a two-page pool: the real one is sized once the budget is known; the q4e slab leaves the MTP block's room only if it loads
-    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots), plan.max_ctx, plan.kv_resident);
+    // a two-page pool: the real one is sized once the budget is known; for q4e the expert slab is deferred until
+    // after scratch, K/V pool, checkpoints, MTP, and DFlash2 are allocated so every byte above the single reserve holds experts
+    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots), plan.max_ctx, plan.kv_resident, q4e);
     if (!b->gpu_) return nullptr;
     b->n_ctx_ = n_ctx;
     {
@@ -135,7 +136,7 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         const uint64_t have = uint64_t(free_b) + g.kv_cache_bytes();  // the two-page pool goes before the real one is made
-        const uint64_t slack = 160ull << 20;  // the block's graphs, the capture workspaces and what the estimates miss (a run without it lost its second slot)
+        const uint64_t slack = q4e ? 0ull : (160ull << 20);  // non-q4e: capture/graph margin; q4e sizes its expert slab last against plan.reserve
         const uint64_t budget = have > plan.reserve + slack ? have - plan.reserve - slack : 0;
         const uint64_t snap = g.snapshot_bytes(), slot_b = g.slot_bytes();
         const int ck = std::max(0, plan.checkpoints);
@@ -303,6 +304,18 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
             if (const uint64_t est = df_b(std::max(1, slots)); est && b->df_bytes_ > est)
                 std::fprintf(stderr, "dflash: the drafter took %.0f MiB against the %.0f MiB estimated for it\n",
                              double(b->df_bytes_) / 1048576.0, double(est) / 1048576.0);
+        }
+        if (q4e) {
+            // Allocate all planned slots and total checkpoints BEFORE sizing the Q4E expert slab so
+            // open_q4e_cache measures exact remaining VRAM and fills right up to the single target reserve
+            // (never stacking LIMBO_Q4E_HEADROOM_MB on top of --vram-reserve-mib + slack, and never
+            // starving serve::Service's slot 2).
+            if (slots > 1) (void)g.set_slots(slots, plan.reserve);
+            if (plan.total_checkpoints > snaps) (void)g.set_snapshot_slots(plan.total_checkpoints, plan.reserve);
+            uint64_t target_free = plan.reserve;
+            if (const char* h = std::getenv("LIMBO_Q4E_HEADROOM_MB")) target_free = uint64_t(std::atoll(h)) << 20;
+            if (!g.open_q4e_cache(target_free, err)) return nullptr;
+            b->model_->drop_resident();
         }
         {  // what each format needed, for the -v start-up block
             auto mb = [&](uint64_t v) { return vlog::thou(static_cast<long long>(v >> 20)); };

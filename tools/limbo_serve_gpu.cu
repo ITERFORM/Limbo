@@ -93,6 +93,7 @@ int main(int argc, char** argv) {
         plan.kv_resident = o.kv_resident;
         plan.slots = o.cfg.slots;
         plan.checkpoints = std::min(o.cfg.checkpoints, 2);  // what serve::Service keeps per slot before it adds a second
+        plan.total_checkpoints = o.cfg.checkpoints;
         plan.reserve = static_cast<uint64_t>(std::max(0, o.cfg.vram_reserve_mib)) << 20;
         plan.ctx_floor = o.ctx_auto ? 49152 : 0;   // an agent's session reaches ~37K; below 48K a drafter is not worth the 400s
         plan.prefill_planes = o.prefill_planes;

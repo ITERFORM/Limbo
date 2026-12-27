@@ -67,7 +67,10 @@ public:
     // max_ctx: the context cap of the geometry check (0: LIMBO_MAX_CTX, else 262144).
     static std::unique_ptr<Gpu> open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err,
                                      KvFormat kv = KvFormat::F16, int pool_pages = 0, bool q4e_mtp = true, int slots = 1, int max_ctx = 0,
-                                     int kv_resident = 0);
+                                     int kv_resident = 0, bool defer_q4e_cache = false);
+    // Opens and warms the Q4E resident expert cache after all fixed allocations (scratch, K/V pool, checkpoints,
+    // MTP, DFlash2) are already in VRAM, filling right up to `reserve_bytes` with zero stacked headroom.
+    bool open_q4e_cache(uint64_t reserve_bytes, std::string* err);
     ~Gpu();
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;

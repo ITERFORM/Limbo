@@ -6,6 +6,60 @@ See also: [README.md](../README.md) · [arch_caps.hpp](../include/limbo/cuda/arc
 
 ---
 
+## Deep Into The Limbus — Developer Telemetry & Profiling
+
+Want **every** millisecond, DMA stream, kernel family, expert cache hit, and speculation ring dumped live? One flag turns on the entire stack:
+
+```bash
+limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 --dev-trace
+# equivalent: LIMBO_DEV_TRACE=1
+```
+
+`--dev-trace` / `LIMBO_DEV_TRACE=1` sets `verbose=3` and exports all five live GPU trace hooks (`LIMBO_Q4E_PF_LOG=1`, `LIMBO_Q4E_TIME=1`, `LIMBO_DF_PROF=1`, `LIMBO_V=1`, `LIMBO_SPEC_RING=1`) without overriding any knob you explicitly set.
+
+### Verbosity Tiers
+
+| Flag / Env | Level | What You See |
+|---|---|---|
+| *(none)* | `0` | Single-line boot summary + errors only. |
+| `-v` / `--verbose` | `1` | Full boot breakdown (VRAM table, K/V budget, slot/checkpoint fit, speculation calibration, scheduler niceness) + per-request summary. |
+| `-vv` | `2` | Everything in `-v` + every prefill piece (`tok/s`), every checkpoint save/eviction, data-mask count, and every speculation cycle (`ngram`/`dflash` `k`, `kept`, `block ms`, `window ms`, `conf`, `acc`). |
+| `--dev-trace` / `LIMBO_DEV_TRACE=1` | `3` | Everything in `-vv` + **all GPU kernel & DMA micro-profilers** below. |
+| `--log-prompts` | additive | Dumps raw rendered prompts and completions. |
+
+### Individual Kernel & Subsystem Profilers
+
+| Variable | Trigger | What It Dumps | Source |
+|---|---|---|---|
+| `LIMBO_DEV_TRACE=1` | `1` | Master switch: enables `--dev-trace` (`verbose=3`) + `Q4E_PF_LOG`, `Q4E_TIME`, `DF_PROF`, `V`, `SPEC_RING`. | `src/serve.cpp` |
+| `LIMBO_Q4E_PF_LOG=1` | any set value | Per-piece Q4E prefill CUDA-event breakdown: `stage` (PCIe copy stream) vs `compute` (`ple` + `host wait`, `hc-attn`, `mixer` + `full`, `hc-ffn`, `moe`), `moe` (`router+topk+build`, `quant`, `gate_up`, `quant h`, `down`, `shared`, `combine`), `hc` (`norms`, `down`, `silu+up`, `gate_mix`, `inject`), `gdn` (`qkv`, `conv+norm`, `alpha/beta`, `scan`, `gate`, `out`), `full attention` (`index`, `dense`, `sparse`), `PLE row cache` (`hits`/`reads`), and `q4e lend` (slots/layer, double vs single stage). | `src/cuda/gpu_q4e_pf.cu`, `src/cuda/gpu_q4e.cu` |
+| `LIMBO_Q4E_TIME=1` | any set value | Per-token Q4E decode breakdown: dense vs routed GPU time, CPU lane time, DMA/wait stalls, expert VRAM hit rate, promotion/prefetch counters. | `src/cuda/gpu_q4e.cu` |
+| `LIMBO_DF_PROF=1` | any set value | DFlash2 block drafter internal per-kernel CUDA timings. | `src/cuda/dflash.cu` |
+| `LIMBO_V=1` | any set value | Low-level CUDA backend diagnostics (L2 persisting cache carve-out, hardware capability picks). | `src/cuda/backends.cu` |
+| `LIMBO_SPEC_RING=1` | any set value | Speculative verification ring & acceptance telemetry. | `src/cuda/gpu_backend.cu` |
+| `LIMBO_REF_TIME=1` | any set value | CPU reference forward pass (`limbo::step::Ref`) per-stage timing breakdown. | `src/step.cpp` |
+| `LIMBO_TIMELINE_TOP=N` | int | Top-`N` slowest CUDA kernels in `bench_decode`. | `tools/bench_decode.cu` |
+| `LIMBO_HF_DRY=1` | `1` | Print exact Hugging Face resolution & file sizes without downloading. | `src/hf.cpp` |
+
+### Reading a `LIMBO_Q4E_PF_LOG=1` Trace
+
+```text
+q4e lend: 0 experts to RAM, 0 to the drive, 7 slots a layer (double stage)
+q4e prefill: 4096 tokens at 93081, wall 3515 ms: stage 1456 ms (copy stream), compute 3467 ms [ple 16 (host wait 0), hc-attn 260, mixer 1970 (full 1410), hc-ffn 195, moe 1009]
+q4e prefill moe: router+topk+build 47, quant 5, gate_up 532, quant h 43, down 264, shared 18, combine 55 ms
+q4e prefill hc: norms 131, down 168, silu+up 65, gate_mix 71, inject 7 ms
+q4e prefill gdn: qkv 137, conv+norm 57, alpha/beta 42, scan 111, gate 97, out 82 ms
+q4e prefill: PLE row cache 3365016 hits, 765560 reads
+q4e prefill: full attention: index 29 ms, dense 1 ms, sparse 1224 ms
+```
+
+- **`stage` vs `compute`:** `stage` runs asynchronously on the PCIe copy stream (`double stage`). As long as `stage < compute`, PCIe expert DMA is 100% hidden. If `stage > compute` (or `single stage`), you are PCIe-bound.
+- **`host wait` (PLE):** time the GPU waited on host threads reading the 21.76 GiB PLE table. High on piece 1 while warming OS page cache; `0 ms` once `prompt_ahead` + row cache catch up.
+- **`full attention: sparse`:** QSA indexer scoring (`qsa::select_rows`) + sparse attention (`qsa::attention_rows`). Grows linearly with context length (`nv_max = pos / 16`).
+- **`moe` (`gate_up` + `down`):** NVFP4 Tensor Core MoE GEMM on all 256 experts × 4,096 tokens.
+
+---
+
 ## CUDA Architecture, Memory & Kernel Dispatch
 
 | Variable | Default | Values | Effect | Source |

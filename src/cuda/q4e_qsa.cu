@@ -547,7 +547,9 @@ bool select_rows(const float* qn, const __half* pool, float* scores, size_t stri
     if (T < 1 || nv_max < 1 || heads < 1 || heads > 4 || n_top < 1) return false;
     const float w = 1.0f / std::sqrt(float(kDim));
     const unsigned gx = unsigned((nv_max + 7) / 8);
-    if (T >= 8)
+    if (T >= 16)
+        score_tb_k<16><<<dim3(gx, unsigned((T + 15) / 16)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads, T, w);
+    else if (T >= 8)
         score_tb_k<8><<<dim3(gx, unsigned((T + 7) / 8)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads, T, w);
     else if (T >= 4)
         score_tb_k<4><<<dim3(gx, unsigned((T + 3) / 4)), 256, 0, s>>>(qn, pool, scores, stride, pos0, kp, heads, T, w);

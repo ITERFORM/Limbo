@@ -84,6 +84,7 @@ struct GpuOptions {
     std::string want = "f16";
     int slots = 1;
     int checkpoints = 0;
+    int total_checkpoints = 0;  // total shared checkpoints serve::Service will request (0: same as slots * checkpoints)
     uint64_t reserve = 0;
     int ctx_floor = 0;
     int kv_resident = 0;    // --kv-resident N: Q8 positions kept in VRAM (0: all in VRAM; rest spilled to mapped pinned host RAM)
