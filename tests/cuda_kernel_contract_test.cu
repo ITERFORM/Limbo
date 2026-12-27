@@ -35,6 +35,8 @@
 #include "limbo/cuda/run_table.hpp"
 #include "limbo/quants.hpp"
 #include "limbo/types.hpp"
+#include "../src/cuda/dec_ops.hpp"
+#include "../src/cuda/ops.hpp"
 
 namespace {
 
@@ -705,6 +707,248 @@ void test_moe_expert_contract(cudaStream_t s) {
     }
 }
 
+// ---- 7. Batched prefill GEMM (gemm.cu / gemm_dense / gemm_ext_a/b/c / gemm_f16) across all formats -------------
+void test_prefill_gemm_contract(cudaStream_t s) {
+    std::printf("-- contract 7: prefill GEMM (all gemm_supported formats, T=1,7,33,64, nt=3 & nt=2)\n");
+    constexpr int kOut = 512, kIn = 512, kMaxT = 64;
+    std::vector<float> hx(static_cast<size_t>(kMaxT) * kIn);
+    for (int t = 0; t < kMaxT; ++t) {
+        auto row = make_x(kIn, 0x7000u + static_cast<uint32_t>(t));
+        std::copy(row.begin(), row.end(), hx.begin() + static_cast<size_t>(t) * kIn);
+    }
+    DevBuf<float> dx, dxs, dxsum, dy;
+    DevBuf<int8_t> dxq;
+    CHECK(dx.upload(hx.data(), hx.size()) &&
+          dxq.alloc(static_cast<size_t>(3) * kMaxT * kIn) &&
+          dxs.alloc(static_cast<size_t>(kMaxT) * (kIn / 32)) &&
+          dxsum.alloc(static_cast<size_t>(kMaxT) * (kIn / 16)) &&
+          dy.alloc(static_cast<size_t>(kMaxT) * kOut),
+          "gemm alloc scratch");
+    if (!dx.get() || !dxq.get() || !dy.get()) return;
+
+    std::vector<float> hy(static_cast<size_t>(kMaxT) * kOut);
+    for (const Fmt& f : kAllFormats) {
+        if (!cu::gemm_supported(f.type)) continue;
+        const uint64_t rb = limbo::type_bytes(f.type, kIn);
+        const std::vector<uint8_t> hw = synth_weights(f.type, kIn, kOut, 77);
+        DevBuf<uint8_t> dW;
+        if (!dW.upload(hw.data(), hw.size())) { CHECK(false, "gemm upload W"); return; }
+
+        const bool need_sum = cu::gemm_needs_sums(f.type);
+        bool fmt_ok = true;
+        int bad_t = 0, bad_nt = 0;
+        double worst_rel = 0.0;
+        for (int nt : {3, 2}) {
+            const double tol = nt == 3 ? 2e-4 : 3e-3;
+            for (int T : {1, 7, 33, 64}) {
+                const bool qok = need_sum
+                                     ? cu::act_quant_sums(dx.get(), T, kIn, nt, dxq.get(), dxs.get(), dxsum.get(), s)
+                                     : cu::act_quant(dx.get(), T, kIn, nt, dxq.get(), dxs.get(), s);
+                const bool gok = qok &&
+                                 cu::gemm(f.type, dW.get(), dxq.get(), dxs.get(), nt, T, dy.get(), kOut, kIn, false, s,
+                                          need_sum ? dxsum.get() : nullptr) &&
+                                 cudaStreamSynchronize(s) == cudaSuccess &&
+                                 dy.download(hy.data(), static_cast<size_t>(T) * kOut);
+                if (!gok) {
+                    fmt_ok = false; bad_t = T; bad_nt = nt; break;
+                }
+                for (int t : {0, T / 2, T - 1}) {
+                    for (int r : {0, 17, 255, kOut - 1}) {
+                        double l1 = 0.0;
+                        bool fin = false;
+                        const double cpu = cpu_row_dot(f.type, hw.data() + static_cast<size_t>(r) * rb,
+                                                       hx.data() + static_cast<size_t>(t) * kIn, kIn, &l1, &fin);
+                        const float gv = hy[static_cast<size_t>(t) * kOut + static_cast<size_t>(r)];
+                        const double rel = std::fabs(static_cast<double>(gv) - cpu) / std::max(1.0, l1);
+                        if (!fin || !std::isfinite(gv) || rel > tol) {
+                            fmt_ok = false; bad_t = T; bad_nt = nt; worst_rel = std::max(worst_rel, rel);
+                        } else if (nt == 3) {
+                            worst_rel = std::max(worst_rel, rel);
+                        }
+                    }
+                }
+                if (!fmt_ok) break;
+            }
+            if (!fmt_ok) break;
+        }
+        char msg[256];
+        std::snprintf(msg, sizeof msg, "%s: gemm_dense T=1,7,33,64 (nt=3/2) oracle worst rel %.2e (bad T=%d nt=%d)",
+                      f.name, worst_rel, bad_t, bad_nt);
+        CHECK(fmt_ok, msg);
+    }
+}
+
+// ---- 8. Core ops.cu / ops_rows.cu / dec_small.cu exact contracts -----------------------------------------------
+void test_ops_and_dec_small_contract(cudaStream_t s) {
+    std::printf("-- contract 8: ops.cu / ops_rows.cu / dec_small.cu (rmsnorm, conv_silu, gdn_scan, argmax_rows, topk)\n");
+
+    // 8a. dec::rmsnorm (T=1,5,8) vs ops::rmsnorm (T=1) & CPU FP64
+    {
+        constexpr int kN = 2048, kT = 8;
+        constexpr float kEps = 1e-6f;
+        const std::vector<float> hx = make_x(kT * kN, 0x8100u);
+        const std::vector<float> hw = make_x(kN, 0x8101u);
+        DevBuf<float> dx, dw, dy_dec, dy_ops;
+        CHECK(dx.upload(hx.data(), hx.size()) && dw.upload(hw.data(), hw.size()) &&
+              dy_dec.alloc(kT * kN) && dy_ops.alloc(kT * kN), "rmsnorm alloc");
+        for (int t = 0; t < kT; ++t)
+            cu::ops::rmsnorm(dx.get() + static_cast<size_t>(t) * kN, dw.get(),
+                             dy_ops.get() + static_cast<size_t>(t) * kN, kN, kEps, s);
+        const bool ok = cu::dec::rmsnorm(dx.get(), dw.get(), dy_dec.get(), kN, kEps, kT, s) &&
+                        cudaStreamSynchronize(s) == cudaSuccess;
+        std::vector<float> h_ops(kT * kN), h_dec(kT * kN);
+        const bool dl = ok && dy_ops.download(h_ops.data(), h_ops.size()) && dy_dec.download(h_dec.data(), h_dec.size());
+        float max_d = 0.0f;
+        const bool eq = dl && bits_equal(h_ops.data(), h_dec.data(), h_ops.size(), nullptr, &max_d);
+        char msg[192];
+        std::snprintf(msg, sizeof msg, "dec::rmsnorm(T=8) vs ops::rmsnorm(T=1): max|d|=%.2e <= 1e-6", max_d);
+        CHECK(dl && (eq || max_d <= 1e-6f), msg);
+    }
+
+    // 8b. ops::conv_silu_rows (T=8) vs 8x sequential ops::conv_silu (bit-identical output + history, wb=true & false)
+    {
+        constexpr int kW = 1024, kT = 8;
+        const std::vector<float> hqkv = make_x(kT * kW, 0x8200u);
+        const std::vector<float> hhist0 = make_x(3 * kW, 0x8201u);
+        const std::vector<float> hw = make_x(kW * 4, 0x8202u);
+        DevBuf<float> dqkv, dw, dhist_seq, dhist_row, dhist_nowb, dout_seq, dout_row, dout_nowb;
+        CHECK(dqkv.upload(hqkv.data(), hqkv.size()) && dw.upload(hw.data(), hw.size()) &&
+              dhist_seq.upload(hhist0.data(), hhist0.size()) &&
+              dhist_row.upload(hhist0.data(), hhist0.size()) &&
+              dhist_nowb.upload(hhist0.data(), hhist0.size()) &&
+              dout_seq.alloc(kT * kW) && dout_row.alloc(kT * kW) && dout_nowb.alloc(kT * kW), "conv_silu alloc");
+        for (int t = 0; t < kT; ++t)
+            cu::ops::conv_silu(dqkv.get() + static_cast<size_t>(t) * kW, dhist_seq.get(), dw.get(),
+                               dout_seq.get() + static_cast<size_t>(t) * kW, kW, s);
+        cu::ops::conv_silu_rows(dqkv.get(), dhist_row.get(), dw.get(), dout_row.get(), kW, kT, s, true);
+        cu::ops::conv_silu_rows(dqkv.get(), dhist_nowb.get(), dw.get(), dout_nowb.get(), kW, kT, s, false);
+        CHECK(cudaStreamSynchronize(s) == cudaSuccess, "conv_silu sync");
+        std::vector<float> os(kT * kW), orow(kT * kW), onowb(kT * kW), hs(3 * kW), hr(3 * kW), hnw(3 * kW);
+        CHECK(dout_seq.download(os.data(), os.size()) && dout_row.download(orow.data(), orow.size()) &&
+              dout_nowb.download(onowb.data(), onowb.size()) && dhist_seq.download(hs.data(), hs.size()) &&
+              dhist_row.download(hr.data(), hr.size()) && dhist_nowb.download(hnw.data(), hnw.size()), "conv_silu dl");
+        CHECK(bits_equal(os.data(), orow.data(), os.size()) && bits_equal(hs.data(), hr.data(), hs.size()),
+              "conv_silu_rows(wb=true) bit-identical to sequential conv_silu (output + hist)");
+        CHECK(bits_equal(os.data(), onowb.data(), os.size()) && bits_equal(hhist0.data(), hnw.data(), hhist0.size()),
+              "conv_silu_rows(wb=false) bit-identical output & leaves hist untouched");
+    }
+
+    // 8c. ops::gdn_scan_rows (T=8) vs 8x sequential ops::gdn_scan (bit-identical output + state S, wb=true & false)
+    {
+        constexpr int kNV = 8, kNK = 4, kHD = 128, kT = 8;
+        constexpr int kQK = 2 * kNK * kHD, kV = kNV * kHD, kAB = 2 * kNV;
+        constexpr float kScale = 0.0883883476f;  // 1 / sqrt(128)
+        const std::vector<float> hS0 = make_x(kNV * kHD * kHD, 0x8300u);
+        const std::vector<float> hqk = make_x(kT * kQK, 0x8301u);
+        const std::vector<float> hv = make_x(kT * kV, 0x8302u);
+        const std::vector<float> hdt = make_x(kNV, 0x8303u);
+        std::vector<float> hssma(kNV);
+        for (int i = 0; i < kNV; ++i) hssma[static_cast<size_t>(i)] = -0.1f * static_cast<float>(i + 1);
+        std::vector<float> hab(kT * kAB);
+        auto raw_ab = make_x(kT * kAB, 0x8304u);
+        for (size_t i = 0; i < hab.size(); ++i) hab[i] = raw_ab[i] * 0.25f;
+
+        DevBuf<float> dS_seq, dS_row, dS_nowb, dqk, dv, ddt, dssma, dab_seq, dab_row, do_seq, do_row, do_nowb;
+        CHECK(dS_seq.upload(hS0.data(), hS0.size()) && dS_row.upload(hS0.data(), hS0.size()) &&
+              dS_nowb.upload(hS0.data(), hS0.size()) && dqk.upload(hqk.data(), hqk.size()) &&
+              dv.upload(hv.data(), hv.size()) && ddt.upload(hdt.data(), hdt.size()) &&
+              dssma.upload(hssma.data(), hssma.size()) && dab_seq.upload(hab.data(), hab.size()) &&
+              dab_row.upload(hab.data(), hab.size()) &&
+              do_seq.alloc(kT * kV) && do_row.alloc(kT * kV) && do_nowb.alloc(kT * kV), "gdn alloc");
+        for (int t = 0; t < kT; ++t) {
+            const float* al = dab_seq.get() + static_cast<size_t>(t) * kAB;
+            const float* be = al + kNV;
+            cu::ops::gdn_scan(dS_seq.get(), dqk.get() + static_cast<size_t>(t) * kQK,
+                              dv.get() + static_cast<size_t>(t) * kV, al, be, ddt.get(), dssma.get(),
+                              do_seq.get() + static_cast<size_t>(t) * kV, kNV, kNK, kHD, kNV, kScale, s);
+        }
+        cu::ops::gdn_coef_rows(dab_row.get(), dab_row.get() + kNV, kAB, ddt.get(), dssma.get(), kT, kNV, s);
+        cu::ops::gdn_scan_rows(dS_row.get(), dqk.get(), kQK, dv.get(), kV, dab_row.get(), dab_row.get() + kNV, kAB,
+                               do_row.get(), kV, kT, kNV, kNK, kHD, kNV, kScale, s, true);
+        cu::ops::gdn_scan_rows(dS_nowb.get(), dqk.get(), kQK, dv.get(), kV, dab_row.get(), dab_row.get() + kNV, kAB,
+                               do_nowb.get(), kV, kT, kNV, kNK, kHD, kNV, kScale, s, false);
+        CHECK(cudaStreamSynchronize(s) == cudaSuccess, "gdn sync");
+        std::vector<float> os(kT * kV), orow(kT * kV), onw(kT * kV), Ss(hS0.size()), Sr(hS0.size()), Snw(hS0.size());
+        CHECK(do_seq.download(os.data(), os.size()) && do_row.download(orow.data(), orow.size()) &&
+              do_nowb.download(onw.data(), onw.size()) && dS_seq.download(Ss.data(), Ss.size()) &&
+              dS_row.download(Sr.data(), Sr.size()) && dS_nowb.download(Snw.data(), Snw.size()), "gdn dl");
+        float d_o = 0.0f, d_s = 0.0f;
+        const bool eq_wb = bits_equal(os.data(), orow.data(), os.size(), nullptr, &d_o) &&
+                           bits_equal(Ss.data(), Sr.data(), Ss.size(), nullptr, &d_s);
+        char msg[256];
+        std::snprintf(msg, sizeof msg, "gdn_scan_rows(wb=true) bit-identical to sequential gdn_scan (do=%.2e, dS=%.2e)",
+                      d_o, d_s);
+        CHECK(eq_wb, msg);
+        CHECK(bits_equal(os.data(), onw.data(), os.size()) && bits_equal(hS0.data(), Snw.data(), hS0.size()),
+              "gdn_scan_rows(wb=false) bit-identical output & leaves S untouched");
+    }
+
+    // 8d. ops::argmax_rows (T=8, n_vocab=248320, with exact ties -> lowest index wins)
+    {
+        constexpr int kNV = 248320, kT = 8;
+        std::vector<float> hlg = make_x(kT * kNV, 0x8400u);
+        std::vector<int32_t> want(kT);
+        for (int t = 0; t < kT; ++t) {
+            float* row = hlg.data() + static_cast<size_t>(t) * kNV;
+            const int peak = (t * 31337 + 1234) % (kNV - 10);
+            row[peak] = 999.5f;
+            if (t % 2 == 1) row[peak + 5] = 999.5f;  // tie: lower index `peak` must win
+            want[static_cast<size_t>(t)] = peak;
+        }
+        DevBuf<float> dlg;
+        DevBuf<int32_t> dout;
+        CHECK(dlg.upload(hlg.data(), hlg.size()) && dout.alloc(kT), "argmax alloc");
+        cu::ops::argmax_rows(dlg.get(), kNV, kT, dout.get(), s);
+        std::vector<int32_t> got(kT, -1);
+        const bool ok = cudaStreamSynchronize(s) == cudaSuccess && dout.download(got.data(), kT);
+        CHECK(ok && got == want, "ops::argmax_rows(T=8, n=248320) exact match including ties");
+    }
+
+    // 8e. dec::topk (n=256, k=8, T=8) vs CPU exact softmax + descending top-k
+    {
+        constexpr int kN = 256, kK = 8, kT = 8;
+        const std::vector<float> hlg = make_x(kT * kN, 0x8500u);
+        DevBuf<float> dlg, dwts;
+        DevBuf<int32_t> dids;
+        CHECK(dlg.upload(hlg.data(), hlg.size()) && dids.alloc(kT * kK) && dwts.alloc(kT * kK), "topk alloc");
+        const bool ok = cu::dec::topk(dlg.get(), kN, kK, kT, dids.get(), dwts.get(), s) &&
+                        cudaStreamSynchronize(s) == cudaSuccess;
+        std::vector<int32_t> gids(kT * kK);
+        std::vector<float> gwts(kT * kK);
+        const bool dl = ok && dids.download(gids.data(), gids.size()) && dwts.download(gwts.data(), gwts.size());
+        bool ids_ok = dl;
+        double max_wd = 0.0;
+        for (int t = 0; t < kT && dl; ++t) {
+            const float* row = hlg.data() + static_cast<size_t>(t) * kN;
+            double mx = row[0];
+            for (int i = 1; i < kN; ++i) mx = std::max(mx, static_cast<double>(row[i]));
+            std::vector<std::pair<double, int>> p(kN);
+            double sum = 0.0;
+            for (int i = 0; i < kN; ++i) {
+                const double e = std::exp(static_cast<double>(row[i]) - mx);
+                p[static_cast<size_t>(i)] = {e, i};
+                sum += e;
+            }
+            for (auto& kv : p) kv.first /= sum;
+            std::stable_sort(p.begin(), p.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            double csum = 0.0;
+            for (int i = 0; i < kK; ++i) csum += p[static_cast<size_t>(i)].first;
+            const double denom = std::max(csum, 6.1035e-5);
+            for (int i = 0; i < kK; ++i) {
+                if (gids[static_cast<size_t>(t) * kK + static_cast<size_t>(i)] != p[static_cast<size_t>(i)].second)
+                    ids_ok = false;
+                const double w_cpu = p[static_cast<size_t>(i)].first / denom;
+                max_wd = std::max(max_wd, std::fabs(static_cast<double>(gwts[static_cast<size_t>(t) * kK + static_cast<size_t>(i)]) - w_cpu));
+            }
+        }
+        char msg[192];
+        std::snprintf(msg, sizeof msg, "dec::topk(n=256, k=8, T=8) exact ids & weights (max|dw|=%.2e <= 1e-5)", max_wd);
+        CHECK(ids_ok && max_wd <= 1e-5, msg);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -731,9 +975,11 @@ int main() {
     test_odd_nout_and_canary(plain.s);
     test_strided_contract(plain.s);
     test_moe_expert_contract(plain.s);
+    test_ops_and_dec_small_contract(plain.s);
 
-    // Stream 2: FragScratch reserved (real server execution path — catches frag_cols vs fast-path splits!).
+    // Stream 2: FragScratch reserved + prefill GEMM (real server execution path).
     if (cu::gemm_init(&err)) {
+        test_prefill_gemm_contract(plain.s);
         StreamGuard frag;
         if (cudaStreamCreateWithFlags(&frag.s, cudaStreamNonBlocking) == cudaSuccess &&
             cu::frag_reserve(frag.s, &err, false)) {

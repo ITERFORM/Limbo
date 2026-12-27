@@ -205,10 +205,32 @@ TOOL_BINS += $(filter-out $(BIN)/tools/limbo_serve_gpu $(BIN)/tools/limbo_kld,$(
 .PHONY: cuda cuda-contract
 cuda: $(CUDA_LIB) $(CUDA_TEST_BINS) $(CUDA_TOOL_BINS)
 
-# Fast (<10 s), zero-model-file CUDA kernel contract gate: run before opening or merging any kernel PR.
-cuda-contract: $(BIN)/tests/cuda_kernel_contract_test $(BIN)/tests/cuda_gemv_synth_test
-	$(BIN)/tests/cuda_kernel_contract_test
-	$(BIN)/tests/cuda_gemv_synth_test
+# Mandatory all-CUDA-kernels correctness & parity gate (zero model files required; ~20 s on GPU).
+CUDA_CONTRACT_BINS := \
+	$(BIN)/tests/cuda_kernel_contract_test \
+	$(BIN)/tests/cuda_gemv_synth_test \
+	$(BIN)/tests/cuda_iq_expert_correctness_test \
+	$(BIN)/tests/cuda_mxfp4_test \
+	$(BIN)/tests/cuda_tq_parity_test \
+	$(BIN)/tests/cuda_mma_test \
+	$(BIN)/tests/cuda_attn_test \
+	$(BIN)/tests/cuda_decode_attn_test \
+	$(BIN)/tests/cuda_limbus_test \
+	$(BIN)/tests/cuda_qsa_correctness_test \
+	$(BIN)/tests/cuda_host_kv_correctness_test \
+	$(BIN)/tests/cuda_swa_ring_test \
+	$(BIN)/tests/cuda_elastic_kv_test \
+	$(BIN)/tests/cuda_paged_test \
+	$(BIN)/tests/cuda_q4e_pf_correctness_test \
+	$(BIN)/tests/cuda_batch_opt_test \
+	$(BIN)/tests/cuda_dflash_test \
+	$(BIN)/tests/cuda_ink_attn_test \
+	$(BIN)/tests/cuda_ink_elem_test \
+	$(BIN)/tests/cuda_ink_flow_test \
+	$(BIN)/tests/cuda_ink_moe_test
+
+cuda-contract: $(CUDA_CONTRACT_BINS)
+	BUILD=$(BUILD) bash scripts/cuda_contract_gate.sh
 
 # The flags are part of what an object is: change the architecture (or the compiler) and the objects are rebuilt, not
 # silently kept for the old one. The stamp is rewritten only when the line differs, so its date means "last changed".
