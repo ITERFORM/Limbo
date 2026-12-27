@@ -731,6 +731,8 @@ void OutputParser::feed(std::string_view text, std::vector<Event>* out) {
     impl_->pump(false, out);
 }
 
+bool OutputParser::in_think() const { return impl_->st == Impl::St::Think; }
+
 void OutputParser::finish(std::vector<Event>* out) {
     Impl& m = *impl_;
     m.pump(true, out);

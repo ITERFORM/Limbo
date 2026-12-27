@@ -3294,5 +3294,145 @@ int main() {
         CHECK(limbo::vision::prefill_piece_len(plain, 0, 8, 7) == 8, "piece len: all plain-text -> unchanged");
     }
 
+    // ---- DRY sequence penalty, control/stop token exemption, and think-orbit guard ----------------------------------
+    {
+        constexpr int kV = 64;
+        constexpr int32_t kEos = 60, kThinkStart = 61, kThinkEnd = 62, kNl = 63;
+        std::vector<uint8_t> flags(kV, serve::Sampler::kFlagNone);
+        flags[kEos] = serve::Sampler::kFlagExempt;
+        flags[kThinkStart] = serve::Sampler::kFlagExempt;
+        flags[kThinkEnd] = serve::Sampler::kFlagExempt;
+        flags[kNl] = serve::Sampler::kFlagBoundary;
+
+        auto make_guards = [&](bool in_think) {
+            serve::Sampler::Guards g;
+            g.token_flags = flags.data();
+            g.token_flags_n = kV;
+            g.think_start_id = kThinkStart;
+            g.think_end_id = kThinkEnd;
+            g.in_think = in_think;
+            return g;
+        };
+
+        // 1) EOG / </think> exemption under presence_penalty: seen exempt tokens are never penalized.
+        {
+            serve::SamplerParams sp;
+            sp.temperature = 0.0;
+            sp.presence_penalty = 2.0;
+            serve::Sampler s(sp, 42);
+            s.configure_guards(make_guards(false));
+            std::vector<float> lg(kV, 0.f);
+            lg[kThinkEnd] = 5.0f;
+            lg[5] = 4.0f;
+            CHECK(s.sample(lg.data(), kV) == kThinkEnd, "exempt: first sample picks </think>");
+            // If </think> were penalized by -2.0, token 5 (4.0) would beat </think> (3.0).
+            CHECK(s.sample(lg.data(), kV) == kThinkEnd, "exempt: </think> is never penalized by presence_penalty");
+            lg[kThinkEnd] = 0.f;
+            lg[5] = 5.0f;
+            lg[6] = 4.0f;
+            CHECK(s.sample(lg.data(), kV) == 5, "exempt: normal token 5 wins first time");
+            CHECK(s.sample(lg.data(), kV) == 6, "exempt: normal token 5 IS penalized by presence_penalty on repeat");
+        }
+
+        // 2) DRY: 1-token overlap is untouched (0 penalty); 2+ token suffix match penalizes the repeating continuation.
+        {
+            serve::SamplerParams sp;
+            sp.temperature = 0.0;
+            sp.dry_multiplier = 2.0;
+            sp.dry_base = 2.0;
+            sp.dry_allowed_length = 2;
+            sp.dry_penalty_last_n = 256;
+            serve::Sampler s(sp, 7);
+            s.configure_guards(make_guards(false));
+            auto feed_tok = [&](int32_t tok) {
+                std::vector<float> lg(kV, -10.f);
+                lg[size_t(tok)] = 10.f;
+                return s.sample(lg.data(), kV);
+            };
+            // Seed history: [10, 11, 12, 13, 20, 10]
+            for (int32_t tok : {10, 11, 12, 13, 20, 10}) feed_tok(tok);
+            // Suffix [10] has length 1 < allowed_length(2): candidate 11 gets ZERO penalty!
+            {
+                std::vector<float> lg(kV, 0.f);
+                lg[11] = 1.0f;
+                lg[19] = 0.9f;
+                CHECK(s.sample(lg.data(), kV) == 11 && s.dry_hits() == 0,
+                      "DRY: 1-token overlap below allowed_length gets zero penalty");
+            }
+            // Now history ends with [..., 10, 11] — matches [10, 11] (len=2 >= allowed_length=2),
+            // so candidate 12 gets penalized by -2.0 * 2^(2-2) = -2.0; candidate 19 (0.9) beats 12 (1.0 - 2.0 = -1.0).
+            {
+                std::vector<float> lg(kV, 0.f);
+                lg[12] = 1.0f;
+                lg[19] = 0.9f;
+                bool kept = true;
+                const int32_t out = s.sample_draft(lg.data(), kV, 12, &kept);
+                CHECK(out == 19 && !kept && s.dry_hits() == 1,
+                      "DRY: 2-token suffix match suppresses repeating continuation in sample_draft too");
+            }
+        }
+
+        // 3) Think-orbit guard: dormant mid-line, fires at newline boundary when DRY orbit pressure builds,
+        //    and immediately deactivates once </think> is emitted.
+        {
+            serve::SamplerParams sp;
+            sp.temperature = 0.0;
+            sp.dry_multiplier = 0.5;
+            sp.dry_base = 1.75;
+            sp.dry_allowed_length = 2;
+            sp.think_orbit_guard = true;
+            serve::Sampler s(sp, 9);
+            s.configure_guards(make_guards(true));
+            auto force_tok = [&](int32_t tok) {
+                std::vector<float> lg(kV, -10.f);
+                lg[size_t(tok)] = 100.f;
+                (void)s.sample(lg.data(), kV);
+            };
+            // Repeat a 5-token phrase 6 times so orbit_score_ climbs >= 4.0.
+            for (int r = 0; r < 6; ++r)
+                for (int32_t tok : {1, 2, 3, 4, 5}) force_tok(tok);
+            // Mid-line (last token was 5, not kNl): </think> gets NO nudge yet.
+            {
+                std::vector<float> lg(kV, 0.f);
+                lg[kThinkEnd] = 1.0f;
+                lg[30] = 2.0f;
+                CHECK(s.sample(lg.data(), kV) == 30 && s.orbit_nudges() == 0,
+                      "orbit guard: does not nudge </think> mid-sentence");
+            }
+            // Emit newline boundary token kNl -> next step is at a paragraph boundary -> </think> gets nudged and wins!
+            force_tok(kNl);
+            {
+                std::vector<float> lg(kV, 0.f);
+                lg[kThinkEnd] = 1.0f;
+                lg[31] = 2.0f;
+                CHECK(s.sample(lg.data(), kV) == kThinkEnd && s.orbit_nudges() == 1 && !s.in_think(),
+                      "orbit guard: nudges </think> at newline boundary and exits think state");
+            }
+            // After </think>, another newline boundary must NOT nudge </think> again.
+            force_tok(kNl);
+            {
+                std::vector<float> lg(kV, 0.f);
+                lg[kThinkEnd] = 1.0f;
+                lg[32] = 2.0f;
+                CHECK(s.sample(lg.data(), kV) == 32 && s.orbit_nudges() == 1,
+                      "orbit guard: stays inactive after </think>");
+            }
+        }
+
+        // 4) Hard think budget forces </think> cleanly even mid-line.
+        {
+            serve::SamplerParams sp;
+            sp.temperature = 0.0;
+            sp.think_hard_budget = 4;
+            serve::Sampler s(sp, 11);
+            s.configure_guards(make_guards(true));
+            std::vector<float> lg(kV, 0.f);
+            lg[7] = 10.f;
+            lg[kThinkEnd] = 0.f;
+            for (int i = 0; i < 4; ++i) CHECK(s.sample(lg.data(), kV) == 7, "hard budget: normal token before cap");
+            CHECK(s.sample(lg.data(), kV) == kThinkEnd && !s.in_think(), "hard budget: forces </think> at cap");
+        }
+    }
+
     return limbo::test::finish("serve");
 }

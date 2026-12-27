@@ -384,21 +384,150 @@ uint64_t Sampler::next() {
 
 double Sampler::uniform() { return double(next() >> 11) * (1.0 / 9007199254740992.0); }
 
+void Sampler::configure_guards(const Guards& g) {
+    guards_ = g;
+    in_think_ = g.in_think;
+    force_end_think_ = false;
+    at_boundary_ = false;
+    think_tokens_ = 0;
+    orbit_score_ = 0.0;
+    low_novelty_streak_ = 0;
+    orbit_nudges_ = 0;
+    dry_hits_ = 0;
+}
+
+bool Sampler::is_exempt(int32_t id) const {
+    if (id < 0) return false;
+    if (id == guards_.think_end_id || id == guards_.think_start_id) return true;
+    if (guards_.token_flags && id < guards_.token_flags_n) return (guards_.token_flags[id] & kFlagExempt) != 0;
+    return false;
+}
+
+bool Sampler::is_boundary(int32_t id) const {
+    if (id < 0) return false;
+    if (guards_.token_flags && id < guards_.token_flags_n) return (guards_.token_flags[id] & kFlagBoundary) != 0;
+    return false;
+}
+
+float Sampler::compute_think_nudge() const {
+    if (!in_think_ || guards_.think_end_id < 0) return 0.0f;
+    if (force_end_think_ || (p_.think_hard_budget > 0 && think_tokens_ >= p_.think_hard_budget)) return 100.0f;
+    if (!at_boundary_) return 0.0f;
+    float nudge = 0.0f;
+    if (p_.think_soft_budget > 0 && think_tokens_ >= p_.think_soft_budget) {
+        const int over = think_tokens_ - p_.think_soft_budget;
+        nudge = std::max(nudge, std::min(14.0f, 1.5f + float(over) * 0.015f));
+    }
+    if (p_.think_orbit_guard) {
+        if (low_novelty_streak_ >= 3)
+            nudge = std::max(nudge, std::min(14.0f, 2.0f + float(low_novelty_streak_ - 3) * 2.0f));
+        if (orbit_score_ >= 4.0)
+            nudge = std::max(nudge, std::min(14.0f, float(orbit_score_ - 3.0) * 1.5f));
+    }
+    return nudge;
+}
+
 const float* Sampler::apply_penalties(const float* lg, int n) {
-    if (p_.presence_penalty == 0.0 || seen_ids_.empty() || n <= 0) return lg;
+    if (n <= 0) return lg;
+    // 1) DRY (Don't Repeat Yourself) suffix-match scan over recent generated tokens.
+    dry_matches_.clear();
+    const int min_len = std::max(1, p_.dry_allowed_length);
+    if (p_.dry_multiplier > 0.0 && int(history_.size()) > min_len) {
+        const int m = int(history_.size());
+        const int start = p_.dry_penalty_last_n > 0 ? std::max(0, m - p_.dry_penalty_last_n) : 0;
+        const int32_t tail = history_[size_t(m - 1)];
+        bool strong_hit = false;
+        for (int i = m - 2; i >= start; --i) {
+            if (history_[size_t(i)] != tail) continue;
+            int len = 1;
+            while (len < 64 && i - len >= 0 && history_[size_t(i - len)] == history_[size_t(m - 1 - len)]) ++len;
+            if (len < min_len) continue;
+            const int32_t cand = history_[size_t(i + 1)];
+            if (cand < 0 || cand >= n || is_exempt(cand)) continue;
+            if (len >= min_len + 2) strong_hit = true;
+            bool found = false;
+            for (auto& kv : dry_matches_) {
+                if (kv.first == cand) {
+                    if (len > kv.second) kv.second = len;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) dry_matches_.emplace_back(cand, len);
+        }
+        if (!dry_matches_.empty()) ++dry_hits_;
+        if (strong_hit && in_think_ && p_.think_orbit_guard) orbit_score_ = std::min(20.0, orbit_score_ + 1.0);
+    }
+
+    const bool do_pres = p_.presence_penalty != 0.0 && !seen_ids_.empty();
+    const bool do_dry = !dry_matches_.empty();
+    const float think_nudge = compute_think_nudge();
+    const bool do_think = think_nudge > 0.0f && guards_.think_end_id >= 0 && guards_.think_end_id < n;
+    if (!do_pres && !do_dry && !do_think) return lg;
+
     penalized_.assign(lg, lg + n);
-    const float pen = float(p_.presence_penalty);
-    for (int32_t id : seen_ids_)
-        if (id >= 0 && id < n) penalized_[size_t(id)] -= pen;
+    if (do_pres) {
+        const float pen = float(p_.presence_penalty);
+        for (int32_t id : seen_ids_)
+            if (id >= 0 && id < n && !is_exempt(id)) penalized_[size_t(id)] -= pen;
+    }
+    if (do_dry) {
+        const double base = std::max(1.0, p_.dry_base);
+        for (const auto& kv : dry_matches_) {
+            const double pen = std::min(50.0, p_.dry_multiplier * std::pow(base, double(kv.second - min_len)));
+            penalized_[size_t(kv.first)] -= float(pen);
+        }
+    }
+    if (do_think) {
+        penalized_[size_t(guards_.think_end_id)] += think_nudge;
+        ++orbit_nudges_;
+    }
     return penalized_.data();
 }
 
 void Sampler::observe(int32_t tok, int n) {
-    if (p_.presence_penalty == 0.0 || tok < 0 || tok >= n) return;
-    if (seen_.size() < size_t(n)) seen_.assign(size_t(n), 0);
-    if (!seen_[size_t(tok)]) {
-        seen_[size_t(tok)] = 1;
-        seen_ids_.push_back(tok);
+    if (p_.presence_penalty != 0.0 && tok >= 0 && tok < n && !is_exempt(tok)) {
+        if (seen_.size() < size_t(n)) seen_.assign(size_t(n), 0);
+        if (!seen_[size_t(tok)]) {
+            seen_[size_t(tok)] = 1;
+            seen_ids_.push_back(tok);
+        }
+    }
+    const bool track = p_.dry_multiplier > 0.0 || p_.think_orbit_guard || p_.think_soft_budget > 0 || p_.think_hard_budget > 0;
+    if (!track || tok < 0) return;
+    history_.push_back(tok);
+    at_boundary_ = is_boundary(tok);
+    if (guards_.think_start_id >= 0 && tok == guards_.think_start_id) {
+        in_think_ = true;
+        return;
+    }
+    if (guards_.think_end_id >= 0 && tok == guards_.think_end_id) {
+        in_think_ = false;
+        force_end_think_ = false;
+        orbit_score_ = 0.0;
+        low_novelty_streak_ = 0;
+        return;
+    }
+    if (!in_think_) return;
+    ++think_tokens_;
+    orbit_score_ *= 0.992;
+    // Novelty-collapse check: every 64 think tokens after 512 think tokens, measure what fraction of
+    // the last 256 tokens are novel relative to the preceding 1024 tokens. Healthy reasoning stays
+    // ~0.25-0.65; stylistic reasoning orbits ("Wait, let me check... Actually...") collapse < 0.14.
+    if (p_.think_orbit_guard && think_tokens_ >= 512 && (think_tokens_ % 64) == 0 && history_.size() >= 512) {
+        const size_t m = history_.size();
+        const size_t win = 256;
+        const size_t ref_end = m - win;
+        const size_t ref_beg = ref_end > 1024 ? ref_end - 1024 : 0;
+        std::vector<int32_t> ref(history_.begin() + long(ref_beg), history_.begin() + long(ref_end));
+        std::sort(ref.begin(), ref.end());
+        ref.erase(std::unique(ref.begin(), ref.end()), ref.end());
+        int novel = 0;
+        for (size_t i = ref_end; i < m; ++i)
+            if (!std::binary_search(ref.begin(), ref.end(), history_[i])) ++novel;
+        const double ratio = double(novel) / double(win);
+        if (ratio < 0.14) ++low_novelty_streak_;
+        else if (low_novelty_streak_ > 0) --low_novelty_streak_;
     }
 }
 
@@ -653,6 +782,29 @@ Service::Service(Backend& backend, const tok::Tokenizer& tok, const chat::Render
     add(v.eos);
     add(v.id("<|im_end|>"));
     add(v.id("<|endoftext|>"));
+
+    think_start_id_ = v.id("<think>");
+    think_end_id_ = v.id("</think>");
+    // Precompute per-vocab Sampler flags once (exempt control/EOG/think tokens; newline-ending boundary tokens).
+    const size_t nv_tok = v.tokens.size();
+    token_flags_.assign(nv_tok, Sampler::kFlagNone);
+    for (int32_t id : eog_)
+        if (id >= 0 && size_t(id) < nv_tok) token_flags_[size_t(id)] |= Sampler::kFlagExempt;
+    if (think_start_id_ >= 0 && size_t(think_start_id_) < nv_tok) token_flags_[size_t(think_start_id_)] |= Sampler::kFlagExempt;
+    if (think_end_id_ >= 0 && size_t(think_end_id_) < nv_tok) token_flags_[size_t(think_end_id_)] |= Sampler::kFlagExempt;
+    for (size_t i = 0; i < nv_tok; ++i) {
+        if (i < v.types.size() && v.types[i] == tok::kControl) {
+            token_flags_[i] |= Sampler::kFlagExempt;
+            continue;
+        }
+        const std::string_view s = v.tokens[i];
+        if (s.empty()) continue;
+        const bool nl_raw = s.back() == '\n';
+        const bool nl_gpt2 = v.byte_level && s.size() >= 2 &&
+                             static_cast<unsigned char>(s[s.size() - 2]) == 0xC4 &&
+                             static_cast<unsigned char>(s[s.size() - 1]) == 0x8A;
+        if (nl_raw || nl_gpt2) token_flags_[i] |= Sampler::kFlagBoundary;
+    }
 
     // The tape: checkpoints need a backend that can snapshot, and a model that marks its messages.
     boundary_tok_ = v.id("<|im_start|>");
@@ -1327,6 +1479,34 @@ bool Service::parse_request(const Value& body, ChatRequest* out, std::string* er
     if (const Value* v = body.find("presence_penalty"); v && !v->is_null()) {
         if (!as_number(v, &d) || !(d >= -2 && d <= 2)) return bad("'presence_penalty' must be a number in [-2, 2]");
         out->sampling.presence_penalty = d;
+    }
+    if (const Value* v = body.find("dry_multiplier"); v && !v->is_null()) {
+        if (!as_number(v, &d) || !(d >= 0 && d <= 10)) return bad("'dry_multiplier' must be a number in [0, 10]");
+        out->sampling.dry_multiplier = d;
+    }
+    if (const Value* v = body.find("dry_base"); v && !v->is_null()) {
+        if (!as_number(v, &d) || !(d >= 1.0 && d <= 4.0)) return bad("'dry_base' must be a number in [1, 4]");
+        out->sampling.dry_base = d;
+    }
+    if (const Value* v = body.find("dry_allowed_length"); v && !v->is_null()) {
+        if (!as_number(v, &d) || !(d >= 1 && d <= 64) || d != std::floor(d)) return bad("'dry_allowed_length' must be an integer in [1, 64]");
+        out->sampling.dry_allowed_length = int(d);
+    }
+    if (const Value* v = body.find("dry_penalty_last_n"); v && !v->is_null()) {
+        if (!as_number(v, &d) || !(d >= 0 && d <= 1e7) || d != std::floor(d)) return bad("'dry_penalty_last_n' must be a non-negative integer");
+        out->sampling.dry_penalty_last_n = int(d);
+    }
+    if (const Value* v = body.find("think_orbit_guard"); v && !v->is_null()) {
+        if (!v->is_bool()) return bad("'think_orbit_guard' must be a boolean");
+        out->sampling.think_orbit_guard = v->b();
+    }
+    if (const Value* v = body.find("think_soft_budget"); v && !v->is_null()) {
+        if (!as_number(v, &d) || !(d >= 0 && d <= 1e7) || d != std::floor(d)) return bad("'think_soft_budget' must be a non-negative integer");
+        out->sampling.think_soft_budget = int(d);
+    }
+    if (const Value* v = body.find("think_hard_budget"); v && !v->is_null()) {
+        if (!as_number(v, &d) || !(d >= 0 && d <= 1e7) || d != std::floor(d)) return bad("'think_hard_budget' must be a non-negative integer");
+        out->sampling.think_hard_budget = int(d);
     }
     if (const Value* v = body.find("seed"); v && !v->is_null()) {
         if (!v->is_int()) return bad("'seed' must be an integer");
@@ -2322,7 +2502,16 @@ Task Service::run(Job& j) {
     try {
         const double t0 = now_s();
         Sampler sampler(cr.sampling, uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^ counter_);
-        const bool greedy = cr.sampling.temperature <= 0 && cr.sampling.presence_penalty == 0.0;
+        Sampler::Guards guards;
+        guards.token_flags = token_flags_.empty() ? nullptr : token_flags_.data();
+        guards.token_flags_n = int(token_flags_.size());
+        guards.think_start_id = think_start_id_;
+        guards.think_end_id = think_end_id_;
+        guards.in_think = pr.opens_think;
+        sampler.configure_guards(guards);
+        const bool greedy = cr.sampling.temperature <= 0 && cr.sampling.presence_penalty == 0.0 &&
+                            cr.sampling.dry_multiplier <= 0.0 && !cr.sampling.think_orbit_guard &&
+                            cr.sampling.think_soft_budget <= 0 && cr.sampling.think_hard_budget <= 0;
         const int nv = be_.n_vocab();
         // The selected token's log-probability plus the row's top few, in place: O(n_vocab) per generated token, nothing
         // against the step's own cost. log-sum-exp with the max cancelled first; the top few by nth_element.
@@ -2562,6 +2751,10 @@ Task Service::run(Job& j) {
                 known.pop_front();
                 continue;
             }
+            // Answer reserve: if the request has a finite budget (>= 512) and we're still inside <think>
+            // with <= 128 tokens remaining, force </think> so the user gets an actual answer.
+            if (cr.sampling.think_orbit_guard && sampler.in_think() && max_new >= 512 && max_new - n_gen <= 128)
+                sampler.set_force_end_think(true);
             const int32_t fed = t;
             const int pos = int(tape.size());
             if (!grow(j, pos + 1)) {  // the pool is full of running requests
@@ -2596,6 +2789,9 @@ Task Service::run(Job& j) {
             }
         }
         t_decode = now_s() - t1;
+        if (vl_ >= 1 && (sampler.orbit_nudges() > 0 || sampler.dry_hits() > 0))
+            vline("guard", vlog::fmt("dry_hits %d  think_nudges %d  think_tok %d",
+                                     sampler.dry_hits(), sampler.orbit_nudges(), sampler.think_tokens()));
         if (!aborted) {
             if (!stop_hit) {
                 if (!utf8_pending.empty()) {
@@ -2744,7 +2940,9 @@ void usage(const MainSpec& spec) {
     std::fprintf(stderr,
                  "usage: %s -m model.gguf | -hf org/repo[:QUANT]  [--host 127.0.0.1] [--port 8080] [--ctx auto|N|max] [--threads 6]\n"
                  "                   [--model-name NAME] [--max-tokens N (0: to the context end)] [--temperature T] [--top-k K]\n"
-                 "                   [--top-p P] [--min-p P] [--presence-penalty P] (sampling defaults: the model file's) [--log-prompts] [--quiet] [-v | -vv]\n"
+                 "                   [--top-p P] [--min-p P] [--presence-penalty P] [--dry-multiplier M (default 0.8; 0: off)] [--dry-base B (1.75)]\n"
+                 "                   [--dry-allowed-length L (2)] [--dry-penalty-last-n N (2048)] [--think-orbit-guard on|off (default on)]\n"
+                 "                   [--think-soft-budget N (0)] [--think-hard-budget N (0)] (sampling defaults: the model file's) [--log-prompts] [--quiet] [-v | -vv]\n"
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
                  "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap N (0: automatic)] [--preserve-thinking on|off]\n"
                  "                   [--slots auto|N (requests served side by side, as many as fit up to 8; aliases --parallel -np --sessions)] [--vram-reserve-mib 256]%s\n",
@@ -2781,6 +2979,9 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     // The MainOptions fields an explicit --flag set: the settled profile never overrides these (the flag won).
     std::set<std::string> set_fields;
     std::optional<double> temperature, top_k, top_p, min_p, presence_penalty;  // flags: they beat the model file
+    std::optional<double> dry_multiplier, dry_base;
+    std::optional<int> dry_allowed_length, dry_penalty_last_n, think_soft_budget, think_hard_budget;
+    std::optional<bool> think_orbit_guard;
     for (int i = 1; i < argc; ++i) {
         auto is = [&](const char* a) { return std::strcmp(argv[i], a) == 0; };
         auto val = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -2804,6 +3005,13 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (is("--top-p") && (v = val())) top_p = std::atof(v);
         else if (is("--min-p") && (v = val())) min_p = std::atof(v);
         else if (is("--presence-penalty") && (v = val())) presence_penalty = std::clamp(std::atof(v), -2.0, 2.0);
+        else if (is("--dry-multiplier") && (v = val())) dry_multiplier = std::clamp(std::atof(v), 0.0, 10.0);
+        else if (is("--dry-base") && (v = val())) dry_base = std::clamp(std::atof(v), 1.0, 4.0);
+        else if (is("--dry-allowed-length") && (v = val())) dry_allowed_length = std::clamp(std::atoi(v), 1, 64);
+        else if (is("--dry-penalty-last-n") && (v = val())) dry_penalty_last_n = std::max(0, std::atoi(v));
+        else if (is("--think-orbit-guard") && (v = val())) think_orbit_guard = std::string(v) != "off" && std::string(v) != "0" && std::string(v) != "false";
+        else if (is("--think-soft-budget") && (v = val())) think_soft_budget = std::max(0, std::atoi(v));
+        else if (is("--think-hard-budget") && (v = val())) think_hard_budget = std::max(0, std::atoi(v));
         else if (spec.gpu && is("--min-free-gb") && (v = val())) { o.min_free_gb = std::atof(v); set_fields.insert("min_free_gb"); }
         else if (spec.gpu && is("--kv") && (v = val())) { o.kv = std::string(v) == "seal4" ? "limbus" : v; set_fields.insert("kv"); }  // "seal4" is the deprecated alias for "limbus"; canonicalize at the door
         else if (spec.gpu && is("--kv-resident") && (v = val())) { o.kv_resident = std::atoi(v); set_fields.insert("kv_resident"); }
@@ -3139,15 +3347,26 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     if (o.cfg.log && o.cfg.verbose >= 1) vlog::line("boot", vlog::fmt("backend open in %s", vlog::ms((now_s() - t_open) * 1000).c_str()));
 
     o.cfg.sampling = model_sampling(*gguf, o.cfg.sampling);
+    // Surgical anti-loop defaults for zero-flag server runs: DRY (0.8) + think-orbit guard (on).
+    o.cfg.sampling.dry_multiplier = 0.8;
+    o.cfg.sampling.think_orbit_guard = true;
     if (temperature) o.cfg.sampling.temperature = *temperature;
     if (top_k) o.cfg.sampling.top_k = int(*top_k);
     if (top_p) o.cfg.sampling.top_p = *top_p;
     if (min_p) o.cfg.sampling.min_p = *min_p;
     if (presence_penalty) o.cfg.sampling.presence_penalty = *presence_penalty;
+    if (dry_multiplier) o.cfg.sampling.dry_multiplier = *dry_multiplier;
+    if (dry_base) o.cfg.sampling.dry_base = *dry_base;
+    if (dry_allowed_length) o.cfg.sampling.dry_allowed_length = *dry_allowed_length;
+    if (dry_penalty_last_n) o.cfg.sampling.dry_penalty_last_n = *dry_penalty_last_n;
+    if (think_orbit_guard) o.cfg.sampling.think_orbit_guard = *think_orbit_guard;
+    if (think_soft_budget) o.cfg.sampling.think_soft_budget = *think_soft_budget;
+    if (think_hard_budget) o.cfg.sampling.think_hard_budget = *think_hard_budget;
     if (o.cfg.log && o.cfg.verbose >= 1)
-        vlog::line("boot", vlog::fmt("sampling defaults: temperature %g  top_k %d  top_p %g  min_p %g  presence_penalty %g",
+        vlog::line("boot", vlog::fmt("sampling defaults: temperature %g  top_k %d  top_p %g  min_p %g  presence_penalty %g  dry %g/%g/%d  think_orbit %s",
                                      o.cfg.sampling.temperature, o.cfg.sampling.top_k, o.cfg.sampling.top_p, o.cfg.sampling.min_p,
-                                     o.cfg.sampling.presence_penalty));
+                                     o.cfg.sampling.presence_penalty, o.cfg.sampling.dry_multiplier, o.cfg.sampling.dry_base,
+                                     o.cfg.sampling.dry_allowed_length, o.cfg.sampling.think_orbit_guard ? "on" : "off"));
 
     Service service(*backend, tokenizer, *renderer, o.cfg);
     auto server = http::Server::listen(o.host, o.port, &err);

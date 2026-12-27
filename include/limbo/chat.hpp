@@ -104,6 +104,7 @@ public:
     ~OutputParser();
     void feed(std::string_view text, std::vector<Event>* out);
     void finish(std::vector<Event>* out);
+    bool in_think() const;
 
 private:
     struct Impl;

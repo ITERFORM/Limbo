@@ -256,6 +256,20 @@ struct SamplerParams {
     double top_p = 1.0;
     double min_p = 0.0;
     double presence_penalty = 0.0;  // subtracted from logits of previously generated tokens
+    // DRY (Don't Repeat Yourself) sequence penalty: penalizes a candidate token only when it
+    // extends an already-seen suffix of length >= dry_allowed_length within the last
+    // dry_penalty_last_n generated tokens by dry_multiplier * dry_base^(len - dry_allowed_length).
+    // Leaves 1..dry_allowed_length overlaps untouched (0.0 penalty) so normal prose/code stays clean.
+    double dry_multiplier = 0.0;    // 0 = off; serve CLI defaults to 0.8
+    double dry_base = 1.75;         // exponential base (>= 1.0)
+    int dry_allowed_length = 2;     // overlaps <= this length get 0 penalty
+    int dry_penalty_last_n = 2048;  // lookback window in generated tokens (0 = whole history)
+    // Thinking-orbit guard: when inside <think> and novelty collapses or DRY repeats spike
+    // (or think_soft_budget > 0 is crossed), ramps a logit boost on </think> at line/paragraph
+    // boundaries so the model closes reasoning cleanly instead of orbiting 20k+ tokens.
+    bool think_orbit_guard = false;  // serve CLI defaults to true
+    int think_soft_budget = 0;       // 0 = orbit-driven only; >0 = start nudging </think> after N think tokens
+    int think_hard_budget = 0;       // 0 = off; >0 = force </think> at N think tokens
     bool has_seed = false;
     uint64_t seed = 0;
 };
@@ -264,7 +278,30 @@ struct SamplerParams {
 // and vLLM use). Greedy ties go to the lowest token id.
 class Sampler {
 public:
+    // Per-vocab-id bit flags shared (read-only) across all requests from Service.
+    enum TokenFlag : uint8_t {
+        kFlagNone = 0,
+        kFlagExempt = 1 << 0,    // EOG / </think> / <think> / control tokens: never penalized
+        kFlagBoundary = 1 << 1,  // decoded text ends with '\n': safe boundary for </think> nudge
+    };
+
+    struct Guards {
+        const uint8_t* token_flags = nullptr;  // length >= token_flags_n (optional)
+        int token_flags_n = 0;
+        int32_t think_start_id = -1;
+        int32_t think_end_id = -1;
+        bool in_think = false;
+    };
+
     Sampler(const SamplerParams& p, uint64_t fallback_seed);
+    void configure_guards(const Guards& g);
+    void set_in_think(bool v) { in_think_ = v; }
+    void set_force_end_think(bool v) { force_end_think_ = v; }
+    bool in_think() const { return in_think_; }
+    int think_tokens() const { return think_tokens_; }
+    int orbit_nudges() const { return orbit_nudges_; }
+    int dry_hits() const { return dry_hits_; }
+
     int32_t sample(const float* logits, int n_vocab);
     // A draw from the same distribution for a row that carries a draft (Backend::decode_spec): the draft is kept with its
     // probability p(draft), otherwise the token is drawn from the distribution without the draft, so the result is distributed
@@ -282,7 +319,21 @@ private:
     std::vector<double> part_;  // vocab::mass of the row being sampled, by block
     std::vector<uint8_t> seen_;
     std::vector<int32_t> seen_ids_;
+    std::vector<int32_t> history_;  // generated token history (for DRY & novelty-collapse detection)
+    std::vector<std::pair<int32_t, int>> dry_matches_;  // scratch: (candidate_id, max_match_len)
     std::vector<float> penalized_;
+    Guards guards_{};
+    bool in_think_ = false;
+    bool force_end_think_ = false;
+    bool at_boundary_ = false;
+    int think_tokens_ = 0;
+    double orbit_score_ = 0.0;      // decays per non-repeating token; grows on strong DRY hits inside <think>
+    int low_novelty_streak_ = 0;    // consecutive 64-token checks with collapsed novelty inside <think>
+    int orbit_nudges_ = 0;
+    int dry_hits_ = 0;
+    bool is_exempt(int32_t id) const;
+    bool is_boundary(int32_t id) const;
+    float compute_think_nudge() const;
     const float* apply_penalties(const float* lg, int n);
     void observe(int32_t tok, int n);
     // The id where the running softmax weight passes u, `skip` (of weight wskip) left out.
@@ -516,6 +567,9 @@ private:
     std::vector<int32_t> system_toks_;  // "system": after a boundary, the message is a system message
     uint64_t stamp_ = 0;
     std::vector<int32_t> eog_;
+    int32_t think_start_id_ = -1;
+    int32_t think_end_id_ = -1;
+    std::vector<uint8_t> token_flags_;  // per-vocab Sampler::TokenFlag, built once at Service startup
     Stats stats_;
     uint64_t counter_ = 0;
     batch::PrefixStoreBridge* prefix_bridge_ = nullptr;
