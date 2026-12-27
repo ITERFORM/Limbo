@@ -24,6 +24,7 @@ lists.
 ## Before you open a pull request
 
 - `make test` passes. CUDA tests skip when there is no GPU or model file.
+- Any CUDA kernel change must pass `make cuda-contract` (bit-exact `C=1..16`, `gemv_dual`, `accumulate=true`, odd-`n_out` canary bounds, strided `x_stride`/`y_stride`, and MoE fast-path parity across all 21 weight formats, both FP32 and `FragScratch` streams — ~2 s, no model file needed).
 - A change to a claim in the README keeps the claims gate green (`scripts/readme_claims.py`).
 - New source files start with the banner the others carry:
 

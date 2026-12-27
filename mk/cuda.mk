@@ -202,8 +202,13 @@ CUDA_TOOL_SRCS := $(wildcard tools/*.cu)
 CUDA_TOOL_BINS := $(patsubst tools/%.cu,$(BIN)/tools/%,$(CUDA_TOOL_SRCS))
 TOOL_BINS += $(filter-out $(BIN)/tools/limbo_serve_gpu $(BIN)/tools/limbo_kld,$(CUDA_TOOL_BINS))
 
-.PHONY: cuda
+.PHONY: cuda cuda-contract
 cuda: $(CUDA_LIB) $(CUDA_TEST_BINS) $(CUDA_TOOL_BINS)
+
+# Fast (<10 s), zero-model-file CUDA kernel contract gate: run before opening or merging any kernel PR.
+cuda-contract: $(BIN)/tests/cuda_kernel_contract_test $(BIN)/tests/cuda_gemv_synth_test
+	$(BIN)/tests/cuda_kernel_contract_test
+	$(BIN)/tests/cuda_gemv_synth_test
 
 # The flags are part of what an object is: change the architecture (or the compiler) and the objects are rebuilt, not
 # silently kept for the old one. The stamp is rewritten only when the line differs, so its date means "last changed".
