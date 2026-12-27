@@ -360,13 +360,12 @@ struct DIQ3S {
 };
 
 struct DIQ3XXS {
-    static constexpr uint32_t type = 18;
+    static constexpr uint32_t type = static_cast<uint32_t>(Type::IQ3_XXS);
     static constexpr int elems = 256, bytes = 98;
     static LIMBO_AI float scale(const uint8_t* b) { return h2f(b) * 0.25f; }
     LIMBO_AVX2 static LIMBO_AI __m256i gv(const uint8_t* b, int c) {
-        const uint8_t* q = b + 2 + 8 * c;
-        const unsigned i[8] = {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]};
-        return gv32(quants::kIq3xxsGrid, i);
+        const __m256i idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(b + 2 + 8 * c)));
+        return _mm256_i32gather_epi32(reinterpret_cast<const int*>(quants::kIq3xxsGrid), idx, 4);
     }
     static LIMBO_AI uint32_t signs(const uint8_t* b, int c) {
         const uint32_t w = rd32(b + 66 + 4 * c);
@@ -394,6 +393,137 @@ LIMBO_AVX2 LIMBO_AI __m256i nl_chunk(const uint8_t* qs, __m128i lut) {
     const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(v, 4), m4));
     return _mm256_set_m128i(hi, lo);
 }
+
+struct DIQ2XXS {
+    static constexpr uint32_t type = static_cast<uint32_t>(Type::IQ2_XXS);
+    static constexpr int elems = 256, bytes = 66;
+    static LIMBO_AI float scale(const uint8_t* b) { return h2f(b) * 0.125f; }
+    LIMBO_AVX2 static LIMBO_AI __m256i gv(const uint8_t* b, int c) {
+        const uint32_t iw = rd32(b + 2 + 8 * c);
+        return gv64(quants::kIq2xxsGrid, iw & 0xffu, (iw >> 8) & 0xffu, (iw >> 16) & 0xffu, iw >> 24);
+    }
+    static LIMBO_AI uint32_t signs(const uint8_t* b, int c) {
+        const uint32_t sw = rd32(b + 6 + 8 * c);
+        return uint32_t(quants::kSignsIq2xs[sw & 127]) | (uint32_t(quants::kSignsIq2xs[(sw >> 7) & 127]) << 8) |
+               (uint32_t(quants::kSignsIq2xs[(sw >> 14) & 127]) << 16) | (uint32_t(quants::kSignsIq2xs[(sw >> 21) & 127]) << 24);
+    }
+    static LIMBO_AI void scales(const uint8_t* b, int c, int& lo, int& hi) {
+        lo = hi = 2 * int(rd32(b + 6 + 8 * c) >> 28) + 1;
+    }
+    static constexpr Var var = Var::S;
+    static constexpr bool minv = false;
+    LIMBO_AVX2 static LIMBO_AI void decode(const Tables&, const uint8_t* b, Block& o) {
+        o.d = scale(b);
+        for (int c = 0; c < 8; ++c) {
+            int lo, hi;
+            scales(b, c, lo, hi);
+            put_chunk(o, c, signed_gv(gv(b, c), signs(b, c)));
+            put_sv32(o, c, lo);
+        }
+    }
+};
+
+struct DIQ2XS {
+    static constexpr uint32_t type = static_cast<uint32_t>(Type::IQ2_XS);
+    static constexpr int elems = 256, bytes = 74;
+    static LIMBO_AI float scale(const uint8_t* b) { return h2f(b) * 0.125f; }
+    LIMBO_AVX2 static LIMBO_AI __m256i gv(const uint8_t* b, int c) {
+        const uint8_t* qs = b + 2 + 8 * c;
+        return gv64(quants::kIq2xsGrid, rd16(qs) & 511u, rd16(qs + 2) & 511u, rd16(qs + 4) & 511u, rd16(qs + 6) & 511u);
+    }
+    static LIMBO_AI uint32_t signs(const uint8_t* b, int c) {
+        const uint8_t* qs = b + 2 + 8 * c;
+        return uint32_t(quants::kSignsIq2xs[rd16(qs) >> 9]) | (uint32_t(quants::kSignsIq2xs[rd16(qs + 2) >> 9]) << 8) |
+               (uint32_t(quants::kSignsIq2xs[rd16(qs + 4) >> 9]) << 16) | (uint32_t(quants::kSignsIq2xs[rd16(qs + 6) >> 9]) << 24);
+    }
+    static LIMBO_AI void scales(const uint8_t* b, int c, int& lo, int& hi) {
+        lo = 2 * (b[66 + c] & 0xF) + 1;
+        hi = 2 * (b[66 + c] >> 4) + 1;
+    }
+    static constexpr Var var = Var::S;
+    static constexpr bool minv = false;
+    LIMBO_AVX2 static LIMBO_AI void decode(const Tables&, const uint8_t* b, Block& o) {
+        o.d = scale(b);
+        for (int c = 0; c < 8; ++c) {
+            int lo, hi;
+            scales(b, c, lo, hi);
+            put_chunk(o, c, signed_gv(gv(b, c), signs(b, c)));
+            put_sv16(o, c, lo, hi);
+        }
+    }
+};
+
+// IQ1_S and IQ1_M: w = d * (2*sc3 + 1) * (grid_i8 +- 1/8) = (d/8) * (2*sc3 + 1) * (8*grid_i8 +- 1).
+// Because grid_i8 is in {-1, 0, +1}, (8*grid_i8 +- 1) is always a non-zero odd integer in {-9, -7, -1, +1, +7, +9}.
+struct DIQ1S {
+    static constexpr uint32_t type = static_cast<uint32_t>(Type::IQ1_S);
+    static constexpr int elems = 256, bytes = 50;
+    static LIMBO_AI float scale(const uint8_t* b) { return h2f(b) * 0.125f; }
+    LIMBO_AVX2 static LIMBO_AI __m256i weights(const uint8_t* b, int c) {
+        const uint8_t* qs = b + 2 + 4 * c;
+        const unsigned h = rd16(b + 34 + 2 * c);
+        const __m256i g = gv64(quants::kIq1sGrid, unsigned(qs[0]) | (((h >> 0) & 7u) << 8),
+                               unsigned(qs[1]) | (((h >> 3) & 7u) << 8), unsigned(qs[2]) | (((h >> 6) & 7u) << 8),
+                               unsigned(qs[3]) | (((h >> 9) & 7u) << 8));
+        const __m256i dv = _mm256_set1_epi8((h & 0x8000u) ? int8_t(-1) : int8_t(1));
+        return _mm256_add_epi8(_mm256_sign_epi8(_mm256_set1_epi8(8), g), dv);
+    }
+    static LIMBO_AI void scales(const uint8_t* b, int c, int& lo, int& hi) {
+        const unsigned h = rd16(b + 34 + 2 * c);
+        lo = hi = 2 * int((h >> 12) & 7u) + 1;
+    }
+    static constexpr Var var = Var::S;
+    static constexpr bool minv = false;
+    LIMBO_AVX2 static LIMBO_AI void decode(const Tables&, const uint8_t* b, Block& o) {
+        o.d = scale(b);
+        for (int c = 0; c < 8; ++c) {
+            int lo, hi;
+            scales(b, c, lo, hi);
+            put_chunk(o, c, weights(b, c));
+            put_sv32(o, c, lo);
+        }
+    }
+};
+
+struct DIQ1M {
+    static constexpr uint32_t type = static_cast<uint32_t>(Type::IQ1_M);
+    static constexpr int elems = 256, bytes = 56;
+    static LIMBO_AI float scale(const uint8_t* b) {
+        const uint16_t s0 = rd16(b + 48), s1 = rd16(b + 50), s2 = rd16(b + 52), s3 = rd16(b + 54);
+        const uint16_t sbits = uint16_t((s0 >> 12) | ((s1 >> 8) & 0x00f0u) | ((s2 >> 4) & 0x0f00u) | (s3 & 0xf000u));
+        return f16_to_f32(sbits) * 0.125f;
+    }
+    LIMBO_AVX2 static LIMBO_AI __m256i weights(const uint8_t* b, int c) {
+        const uint8_t* qs = b + 4 * c;
+        const uint8_t* qh = b + 32 + 2 * c;
+        const __m256i g = gv64(quants::kIq1sGrid, unsigned(qs[0]) | ((unsigned(qh[0]) << 8) & 0x700u),
+                               unsigned(qs[1]) | ((unsigned(qh[0]) << 4) & 0x700u),
+                               unsigned(qs[2]) | ((unsigned(qh[1]) << 8) & 0x700u),
+                               unsigned(qs[3]) | ((unsigned(qh[1]) << 4) & 0x700u));
+        const int64_t pos = int64_t(0x0101010101010101ll);
+        const int64_t neg = int64_t(-1);
+        const __m256i dv = _mm256_setr_epi64x((qh[0] & 0x08u) ? neg : pos, (qh[0] & 0x80u) ? neg : pos,
+                                              (qh[1] & 0x08u) ? neg : pos, (qh[1] & 0x80u) ? neg : pos);
+        return _mm256_add_epi8(_mm256_sign_epi8(_mm256_set1_epi8(8), g), dv);
+    }
+    static LIMBO_AI void scales(const uint8_t* b, int c, int& lo, int& hi) {
+        const uint16_t wsc = rd16(b + 48 + 2 * (c / 2));
+        const int sh = 6 * (c & 1);
+        lo = 2 * int((wsc >> sh) & 7u) + 1;
+        hi = 2 * int((wsc >> (sh + 3)) & 7u) + 1;
+    }
+    static constexpr Var var = Var::S;
+    static constexpr bool minv = false;
+    LIMBO_AVX2 static LIMBO_AI void decode(const Tables&, const uint8_t* b, Block& o) {
+        o.d = scale(b);
+        for (int c = 0; c < 8; ++c) {
+            int lo, hi;
+            scales(b, c, lo, hi);
+            put_chunk(o, c, weights(b, c));
+            put_sv16(o, c, lo, hi);
+        }
+    }
+};
 
 struct DIQ4XS {
     static constexpr uint32_t type = 23;
@@ -641,7 +771,7 @@ template <class D>
 LIMBO_AVX2 void gemv_cb(const uint8_t* W, uint64_t row_bytes, int nrows, const ActQ& a, const int* cols, int ncols, float* y,
                         int ldy) {
     static const bool generic = std::getenv("LIMBO_LANE_GENERIC") != nullptr;
-    if (ncols > 4 || a.blk != 256 || generic) {
+    if (a.blk != 256 || generic) {
         gemv_avx2<D>(W, row_bytes, nrows, a, cols, ncols, y, ldy);
         return;
     }
@@ -652,14 +782,77 @@ LIMBO_AVX2 void gemv_cb(const uint8_t* W, uint64_t row_bytes, int nrows, const A
             for (uint64_t off = 0; off < row_bytes; off += 128)
                 _mm_prefetch(reinterpret_cast<const char*>(nx + off), _MM_HINT_T0);
         }
-        __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
-        switch (ncols) {
-            case 1: cb_row<D, 1>(rp, a, cols, acc); break;
-            case 2: cb_row<D, 2>(rp, a, cols, acc); break;
-            case 3: cb_row<D, 3>(rp, a, cols, acc); break;
-            default: cb_row<D, 4>(rp, a, cols, acc); break;
+        for (int c0 = 0; c0 < ncols; c0 += 4) {
+            const int n = std::min(4, ncols - c0);
+            __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+            switch (n) {
+                case 1: cb_row<D, 1>(rp, a, cols + c0, acc); break;
+                case 2: cb_row<D, 2>(rp, a, cols + c0, acc); break;
+                case 3: cb_row<D, 3>(rp, a, cols + c0, acc); break;
+                default: cb_row<D, 4>(rp, a, cols + c0, acc); break;
+            }
+            for (int c = 0; c < n; ++c) y[size_t(c0 + c) * size_t(ldy) + size_t(r)] = hsum256(acc[c]);
         }
-        for (int c = 0; c < ncols; ++c) y[size_t(c) * size_t(ldy) + size_t(r)] = hsum256(acc[c]);
+    }
+}
+
+template <class D, int NC>
+LIMBO_AVX2 LIMBO_AI void iq1_row(const uint8_t* rp, const ActQ& a, const int* cols, __m256* acc) {
+    const int K = a.K, nb = K / 256;
+    const int8_t* q[NC];
+    const float* ds[NC];
+    for (int c = 0; c < NC; ++c) {
+        q[c] = a.q + size_t(cols[c]) * size_t(K);
+        ds[c] = a.d + size_t(cols[c]) * size_t(K / a.blk);
+    }
+    for (int bi = 0; bi < nb; ++bi) {
+        const uint8_t* b = rp + size_t(bi) * D::bytes;
+        __m256i x[NC];
+        for (int c = 0; c < NC; ++c) x[c] = _mm256_setzero_si256();
+#pragma GCC unroll 8
+        for (int k = 0; k < 8; ++k) {
+            int lo, hi;
+            D::scales(b, k, lo, hi);
+            const __m256i wv = D::weights(b, k);
+            const __m256i mag = _mm256_abs_epi8(wv);
+            const __m256i sv = _mm256_set_m128i(_mm_set1_epi16(int16_t(hi)), _mm_set1_epi16(int16_t(lo)));
+            for (int c = 0; c < NC; ++c) {
+                const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q[c] + bi * 256 + 32 * k));
+                x[c] = _mm256_add_epi32(x[c], _mm256_madd_epi16(_mm256_maddubs_epi16(mag, _mm256_sign_epi8(av, wv)), sv));
+            }
+        }
+        const float d = D::scale(b);
+        for (int c = 0; c < NC; ++c)
+            acc[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(x[c]), _mm256_set1_ps(d * ds[c][bi]), acc[c]);
+    }
+}
+
+template <class D>
+LIMBO_AVX2 void gemv_iq1(const uint8_t* W, uint64_t row_bytes, int nrows, const ActQ& a, const int* cols, int ncols, float* y,
+                         int ldy) {
+    static const bool generic = std::getenv("LIMBO_LANE_GENERIC") != nullptr;
+    if (a.blk != 256 || generic) {
+        gemv_avx2<D>(W, row_bytes, nrows, a, cols, ncols, y, ldy);
+        return;
+    }
+    for (int r = 0; r < nrows; ++r) {
+        const uint8_t* rp = W + uint64_t(r) * row_bytes;
+        if (r + 2 < nrows) {
+            const uint8_t* nx = rp + 2 * row_bytes;
+            for (uint64_t off = 0; off < row_bytes; off += 128)
+                _mm_prefetch(reinterpret_cast<const char*>(nx + off), _MM_HINT_T0);
+        }
+        for (int c0 = 0; c0 < ncols; c0 += 4) {
+            const int n = std::min(4, ncols - c0);
+            __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+            switch (n) {
+                case 1: iq1_row<D, 1>(rp, a, cols + c0, acc); break;
+                case 2: iq1_row<D, 2>(rp, a, cols + c0, acc); break;
+                case 3: iq1_row<D, 3>(rp, a, cols + c0, acc); break;
+                default: iq1_row<D, 4>(rp, a, cols + c0, acc); break;
+            }
+            for (int c = 0; c < n; ++c) y[size_t(c0 + c) * size_t(ldy) + size_t(r)] = hsum256(acc[c]);
+        }
     }
 }
 
@@ -936,10 +1129,10 @@ GemvFn avx2_fn(uint32_t type) {
         case Type::IQ4_XS: return gemv_avx2<DIQ4XS>;
         case Type::IQ4_NL: return gemv_avx2<DIQ4NL>;
         case Type::Q2_0: return gemv_avx2<DQ20>;
-        case Type::IQ1_S: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ1_S)>;
-        case Type::IQ1_M: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ1_M)>;
-        case Type::IQ2_XXS: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ2_XXS)>;
-        case Type::IQ2_XS: return gemv_deq_avx2<static_cast<uint32_t>(Type::IQ2_XS)>;
+        case Type::IQ1_S: return gemv_iq1<DIQ1S>;
+        case Type::IQ1_M: return gemv_iq1<DIQ1M>;
+        case Type::IQ2_XXS: return gemv_cb<DIQ2XXS>;
+        case Type::IQ2_XS: return gemv_cb<DIQ2XS>;
         case Type::NVFP4: return gemv_nvfp4_avx2;
         // TQ trellis formats (agentionai fork): dequant-on-the-fly via quants::dequant_row
         case Type::TQ2_T: return gemv_deq_avx2<static_cast<uint32_t>(Type::TQ2_T)>;
