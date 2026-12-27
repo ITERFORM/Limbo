@@ -1127,15 +1127,11 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     const KvPlanes one_pg = kv_planes(KvFormat::Q8, 256, 256, cc.n_head_kv, cc.hd);
     const bool can_stage = (need_hpages > 0 && need_hpages <= kMaxStagePages &&
                             hstage.ensure(I, need_hpages, one_pg.k, one_pg.v, one_pg.ks, one_pg.vs));
-    cudaEvent_t hs_ev = nullptr, hs_done = nullptr;
     if (can_stage) {
-        (void)cudaEventCreateWithFlags(&hs_ev, cudaEventDisableTiming);
-        (void)cudaEventCreateWithFlags(&hs_done, cudaEventDisableTiming);
+        if (!qpf.hs_ev) (void)cudaEventCreateWithFlags(&qpf.hs_ev, cudaEventDisableTiming);
+        if (!qpf.hs_done) (void)cudaEventCreateWithFlags(&qpf.hs_done, cudaEventDisableTiming);
     }
-    struct HsEvGuard {
-        cudaEvent_t a, b;
-        ~HsEvGuard() { if (a) cudaEventDestroy(a); if (b) cudaEventDestroy(b); }
-    } hs_guard{hs_ev, hs_done};
+    cudaEvent_t hs_ev = qpf.hs_ev, hs_done = qpf.hs_done;
     bool hs_inflight = false;
     auto stage_hkv = [&](int fl) -> bool {
         if (!can_stage || fl < 0 || fl >= nl || !L[size_t(fl)].full || !I.kv.hkq[size_t(fl)]) return false;
@@ -1359,6 +1355,10 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l) + 1), s);
         if (cudaEventRecord(qpf.done[b], s) != cudaSuccess) return false;
         if (l + 1 < nl) {
+            if (can_stage && L[size_t(l + 1)].full && I.kv.hkq[size_t(l + 1)]) {
+                if (hs_done) { cudaEventRecord(hs_done, s); cudaStreamWaitEvent(qq.cstream, hs_done, 0); }
+                stage_hkv(l + 1);
+            }
             if (plog) {   // the copy's own time: the wait for the buffer's last reader first
                 cudaStreamWaitEvent(qq.cstream, qpf.done[b ^ 1], 0);
                 cudaEventRecord(ev_at(kSt + 2 * size_t(l + 1)), qq.cstream);

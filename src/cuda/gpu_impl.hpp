@@ -524,6 +524,7 @@ struct Gpu::Impl {
         int8_t *hstage_kq = nullptr, *hstage_vq = nullptr;        // persistent host-tier Q8 staging (avoids per-chunk cudaMalloc/Free/Sync)
         uint16_t *hstage_ks = nullptr, *hstage_vs = nullptr;
         int hstage_cap = 0;
+        cudaEvent_t hs_ev = nullptr, hs_done = nullptr;  // persistent host-KV staging events
         int32_t *posv = nullptr, *tok = nullptr, *ids = nullptr, *rope3 = nullptr;  // rope3: [kQ4ePfMax][3] M-RoPE positions
         int8_t* xq = nullptr;
         const uint8_t** eptr_d[2] = {nullptr, nullptr};  // expert -> blob, device
@@ -634,6 +635,8 @@ struct Gpu::Impl {
         q4e_cache_close();
         for (void* p : q4mtp.allocs) cudaFree(p);
         if (stream) cudaStreamSynchronize(stream);
+        if (qpf.hs_ev) { cudaEventDestroy(qpf.hs_ev); qpf.hs_ev = nullptr; }
+        if (qpf.hs_done) { cudaEventDestroy(qpf.hs_done); qpf.hs_done = nullptr; }
         for (void* p : qsa.allocs) cudaFree(p);
         if (pf.blob) cudaFree(pf.blob);
         for (cudaGraphExec_t& g : gexec)

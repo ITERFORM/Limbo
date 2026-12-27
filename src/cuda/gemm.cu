@@ -20,6 +20,8 @@
 #include <type_traits>
 #include <algorithm>
 #include <cstdlib>
+#include <atomic>
+#include <deque>
 #include <mutex>
 
 #include "limbo/cuda/arch_caps.hpp"
@@ -431,21 +433,31 @@ bool dispatch_window(int nt, uint32_t type, const Args& a, dim3 grid, cudaStream
     return win_mt2 ? dispatch_frag<16, MODE, 1, 2>(nt, type, a, grid, s) : dispatch_frag<16, MODE, 1, 1>(nt, type, a, grid, s);
 }
 std::mutex g_frag_mu;
-std::vector<FragScratch> g_frag;
+std::deque<FragScratch> g_frag;  // deque: push_back never invalidates pointers cached in frag_aq_scope()
+std::atomic<uint64_t> g_frag_gen{1};
 
 }  // namespace
 
 void frag_aq_scope(cudaStream_t s, bool on) {
-    std::lock_guard<std::mutex> lk(g_frag_mu);
-    for (FragScratch& g : g_frag) {
-        if (g.s == s) {
-            if (on) {
-                if (g.aq_depth++ == 0) g.aq_x = nullptr;
-            } else {
-                if (g.aq_depth > 0 && --g.aq_depth == 0) g.aq_x = nullptr;
-            }
-            break;
+    thread_local uint64_t tl_gen = 0;
+    thread_local cudaStream_t tl_s = nullptr;
+    thread_local FragScratch* tl_p = nullptr;
+    const uint64_t gen = g_frag_gen.load(std::memory_order_acquire);
+    FragScratch* g = (tl_gen == gen && tl_s == s) ? tl_p : nullptr;
+    if (!g) {
+        std::lock_guard<std::mutex> lk(g_frag_mu);
+        for (FragScratch& e : g_frag) {
+            if (e.s == s) { g = &e; break; }
         }
+        tl_gen = g_frag_gen.load(std::memory_order_relaxed);
+        tl_s = s;
+        tl_p = g;
+    }
+    if (!g) return;
+    if (on) {
+        if (g->aq_depth++ == 0) g->aq_x = nullptr;
+    } else {
+        if (g->aq_depth > 0 && --g->aq_depth == 0) g->aq_x = nullptr;
     }
 }
 
@@ -471,6 +483,7 @@ bool frag_reserve(cudaStream_t s, std::string* err, bool wide_only) {
         return false;
     }
     g_frag.push_back(f);
+    g_frag_gen.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -485,6 +498,7 @@ void frag_release(cudaStream_t s) {
             cudaFree(g_frag[i].part);
             cudaFree(g_frag[i].h);
             g_frag.erase(g_frag.begin() + static_cast<std::ptrdiff_t>(i));
+            g_frag_gen.fetch_add(1, std::memory_order_release);
             return;
         }
 }
