@@ -2977,6 +2977,32 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         std::fprintf(stderr, "%s: the profile set an out-of-range value\n", spec.prog);
         return 2;
     }
+    // Fail-fast safety contract: refuse contradictory or fidelity-destroying combinations at startup
+    // instead of silently ignoring flags or letting recurrent/sparse state degrade into reasoning loops.
+    if (spec.gpu) {
+        const std::string_view arch = gguf->arch();
+        if (o.kv_resident > 0 && o.kv != "q8" && o.kv != "auto") {
+            std::fprintf(stderr,
+                         "%s: error: --kv-resident %d requires --kv q8 (or --kv auto); it is incompatible with --kv %s and would silently starve VRAM\n",
+                         spec.prog, o.kv_resident, o.kv.c_str());
+            return 2;
+        }
+        if (o.prefill_planes == 1) {
+            const bool recurrent_arch = (arch == "qwen4exp" || arch == "qwen35moe" || arch == "qwen35");
+            if (recurrent_arch || o.ctx <= 0 || o.ctx > 4096) {
+                std::fprintf(stderr,
+                             "%s: error: --prefill-planes 1 (7-bit Q8_1) corrupts recurrent GDN/QSA state at long context; use --prefill-planes 2 or 3\n",
+                             spec.prog);
+                return 2;
+            }
+        }
+        if (const char* ts = std::getenv("LIMBO_Q4E_TAIL_SKIP"); ts && std::atoi(ts) > 0) {
+            std::fprintf(stderr,
+                         "%s: error: LIMBO_Q4E_TAIL_SKIP=%d drops routed experts without weight renormalization and causes reasoning loops; unset LIMBO_Q4E_TAIL_SKIP\n",
+                         spec.prog, std::atoi(ts));
+            return 2;
+        }
+    }
     // The corpus the profile named is missing at boot: form it now, proactively, so the operator never has to
     // run a build command by hand. The recipe (corpus_build) is a shell command; {model} and {corpus} are
     // substituted with this boot's resolved model file and the corpus path, so one recipe serves every boot.
