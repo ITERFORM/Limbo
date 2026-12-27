@@ -1451,18 +1451,28 @@ static bool q5k_fast_enabled() {
 
 static bool launch_q5k_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride,
                             int n_out, int n_in, int C, bool accumulate, cudaStream_t s) {
-    if (!q5k_fast_enabled() || C < 1 || C > 5 || n_out < 1024 || n_in <= 0 || (n_in & 255) != 0) return false;
+    if (!q5k_fast_enabled() || C < 1 || C > 16 || n_out < 1024 || n_in <= 0 || (n_in & 255) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(W) & 7u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0) return false;
     if (C > 1 && (x_stride & 3) != 0) return false;
     const int n_sb = n_in >> 8;
     const unsigned grid = static_cast<unsigned>((n_out + 15) / 16);
-    switch (C) {
-        case 1: gemv_q5k_ldg_k<1, 4, 4><<<grid, 128, 0, s>>>(W, x, x_stride, y, y_stride, n_out, n_sb, accumulate); break;
-        case 2: gemv_q5k_ldg_k<2, 4, 4><<<grid, 128, 0, s>>>(W, x, x_stride, y, y_stride, n_out, n_sb, accumulate); break;
-        case 3: gemv_q5k_ldg_k<3, 4, 4><<<grid, 128, 0, s>>>(W, x, x_stride, y, y_stride, n_out, n_sb, accumulate); break;
-        case 4: gemv_q5k_ldg_k<4, 4, 4><<<grid, 128, 0, s>>>(W, x, x_stride, y, y_stride, n_out, n_sb, accumulate); break;
-        case 5: gemv_q5k_ldg_k<5, 4, 4><<<grid, 128, 0, s>>>(W, x, x_stride, y, y_stride, n_out, n_sb, accumulate); break;
-        default: return false;
+    // Chunk C > 5 into balanced slices of <= 5 columns (e.g. 4+4 for C=8) so C = 1..16 all execute
+    // the exact same FMA reduction order per column as T = 1 (preserving batch-size bit-identity).
+    for (int at = 0; at < C;) {
+        const int rem = C - at;
+        const int slices = (rem + 4) / 5;
+        const int n = (rem + slices - 1) / slices;
+        const float* xa = x + static_cast<int64_t>(at) * x_stride;
+        float* ya = y + static_cast<int64_t>(at) * y_stride;
+        switch (n) {
+            case 1: gemv_q5k_ldg_k<1, 4, 4><<<grid, 128, 0, s>>>(W, xa, x_stride, ya, y_stride, n_out, n_sb, accumulate); break;
+            case 2: gemv_q5k_ldg_k<2, 4, 4><<<grid, 128, 0, s>>>(W, xa, x_stride, ya, y_stride, n_out, n_sb, accumulate); break;
+            case 3: gemv_q5k_ldg_k<3, 4, 4><<<grid, 128, 0, s>>>(W, xa, x_stride, ya, y_stride, n_out, n_sb, accumulate); break;
+            case 4: gemv_q5k_ldg_k<4, 4, 4><<<grid, 128, 0, s>>>(W, xa, x_stride, ya, y_stride, n_out, n_sb, accumulate); break;
+            case 5: gemv_q5k_ldg_k<5, 4, 4><<<grid, 128, 0, s>>>(W, xa, x_stride, ya, y_stride, n_out, n_sb, accumulate); break;
+            default: return false;
+        }
+        at += n;
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -1659,6 +1669,10 @@ bool embed_rows(uint32_t type, const void* W, const int32_t* tokens, int T, floa
 bool gemv_dual(uint32_t type, const void* W0, const void* W1, const float* x, float* y0, float* y1, int n_out,
                int n_in, cudaStream_t s) {
     if (!operands_ok(type, n_in, n_out)) return false;
+    if (type == kQ5_K && ((reinterpret_cast<uintptr_t>(W0) | reinterpret_cast<uintptr_t>(W1)) & 7u) == 0 &&
+        launch_q5k_fast(static_cast<const uint8_t*>(W0), x, n_in, y0, n_out, n_out, n_in, 1, false, s) &&
+        launch_q5k_fast(static_cast<const uint8_t*>(W1), x, n_in, y1, n_out, n_out, n_in, 1, false, s))
+        return true;
     const int n_tail = n_in % 256;
     if (n_tail % 8 != 0) return false;
     if (frag_takes(type, n_in, n_out, s)) {
