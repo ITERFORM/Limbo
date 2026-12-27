@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
 // qh[8] @66, scales[8] @74 (82 bytes); 8 super-blocks per 2048-column row. The input row is the same for every slot, so
 // a lane keeps its 64 activations in registers for the whole kernel.
 template <int RPW>
-__global__ void __launch_bounds__(256, EXP_GU_BLK)
+__global__ void __launch_bounds__(256, 3)
     gate_up_iq2s_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu, uint64_t expert_bytes,
                         const int32_t* __restrict__ ids, const float* __restrict__ x, float* __restrict__ h, int n_out,
                         int n_sel, int slots_per_row, int x_stride, const int32_t* __restrict__ order) {
@@ -267,8 +267,6 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
     const int ib32 = lane >> 2, l4 = lane & 3;
     const int sh_qh = 8 - 2 * l4, sh_nib = (l4 >> 1) * 4;
 
-    float4 xr[NSB][2];
-    int xrow = -1;  // the input row the registers hold; rows are slot / slots_per_row (a verify window has one per token)
     for (int i = threadIdx.x; i < 1024; i += blockDim.x) s_g[i] = d_g2[i];
     fill_sign_table(s_sg);
     __syncthreads();
@@ -282,37 +280,33 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
         const uint64_t eoff = static_cast<uint64_t>(sid) * expert_bytes;
         const int row0 = (chunk * 8 + warp) * RPW;
         const int want = slots_per_row > 0 ? slot / slots_per_row : 0;
-        if (want != xrow) {
-            xrow = want;
-            const float* xp = x + static_cast<int64_t>(want) * x_stride;
-#pragma unroll
-            for (int s = 0; s < NSB; ++s) {
-                xr[s][0] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
-                xr[s][1] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
-            }
-        }
+        const float* xp = x + static_cast<int64_t>(want) * x_stride;
+
         float acc[2 * RPW];
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) {
+        for (int k = 0; k < 2 * RPW; ++k) acc[k] = 0.f;
+
+        // Loop order s -> r -> z keeps only one super-block's x0/x1 live (8 regs vs 64 regs for xr[8][2]).
 #pragma unroll
-            for (int z = 0; z < 2; ++z) {
-                const uint8_t* wr = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB;
-                float a = 0.f;
+        for (int s = 0; s < NSB; ++s) {
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
 #pragma unroll
-                for (int s = 0; s < NSB; ++s) {
-                    const uint8_t* sb = wr + s * 82;
+            for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    const uint8_t* sb = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB + s * 82;
                     const float d = h2f_u16(sb);
-                    const uint32_t qs = sb[2 + lane], sg = sb[34 + lane], qh = sb[66 + ib32], sc = sb[74 + ib32];
+                    const uint32_t qs = __ldg(sb + 2 + lane), sg = __ldg(sb + 34 + lane), qh = __ldg(sb + 66 + ib32), sc = __ldg(sb + 74 + ib32);
                     const uint32_t idx = qs | ((qh << sh_qh) & 0x300u);
                     const uint2 g = reinterpret_cast<const uint2*>(s_g)[idx];
                     const uint4 m = s_sg[sg];
                     const uint32_t w0 = (g.x ^ m.z) + m.x, w1 = (g.y ^ m.w) + m.y;
-                    float p = dot4(w0, xr[s][0], 0.f);
-                    p = dot4(w1, xr[s][1], p);
+                    float p = dot4(w0, x0, 0.f);
+                    p = dot4(w1, x1, p);
                     const float dl = d * (0.5f + static_cast<float>((sc >> sh_nib) & 15u)) * 0.25f;
-                    a = fmaf(dl, p, a);
+                    acc[2 * r + z] = fmaf(dl, p, acc[2 * r + z]);
                 }
-                acc[2 * r + z] = a;
             }
         }
         // acc = {g0, u0, g1, u1, ...}: after the scatter every lane holds the sum of value lane / (32 / (2 RPW))
@@ -327,17 +321,15 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
 // Persistent blocks as above. IQ3_S super-block: d @0, qs[64] @2, qh[8] @66, signs[32] @74, scales[4] @106 (110 bytes);
 // 2 super-blocks per 512-column row. h is [n_sel][512] (a row per slot), y is [n_sel][n_out].
 template <int RPW>
-__global__ void __launch_bounds__(256, EXP_DN_BLK)
+__global__ void __launch_bounds__(256, 4)
     down_iq3s_kernel(const uint8_t* __restrict__ Wd, uint64_t expert_bytes, const int32_t* __restrict__ ids,
                      const float* __restrict__ h, float* __restrict__ y, int n_out, int n_sel, const int32_t* __restrict__ order) {
     constexpr int NSB = 2, RB = NSB * 110;
     __shared__ uint32_t s_g[512];
-    __shared__ uint4 s_sg[256];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int l = lane & 3, qh_i = lane >> 2, sc_i = lane >> 3, sh_nib = ((lane >> 2) & 1) * 4;
     const int sh1 = 8 - 2 * l, sh2 = 7 - 2 * l;
     for (int i = threadIdx.x; i < 512; i += blockDim.x) s_g[i] = d_g3[i];
-    fill_sign_table(s_sg);
     __syncthreads();
 
     const int chunks = n_out / (8 * RPW);
@@ -351,8 +343,8 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
         float4 xr[NSB][2];
 #pragma unroll
         for (int s = 0; s < NSB; ++s) {
-            xr[s][0] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8);
-            xr[s][1] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8 + 4);
+            xr[s][0] = __ldg(reinterpret_cast<const float4*>(hx + s * 256 + lane * 8));
+            xr[s][1] = __ldg(reinterpret_cast<const float4*>(hx + s * 256 + lane * 8 + 4));
         }
         const int row0 = (chunk * 8 + warp) * RPW;
         float acc[RPW];
@@ -363,13 +355,15 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
 #pragma unroll
             for (int s = 0; s < NSB; ++s) {
                 const uint8_t* sb = wr + s * 110;
-                const float d = h2f_u16(sb);
-                const uint32_t qs2 = *reinterpret_cast<const unsigned short*>(sb + 2 + 2 * lane);
-                const uint32_t qh = sb[66 + qh_i], sg = sb[74 + lane], scb = sb[106 + sc_i];
+                const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(sb))));
+                const uint32_t qs2 = __ldg(reinterpret_cast<const unsigned short*>(sb + 2 + 2 * lane));
+                const uint32_t qh = __ldg(sb + 66 + qh_i);
+                const uint32_t sg = __ldg(sb + 74 + lane);
+                const uint32_t scb = __ldg(sb + 106 + sc_i);
                 const uint32_t i1 = (qs2 & 0xffu) | ((qh << sh1) & 256u), i2 = (qs2 >> 8) | ((qh << sh2) & 256u);
                 const uint32_t g1 = s_g[i1], g2 = s_g[i2];
-                const uint4 m = s_sg[sg];
-                const uint32_t w0 = (g1 ^ m.z) + m.x, w1 = (g2 ^ m.w) + m.y;
+                const uint32_t ml = sign_bytes(sg), mh = sign_bytes(sg >> 4);
+                const uint32_t w0 = (g1 ^ (ml * 0xFFu)) + ml, w1 = (g2 ^ (mh * 0xFFu)) + mh;
                 float p = dot4(w0, xr[s][0], 0.f);
                 p = dot4(w1, xr[s][1], p);
                 const float db = d * (1.f + 2.f * static_cast<float>((scb >> sh_nib) & 15u));
@@ -386,7 +380,7 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
 // ---- IQ3_S gate/up + SwiGLU -------------------------------------------------------------------------------
 // IQ3_S super-block: d @0, qs[64] @2, qh[8] @66, signs[32] @74, scales[4] @106 (110 bytes); 8 super-blocks per 2048-col row.
 template <int RPW>
-__global__ void __launch_bounds__(256, EXP_GU_BLK)
+__global__ void __launch_bounds__(256, 3)
     gate_up_iq3s_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu, uint64_t expert_bytes,
                         const int32_t* __restrict__ ids, const float* __restrict__ x, float* __restrict__ h, int n_out,
                         int n_sel, int slots_per_row, int x_stride, const int32_t* __restrict__ order) {
@@ -397,8 +391,6 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
     const int l = lane & 3, qh_i = lane >> 2, sc_i = lane >> 3, sh_nib = ((lane >> 2) & 1) * 4;
     const int sh1 = 8 - 2 * l, sh2 = 7 - 2 * l;
 
-    float4 xr[NSB][2];
-    int xrow = -1;
     for (int i = threadIdx.x; i < 512; i += blockDim.x) s_g[i] = d_g3[i];
     fill_sign_table(s_sg);
     __syncthreads();
@@ -412,38 +404,34 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
         const uint64_t eoff = static_cast<uint64_t>(sid) * expert_bytes;
         const int row0 = (chunk * 8 + warp) * RPW;
         const int want = slots_per_row > 0 ? slot / slots_per_row : 0;
-        if (want != xrow) {
-            xrow = want;
-            const float* xp = x + static_cast<int64_t>(want) * x_stride;
-#pragma unroll
-            for (int s = 0; s < NSB; ++s) {
-                xr[s][0] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
-                xr[s][1] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
-            }
-        }
+        const float* xp = x + static_cast<int64_t>(want) * x_stride;
+
         float acc[2 * RPW];
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) {
+        for (int k = 0; k < 2 * RPW; ++k) acc[k] = 0.f;
+
+        // Loop order s -> r -> z keeps only one super-block's x0/x1 live (8 regs vs 64 regs for xr[8][2]).
 #pragma unroll
-            for (int z = 0; z < 2; ++z) {
-                const uint8_t* wr = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB;
-                float a = 0.f;
+        for (int s = 0; s < NSB; ++s) {
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
 #pragma unroll
-                for (int s = 0; s < NSB; ++s) {
-                    const uint8_t* sb = wr + s * 110;
+            for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    const uint8_t* sb = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB + s * 110;
                     const float d = h2f_u16(sb);
-                    const uint32_t qs2 = *reinterpret_cast<const unsigned short*>(sb + 2 + 2 * lane);
-                    const uint32_t qh = sb[66 + qh_i], sg = sb[74 + lane], scb = sb[106 + sc_i];
+                    const uint32_t qs2 = __ldg(reinterpret_cast<const unsigned short*>(sb + 2 + 2 * lane));
+                    const uint32_t qh = __ldg(sb + 66 + qh_i), sg = __ldg(sb + 74 + lane), scb = __ldg(sb + 106 + sc_i);
                     const uint32_t i1 = (qs2 & 0xffu) | ((qh << sh1) & 256u), i2 = (qs2 >> 8) | ((qh << sh2) & 256u);
                     const uint32_t g1 = s_g[i1], g2 = s_g[i2];
                     const uint4 m = s_sg[sg];
                     const uint32_t w0 = (g1 ^ m.z) + m.x, w1 = (g2 ^ m.w) + m.y;
-                    float p = dot4(w0, xr[s][0], 0.f);
-                    p = dot4(w1, xr[s][1], p);
+                    float p = dot4(w0, x0, 0.f);
+                    p = dot4(w1, x1, p);
                     const float db = d * (1.f + 2.f * static_cast<float>((scb >> sh_nib) & 15u));
-                    a = fmaf(db, p, a);
+                    acc[2 * r + z] = fmaf(db, p, acc[2 * r + z]);
                 }
-                acc[2 * r + z] = a;
             }
         }
         const float v = rscatter<2 * RPW, 16>(acc, lane);
@@ -456,17 +444,15 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
 // ---- IQ2_S down -------------------------------------------------------------------------------------------
 // IQ2_S super-block: d @0, qs[64] @2, qh[8] @66, scales[8] @74 (82 bytes); 2 super-blocks per 512-col row.
 template <int RPW>
-__global__ void __launch_bounds__(256, EXP_DN_BLK)
+__global__ void __launch_bounds__(256, 4)
     down_iq2s_kernel(const uint8_t* __restrict__ Wd, uint64_t expert_bytes, const int32_t* __restrict__ ids,
                      const float* __restrict__ h, float* __restrict__ y, int n_out, int n_sel, const int32_t* __restrict__ order) {
     constexpr int NSB = 2, RB = NSB * 82;
     __shared__ uint64_t s_g[1024];
-    __shared__ uint4 s_sg[256];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ib32 = lane >> 2, l4 = lane & 3;
     const int sh_qh = 8 - 2 * l4, sh_nib = (l4 >> 1) * 4;
     for (int i = threadIdx.x; i < 1024; i += blockDim.x) s_g[i] = d_g2[i];
-    fill_sign_table(s_sg);
     __syncthreads();
 
     const int chunks = n_out / (8 * RPW);
@@ -480,8 +466,8 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
         float4 xr[NSB][2];
 #pragma unroll
         for (int s = 0; s < NSB; ++s) {
-            xr[s][0] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8);
-            xr[s][1] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8 + 4);
+            xr[s][0] = __ldg(reinterpret_cast<const float4*>(hx + s * 256 + lane * 8));
+            xr[s][1] = __ldg(reinterpret_cast<const float4*>(hx + s * 256 + lane * 8 + 4));
         }
         const int row0 = (chunk * 8 + warp) * RPW;
         float acc[RPW];
@@ -492,12 +478,13 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
 #pragma unroll
             for (int s = 0; s < NSB; ++s) {
                 const uint8_t* sb = wr + s * 82;
-                const float d = h2f_u16(sb);
-                const uint32_t qs = sb[2 + lane], sg = sb[34 + lane], qh = sb[66 + ib32], sc = sb[74 + ib32];
+                const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(sb))));
+                const uint32_t qs = __ldg(sb + 2 + lane), sg = __ldg(sb + 34 + lane);
+                const uint32_t qh = __ldg(sb + 66 + ib32), sc = __ldg(sb + 74 + ib32);
                 const uint32_t idx = qs | ((qh << sh_qh) & 0x300u);
                 const uint2 g = reinterpret_cast<const uint2*>(s_g)[idx];
-                const uint4 m = s_sg[sg];
-                const uint32_t w0 = (g.x ^ m.z) + m.x, w1 = (g.y ^ m.w) + m.y;
+                const uint32_t ml = sign_bytes(sg), mh = sign_bytes(sg >> 4);
+                const uint32_t w0 = (g.x ^ (ml * 0xFFu)) + ml, w1 = (g.y ^ (mh * 0xFFu)) + mh;
                 float p = dot4(w0, xr[s][0], 0.f);
                 p = dot4(w1, xr[s][1], p);
                 const float dl = d * (0.5f + static_cast<float>((sc >> sh_nib) & 15u)) * 0.25f;
@@ -674,7 +661,7 @@ __device__ __forceinline__ float decode_dot_iq3xxs(const uint8_t* sb, int ib32, 
 }
 
 template <int RPW>
-__global__ void __launch_bounds__(256, EXP_GU_BLK)
+__global__ void __launch_bounds__(256, 3)
     gate_up_iq3xxs_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu, uint64_t expert_bytes,
                           const int32_t* __restrict__ ids, const float* __restrict__ x, float* __restrict__ h, int n_out,
                           int n_sel, int slots_per_row, int x_stride, const int32_t* __restrict__ order) {
@@ -684,8 +671,6 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
     __shared__ uint4 s_sg[256];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ib32 = lane >> 2, l = lane & 3;
-    float4 xr[NSB][2];
-    int xrow = -1;
     s_g[threadIdx.x] = d_g3xxs[threadIdx.x];
     if (threadIdx.x < 128) s_ks[threadIdx.x] = d_ksigns_e[threadIdx.x];
     fill_sign_table(s_sg);
@@ -700,25 +685,24 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
         const uint64_t eoff = static_cast<uint64_t>(sid) * expert_bytes;
         const int row0 = (chunk * 8 + warp) * RPW;
         const int want = slots_per_row > 0 ? slot / slots_per_row : 0;
-        if (want != xrow) {
-            xrow = want;
-            const float* xp = x + static_cast<int64_t>(want) * x_stride;
-#pragma unroll
-            for (int s = 0; s < NSB; ++s) {
-                xr[s][0] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
-                xr[s][1] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
-            }
-        }
+        const float* xp = x + static_cast<int64_t>(want) * x_stride;
+
         float acc[2 * RPW];
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) {
+        for (int k = 0; k < 2 * RPW; ++k) acc[k] = 0.f;
+
+        // Loop order s -> r -> z keeps only one super-block's x0/x1 live (8 regs vs 64 regs for xr[8][2]).
 #pragma unroll
-            for (int z = 0; z < 2; ++z) {
-                const uint8_t* wr = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB;
-                float a = 0.f;
+        for (int s = 0; s < NSB; ++s) {
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
 #pragma unroll
-                for (int s = 0; s < NSB; ++s) a += decode_dot_iq3xxs(wr + s * BS, ib32, l, s_g, s_ks, s_sg, xr[s][0], xr[s][1]);
-                acc[2 * r + z] = a;
+            for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    const uint8_t* sb = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB + s * BS;
+                    acc[2 * r + z] += decode_dot_iq3xxs(sb, ib32, l, s_g, s_ks, s_sg, x0, x1);
+                }
             }
         }
         const float v = rscatter<2 * RPW, 16>(acc, lane);
@@ -729,18 +713,16 @@ __global__ void __launch_bounds__(256, EXP_GU_BLK)
 }
 
 template <int RPW>
-__global__ void __launch_bounds__(256, EXP_DN_BLK)
+__global__ void __launch_bounds__(256, 4)
     down_iq3xxs_kernel(const uint8_t* __restrict__ Wd, uint64_t expert_bytes, const int32_t* __restrict__ ids,
                        const float* __restrict__ h, float* __restrict__ y, int n_out, int n_sel, const int32_t* __restrict__ order) {
     constexpr int NSB = 2, BS = 98, RB = NSB * BS;
     __shared__ uint32_t s_g[256];
     __shared__ uint8_t s_ks[128];
-    __shared__ uint4 s_sg[256];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ib32 = lane >> 2, l = lane & 3;
     s_g[threadIdx.x] = d_g3xxs[threadIdx.x];
     if (threadIdx.x < 128) s_ks[threadIdx.x] = d_ksigns_e[threadIdx.x];
-    fill_sign_table(s_sg);
     __syncthreads();
 
     const int chunks = n_out / (8 * RPW);
@@ -754,8 +736,8 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
         float4 xr[NSB][2];
 #pragma unroll
         for (int s = 0; s < NSB; ++s) {
-            xr[s][0] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8);
-            xr[s][1] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8 + 4);
+            xr[s][0] = __ldg(reinterpret_cast<const float4*>(hx + s * 256 + lane * 8));
+            xr[s][1] = __ldg(reinterpret_cast<const float4*>(hx + s * 256 + lane * 8 + 4));
         }
         const int row0 = (chunk * 8 + warp) * RPW;
         float acc[RPW];
@@ -764,7 +746,22 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
             const uint8_t* wr = wbase + static_cast<uint64_t>(row0 + r) * RB;
             float a = 0.f;
 #pragma unroll
-            for (int s = 0; s < NSB; ++s) a += decode_dot_iq3xxs(wr + s * BS, ib32, l, s_g, s_ks, s_sg, xr[s][0], xr[s][1]);
+            for (int s = 0; s < NSB; ++s) {
+                const uint8_t* sb = wr + s * BS;
+                const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(sb))));
+                const uint8_t* tail = sb + 66 + 4 * ib32;
+                const uint32_t word = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(tail))) |
+                                      (static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(tail + 2))) << 16);
+                const uint32_t sg = s_ks[(word >> (7 * l)) & 127u];
+                const uint32_t g1 = s_g[__ldg(sb + 2 + ib32 * 8 + 2 * l)];
+                const uint32_t g2 = s_g[__ldg(sb + 2 + ib32 * 8 + 2 * l + 1)];
+                const uint32_t ml = sign_bytes(sg), mh = sign_bytes(sg >> 4);
+                const uint32_t w0 = (g1 ^ (ml * 0xFFu)) + ml, w1 = (g2 ^ (mh * 0xFFu)) + mh;
+                float p = dot4(w0, xr[s][0], 0.f);
+                p = dot4(w1, xr[s][1], p);
+                const float db = d * (0.5f + static_cast<float>(word >> 28)) * 0.5f;
+                a = fmaf(db, p, a);
+            }
             acc[r] = a;
         }
         const float v = rscatter<RPW, 16>(acc, lane);
@@ -923,13 +920,15 @@ bool gemv_experts_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_
     }
     if (g_scale || u_scale) return false;
     if (type == kIQ2_S) {
-        gate_up_iq2s_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
-                                                       ids, x, h, n_out, n_sel, slots_per_row, x_stride, order);
+        const int g2 = items < 3 * sm_count() ? items : 3 * sm_count();
+        gate_up_iq2s_kernel<RPW><<<g2, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
+                                                   ids, x, h, n_out, n_sel, slots_per_row, x_stride, order);
         return cudaGetLastError() == cudaSuccess;
     }
     if (type == kIQ3_S) {
-        gate_up_iq3s_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
-                                                       ids, x, h, n_out, n_sel, slots_per_row, x_stride, order);
+        const int g3 = items < 3 * sm_count() ? items : 3 * sm_count();
+        gate_up_iq3s_kernel<RPW><<<g3, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
+                                                   ids, x, h, n_out, n_sel, slots_per_row, x_stride, order);
         return cudaGetLastError() == cudaSuccess;
     }
     if (type == kIQ2_XXS) {
@@ -943,8 +942,9 @@ bool gemv_experts_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_
         return cudaGetLastError() == cudaSuccess;
     }
     if (type == kIQ3_XXS) {
-        gate_up_iq3xxs_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
-                                                          ids, x, h, n_out, n_sel, slots_per_row, x_stride, order);
+        const int bx = items < 3 * sm_count() ? items : 3 * sm_count();
+        gate_up_iq3xxs_kernel<RPW><<<bx, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
+                                                      ids, x, h, n_out, n_sel, slots_per_row, x_stride, order);
         return cudaGetLastError() == cudaSuccess;
     }
     if (type == kIQ1_S) {
@@ -981,12 +981,13 @@ bool gemv_experts_down_fast(uint32_t type, const void* W, uint64_t expert_bytes,
         return false;
     }
     if (n_in != 512 || d_scale) return false;
+    const int blocks4 = items < 4 * sm_count() ? items : 4 * sm_count();
     if (type == kIQ3_S) {
-        down_iq3s_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel, order);
+        down_iq3s_kernel<RPW><<<blocks4, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel, order);
         return cudaGetLastError() == cudaSuccess;
     }
     if (type == kIQ2_S) {
-        down_iq2s_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel, order);
+        down_iq2s_kernel<RPW><<<blocks4, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel, order);
         return cudaGetLastError() == cudaSuccess;
     }
     if (type == kIQ2_XXS) {
@@ -998,7 +999,7 @@ bool gemv_experts_down_fast(uint32_t type, const void* W, uint64_t expert_bytes,
         return cudaGetLastError() == cudaSuccess;
     }
     if (type == kIQ3_XXS) {
-        down_iq3xxs_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel, order);
+        down_iq3xxs_kernel<RPW><<<blocks4, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel, order);
         return cudaGetLastError() == cudaSuccess;
     }
     return false;

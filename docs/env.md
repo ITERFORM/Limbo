@@ -74,6 +74,8 @@ q4e prefill: full attention: index 29 ms, dense 1 ms, sparse 1224 ms
 | `LIMBO_GEMV_Q5K_FAST` | `1` (on) | `0`, `1` | Use L1-broadcast multi-row `Q5_K` GEMV (`gemv_q5k_ldg_k`, `n_out >= 1024`, `C = 1..16`). | `src/cuda/gemv.cu` |
 | `LIMBO_GEMV_Q4K_FAST` | `1` (on) | `0`, `1` | Use L1-broadcast multi-row `Q4_K` GEMV (`gemv_q4k_ldg_k`, `n_out >= 1024`, `C = 1..16`, non-frag fallback). | `src/cuda/gemv.cu` |
 | `LIMBO_GEMV_IQ4XS_FAST` | `1` (on) | `0`, `1` | Use L1-broadcast multi-row `IQ4_XS` GEMV (`gemv_iq4xs_ldg_k`, `n_out >= 1024`, `C = 1..16`, non-frag fallback). | `src/cuda/gemv.cu` |
+| `LIMBO_GEMV_BF16_FAST` | `1` (on) | `0`, `1` | Use L1-broadcast multi-row `BF16` GEMV (`gemv_bf16_ldg_k`, `n_out >= 256`, `C = 1..16`, non-frag fallback). | `src/cuda/gemv.cu` |
+| `LIMBO_GEMV_Q8_0_FAST` | `1` (on) | `0`, `1` | Use L1-broadcast multi-row `Q8_0` GEMV (`gemv_q8_0_ldg_k`, `n_out >= 256`, `C = 1..16`, non-frag fallback). | `src/cuda/gemv.cu` |
 | `LIMBO_GEMV_R4_COLS` | `2` | int | Minimum columns to enable 4-rows-per-warp GEMV. | `src/cuda/gemv.cu` |
 | `LIMBO_GEMV_R4_ROWS` | `2048` | int | Minimum rows to enable 4-rows-per-warp GEMV. | `src/cuda/gemv.cu` |
 | `LIMBO_NARROW` | — | — | Narrow-matrix GEMV tuning switch. | `src/cuda/gemv.cu` |

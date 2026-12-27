@@ -62,13 +62,12 @@ limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4
 ### Best-practice start — 256K context + max resident experts (every arg explained)
 
 ```bash
-LIMBO_Q4E_HUGEPAGE=1 LIMBO_Q4E_HEADROOM_MB=256 LIMBO_Q4E_HYST=0.1 LIMBO_Q4E_DECAY=0.92 LIMBO_Q4E_DMA_MIN=3 \
+LIMBO_Q4E_HUGEPAGE=1 LIMBO_Q4E_DECAY=0.92 LIMBO_Q4E_DMA_MIN=3 \
 limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 \
     --ctx 262144 \
     --kv limbus \
     --prefill-planes 2 \
-    --slots 2 \
-    --checkpoints 4 \
+    --slots auto \
     --vram-reserve-mib 256 \
     --spec dflash \
     --draft-quant bf16 \
@@ -81,6 +80,8 @@ limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 \
     --temperature 0.666 \
     -v
 ```
+
+> `--slots auto` and checkpoints (`max(8, 2 * slots)`, with spacing-aware eviction keeping mid-context anchors across the full 256K window) are sized automatically to your GPU & host RAM (`<= 4` slots on `<= 16 GB` VRAM / `<= 32 GB` RAM at 256K, `8+` above), and the Q4E expert slab fills every remaining byte right up to `--vram-reserve-mib`.
 
 > **Limbus vs Q8 host-spill at 256K (16 GB VRAM, measured live on `4220065` / `9b58be6`):**
 > - **Default 2-slot (`--kv auto` / `--kv limbus`, no `--kv-resident`):** Entire 256K KV stays in VRAM (**1.57 GiB** vs ~3.4 GiB Q8 / ~5.6 GiB F16) with exact FP16 sink `[0..128)` + exact FP16 recent ring, zero PCIe KV spills, **5,000 resident NVFP4 experts** alongside BF16 DFlash2 + 2 slots + 4 checkpoints (**83.4 tok/s** solo decode, **96.0%** drafts kept, **3/3** Inception escapes, **0** cross-slot bleed).

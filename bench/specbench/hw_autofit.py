@@ -338,7 +338,7 @@ def _kv_mib_per_1k_ctx(arch: str, fmt: str) -> float:
     base_f16 = 64.0 if arch in ("qwen4exp", "qwen35moe") else 96.0
     if arch == "inkling2_loop":
         base_f16 = 192.0
-    mult = {"f16": 1.0, "q8": 0.52, "q4": 0.28}.get(fmt, 1.0)
+    mult = {"f16": 1.0, "q8": 0.52, "limbus": 0.31, "q4": 0.28}.get(fmt, 1.0)
     return base_f16 * mult
 
 
@@ -396,7 +396,9 @@ def build_autofit_plan(
     kv_budget_mib = max(128.0, avail_mib - model_vram_mib - 384.0)
 
     kv_order = ["f16", "q8"] if min_kv == "q8" else (["f16"] if min_kv == "f16" else ["f16", "q8", "q4"])
-    if arch in ("qwen4exp", "inkling2_loop"):
+    if arch == "qwen4exp":
+        kv_order = ["limbus", "q8", "f16"] if target_ctx >= 131072 else ["f16", "q8", "limbus"]
+    elif arch == "inkling2_loop":
         kv_order = [k for k in kv_order if k != "q4"]
 
     chosen_kv = kv_order[-1]
@@ -421,6 +423,8 @@ def build_autofit_plan(
     else:
         prefill_planes = 2
 
+    # Constrained tier (<=16 GiB VRAM or <=32 GiB host RAM at 256K): cap at 4 slots; >16 GiB VRAM & >32 GiB RAM: 8 slots.
+    constrained_256k = (hw.vram_total_mib <= 16896 or hw.ram_total_mib <= 33792)
     if hw.vram_total_mib <= 6144:
         slots = 1
         draft_quant = "q8"
@@ -428,9 +432,13 @@ def build_autofit_plan(
         spec = "off" if hw.vram_total_mib <= 3072 else "auto"
         pruned += ["--slots"]
         reasons.append(f"low VRAM ({hw.vram_total_mib} MiB): slots=1, embd in host RAM")
-    elif hw.vram_total_mib >= 16000:
-        slots = 2 if tiered_moe else 4
+    elif not constrained_256k:
+        slots = 8
         draft_quant = "native" if hw.major >= 8 else "bf16"
+        spec = "auto"
+    elif hw.vram_total_mib >= 12000:
+        slots = 4
+        draft_quant = "bf16" if arch == "qwen4exp" else ("native" if hw.major >= 8 else "bf16")
         spec = "auto"
     else:
         slots = 1 if tiered_moe else 2
@@ -450,7 +458,7 @@ def build_autofit_plan(
         reasons.append("CPU lacks AVX2: portable scalar lane enabled")
 
     threads = max(4, hw.cpu_logical - 2) if hw.cpu_logical >= 8 else max(1, hw.cpu_logical)
-    checkpoints = 4 if (tiered_moe and hw.vram_total_mib <= 16384) else 8
+    checkpoints = max(8, 2 * slots)
     kv_resident = 16384 if (arch == "qwen4exp" and tiered_moe and chosen_kv == "q8" and chosen_ctx >= 32768) else 0
     if kv_resident > 0:
         reasons.append(f"tiered Q4E Q8 KV: kv_resident={kv_resident} keeps hot KV in VRAM and spills cold pages to RAM for more resident experts")

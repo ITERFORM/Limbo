@@ -1175,25 +1175,44 @@ void Service::release_ckpts(Slot& s, int above_pos) {
 
 // A free slot, or one taken from the checkpoint that is worth least: the oldest plain one, then the oldest user-turn
 // head but the newest (a new head may replace even that one: it is the newer). The root is never taken. Slots of the
-// other slots are only taken when this one has nothing to give.
-int Service::acquire_snap(Slot& s, Kind kind) {
+// other slots are only taken when this one has nothing to give. Plain checkpoints are evicted by smallest merged gap
+// (spacing-aware / logarithmic retention) so long prompts keep mid-context anchors instead of clumping at the tail.
+int Service::acquire_snap(Slot& s, Kind kind, size_t new_pos) {
     if (!free_snaps_.empty()) {
         const int k = free_snaps_.back();
         free_snaps_.pop_back();
         return k;
     }
     auto victim = [&](Slot& x, bool may_take_newest_head) -> int {  // index into x.ck, or -1
-        int old_plain = -1, old_head = -1, new_head = -1;
+        int best_plain = -1, old_head = -1, new_head = -1;
+        size_t best_gap = SIZE_MAX;
+        // Sorted positions of all checkpoints in x (plus new_pos when evicting from the target slot).
+        std::vector<size_t> pos_sorted;
+        pos_sorted.reserve(x.ck.size() + 1);
+        for (const Ckpt& c : x.ck) pos_sorted.push_back(size_t(c.pos));
+        if (&x == &s) pos_sorted.push_back(new_pos);
+        std::sort(pos_sorted.begin(), pos_sorted.end());
+        pos_sorted.erase(std::unique(pos_sorted.begin(), pos_sorted.end()), pos_sorted.end());
+
         for (size_t i = 0; i < x.ck.size(); ++i) {
             const Ckpt& c = x.ck[i];
             if (c.kind == Kind::Plain) {
-                if (old_plain < 0 || c.stamp < x.ck[size_t(old_plain)].stamp) old_plain = int(i);
+                const size_t p = size_t(c.pos);
+                auto it = std::lower_bound(pos_sorted.begin(), pos_sorted.end(), p);
+                const size_t prev_p = (it != pos_sorted.begin()) ? *(it - 1) : 0;
+                const size_t next_p = (it != pos_sorted.end() && (it + 1) != pos_sorted.end()) ? *(it + 1) : p;
+                const size_t merged_gap = (next_p > prev_p) ? (next_p - prev_p) : 0;
+                if (best_plain < 0 || merged_gap < best_gap ||
+                    (merged_gap == best_gap && c.stamp < x.ck[size_t(best_plain)].stamp)) {
+                    best_plain = int(i);
+                    best_gap = merged_gap;
+                }
             } else if (c.kind == Kind::Head) {
                 if (old_head < 0 || c.stamp < x.ck[size_t(old_head)].stamp) old_head = int(i);
                 if (new_head < 0 || c.stamp > x.ck[size_t(new_head)].stamp) new_head = int(i);
             }
         }
-        if (old_plain >= 0) return old_plain;
+        if (best_plain >= 0) return best_plain;
         if (old_head >= 0 && old_head != new_head) return old_head;
         return old_head >= 0 && may_take_newest_head ? old_head : -1;
     };
@@ -1214,7 +1233,7 @@ int Service::acquire_snap(Slot& s, Kind kind) {
 void Service::take_ckpt(Slot& s, size_t pos, Kind kind) {
     for (const Ckpt& c : s.ck)
         if (size_t(c.pos) == pos) return;
-    const int slot = acquire_snap(s, kind);
+    const int slot = acquire_snap(s, kind, pos);
     if (slot < 0) {
         vline("slot", vlog::fmt("checkpoint @%s (%s) skipped: no snapshot slot free and none worth taking", vlog::thou(long(pos)).c_str(), kind_name(kind)), vlog::Tone::Warn);
         return;
@@ -3003,7 +3022,21 @@ Task Service::run(Job& j) {
 // ---- the server's main ----------------------------------------------------------------------------
 
 namespace {
-constexpr int kAutoSlots = 8;  // --slots auto, and the GPU default: as many as fit, up to this
+constexpr int kAutoSlots = 8;  // --slots auto, and the GPU default on >32 GiB hosts
+
+int auto_slots_for_host(int ctx) {
+    // On <=32 GiB host RAM at long context (>=131K), cap auto slots to 4 so checkpoints & experts stay balanced.
+    uint64_t ram_kb = 0;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof line, f)) {
+            if (std::sscanf(line, "MemTotal: %llu kB", reinterpret_cast<unsigned long long*>(&ram_kb)) == 1) break;
+        }
+        std::fclose(f);
+    }
+    const bool constrained_ram = (ram_kb > 0 && ram_kb <= 34603008ULL);  // <= 33 GiB
+    return (constrained_ram && ctx >= 131072) ? 4 : kAutoSlots;
+}
 
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop.store(true); }
@@ -3118,7 +3151,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (is("--checkpoints") && (v = val())) { o.cfg.checkpoints = std::atoi(v); checkpoints_set = true; set_fields.insert("cfg.checkpoints"); }
         else if (is("--checkpoint-gap") && (v = val())) { o.cfg.checkpoint_gap = std::atoi(v); set_fields.insert("cfg.checkpoint_gap"); }
         else if ((is("--slots") || is("--sessions") || is("--parallel") || is("-np")) && (v = val())) {
-            o.cfg.slots = std::string(v) == "auto" ? kAutoSlots : std::atoi(v); slots_set = true; set_fields.insert("cfg.slots");
+            o.cfg.slots = std::string(v) == "auto" ? 0 : std::atoi(v); slots_set = true; set_fields.insert("cfg.slots");
         }
         else if (is("--vram-reserve-mib") && (v = val())) { o.cfg.vram_reserve_mib = std::atoi(v); set_fields.insert("cfg.vram_reserve_mib"); }
         else if (is("--mmproj") && (v = val())) { o.cfg.mmproj = v; set_fields.insert("cfg.mmproj"); }
@@ -3166,8 +3199,9 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
                      o.loopcd_omega);
         return 2;
     }
-    if (!slots_set && spec.gpu) o.cfg.slots = kAutoSlots;  // as many conversations as the card holds, up to eight
-    if (!checkpoints_set && o.cfg.slots <= 64) o.cfg.checkpoints = std::max(o.cfg.checkpoints, 2 * o.cfg.slots);  // two per slot
+    if ((!slots_set || o.cfg.slots == 0) && spec.gpu) o.cfg.slots = auto_slots_for_host(o.ctx);
+    if (o.cfg.slots == 0) o.cfg.slots = 1;
+    if (!checkpoints_set && o.cfg.slots <= 64) o.cfg.checkpoints = std::max(8, 2 * o.cfg.slots);  // >= 8, two per slot
     if (spec.gpu && o.loopcd_ref_iter < 1) {
         std::fprintf(stderr, "%s: --loopcd-ref-iter takes a loop iteration of at least 1, not %d\n", spec.prog, o.loopcd_ref_iter);
         return 2;

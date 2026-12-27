@@ -508,7 +508,7 @@ private:
     // The steady router (phase A): route(), plus a sticky band home -- a request that names a band prefers the slot
     // already home to that band when it can reuse anything beyond the opening, and claims the chosen slot when it runs.
     int route_admit(const http::Request& rq, const std::vector<int32_t>& toks, size_t opening, int id_slot, const char** how, int band);
-    int acquire_snap(Slot& s, Kind kind);
+    int acquire_snap(Slot& s, Kind kind, size_t new_pos);
     void release_ckpts(Slot& s, int above_pos);  // gives back every checkpoint with pos > above_pos (-1: all)
     void take_ckpt(Slot& s, size_t pos, Kind kind);
     // A prime (max_tokens 1) that stops reading because another request waits: the slot keeps its tape, the client gets a 503 to retry.
