@@ -86,7 +86,10 @@ bool dispatch_dense(int nt, uint32_t type, const Args& a, int n_out, int T, cuda
         return nt == 3 ? dispatch_type<3, 32, MODE>(type, a, grid, s) : dispatch_type<2, 32, MODE>(type, a, grid, s);
     }
     const dim3 grid(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>((T + 63) / 64));
-    return nt == 1 ? dispatch_type<1, 64, MODE>(type, a, grid, s) : dispatch_type<2, 64, MODE>(type, a, grid, s);
+    if (nt == 1) return dispatch_type<1, 64, MODE>(type, a, grid, s);
+    if (dispatch_type<2, 64, MODE>(type, a, grid, s)) return true;
+    const dim3 grid32(static_cast<unsigned>((n_out + kBN - 1) / kBN), static_cast<unsigned>((T + 31) / 32));
+    return dispatch_type<2, 32, MODE>(type, a, grid32, s);
 }
 
 
