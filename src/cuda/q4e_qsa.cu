@@ -287,8 +287,13 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
     const int c = blockIdx.x, kh = blockIdx.y, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int G = n_head / n_kv, nthr = blockDim.x;
     __half* skv = reinterpret_cast<__half*>(sm);                                       // [CHUNK][kVS]
+#if __CUDA_ARCH__ >= 700
+    __half2* sqh = reinterpret_cast<__half2*>(sm + size_t(CHUNK) * kVS * sizeof(__half));  // [G][kHD/2]
+    float* sp = reinterpret_cast<float*>(sqh + size_t(G) * (kHD / 2));                     // [G][CHUNK]
+#else
     float* sq = reinterpret_cast<float*>(sm + size_t(CHUNK) * kVS * sizeof(__half));   // [G][kHD]
     float* sp = sq + size_t(G) * kHD;                                                  // [G][CHUNK]
+#endif
     int64_t* spos = reinterpret_cast<int64_t*>(sp + size_t(G) * CHUNK);                // [CHUNK] K row offsets
     int64_t* svb = spos + CHUNK;                                                       // [CHUNK] V page + position
     const int pos = pos0[0] + t, nv = (pos + 1) / kp;
@@ -296,7 +301,14 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
     const int n_cells = plain ? pos + 1 : n_top * kp + (pos + 1 - nv * kp);
     if (c * kPart >= n_cells) return;   // the combine reads only the row's own partials
     const int32_t* sl = sel + size_t(t) * n_top;
+#if __CUDA_ARCH__ >= 700
+    for (int i = threadIdx.x; i < G * (kHD / 2); i += nthr) {
+        const float2 qv = *reinterpret_cast<const float2*>(q + (size_t(t) * n_head + size_t(kh) * G) * kHD + 2 * i);
+        sqh[i] = __floats2half2_rn(qv.x, qv.y);
+    }
+#else
     for (int i = threadIdx.x; i < G * kHD; i += nthr) sq[i] = q[(size_t(t) * n_head + size_t(kh) * G) * kHD + i];
+#endif
     const int h = kh * G + w;
     constexpr int kCpl = CHUNK / 32;   // cells a lane scores
     float m_run = -INFINITY, s_run = 0.0f, num[8] = {};
@@ -339,6 +351,26 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         float sc[kCpl];
         float m = -INFINITY;
         if (w < G) {
+#if __CUDA_ARCH__ >= 700
+            const __half2* qh2 = sqh + w * (kHD / 2);
+            __half2 ah[kCpl];
+#pragma unroll
+            for (int k = 0; k < kCpl; ++k) ah[k] = __float2half2_rn(0.0f);
+            const __half2* kr = reinterpret_cast<const __half2*>(skv + lane * kKS);
+#pragma unroll 4
+            for (int d2 = 0; d2 < kHD / 2; ++d2) {
+                const __half2 qv = qh2[d2];
+#pragma unroll
+                for (int k = 0; k < kCpl; ++k) ah[k] = __hfma2(qv, kr[k * 32 * (kKS / 2) + d2], ah[k]);
+            }
+            float a0[kCpl], a1[kCpl];
+#pragma unroll
+            for (int k = 0; k < kCpl; ++k) {
+                const float2 af = __half22float2(ah[k]);
+                a0[k] = af.x;
+                a1[k] = af.y;
+            }
+#else
             const float2* qh = reinterpret_cast<const float2*>(sq + w * kHD);
             float a0[kCpl] = {}, a1[kCpl] = {};
             const __half2* kr = reinterpret_cast<const __half2*>(skv + lane * kKS);
@@ -352,6 +384,7 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
                     a1[k] = fmaf(qv.y, kf.y, a1[k]);
                 }
             }
+#endif
 #pragma unroll
             for (int k = 0; k < kCpl; ++k) {
                 sc[k] = lane + 32 * k < nc ? (a0[k] + a1[k]) * scale : -INFINITY;
@@ -363,14 +396,17 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         __syncthreads();   // K is read: the buffer takes V
         // cells come in runs of 4 consecutive positions from a multiple of 4 (a block, the plain prefix, the tail),
         // inside one page: a run's V for one dim is 8 bytes
-        if (kq) {   // a Q8 V row is the cell's 256 dims: consecutive threads take consecutive dims of one row
-            for (int idx = threadIdx.x; idx < CHUNK * kHD; idx += nthr) {
-                const int i = idx / kHD, d = idx % kHD;
-                if (i >= nc) continue;
+        if (kq) {   // vectorized uint2 Q8 V load: 8 dims per thread, 1 scale per 8 dims (8x fewer transactions)
+            for (int i = w; i < nc; i += G) {
                 const int64_t enc = spos[i];
                 const bool oh = (enc < 0);
                 const int64_t row = oh ? (-1 - enc) : enc;
-                skv[i * kVS + d] = __float2half_rn(float((oh ? hvq : vq)[row * kHD + d]) * __half2float(__ushort_as_half((oh ? hvs : vs)[row * (kHD / 32) + d / 32])));
+                const uint2 raw = *reinterpret_cast<const uint2*>((oh ? hvq : vq) + row * kHD + lane * 8);
+                const float d = __half2float(__ushort_as_half((oh ? hvs : vs)[row * (kHD / 32) + (lane >> 2)]));
+                const int8_t* c8 = reinterpret_cast<const int8_t*>(&raw);
+                __half2* dst = reinterpret_cast<__half2*>(skv + i * kVS + lane * 8);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) dst[j] = __floats2half2_rn(float(c8[2 * j]) * d, float(c8[2 * j + 1]) * d);
             }
         }
         for (int idx = threadIdx.x; !kq && idx < (CHUNK / 4) * kHD; idx += nthr) {
