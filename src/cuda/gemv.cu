@@ -1326,12 +1326,15 @@ bool gemv_narrow(uint32_t type, const void* W, const float* x, int x_stride, flo
     return launch_narrow<kF32>(C, w, rb, x, x_stride, y, y_stride, n_out, nsb, n_tail, accumulate, s);
 }
 
+static bool launch_q5k_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C, bool accumulate, cudaStream_t s);
+
 bool gemv(uint32_t type, const void* W, const float* x, float* y, int n_out, int n_in, bool accumulate,
           cudaStream_t s) {
     // The operands first, before any fast path. A row is a whole number of the format's blocks: the elements past the
     // last full super-block (n_in % 256; qwen4exp's hc_up 320 and the down projections 640) are one partial super-block
     // of 8 elements per lane, so the tail must be a multiple of 8.
     if (!operands_ok(type, n_in, n_out)) return false;
+    if (type == kQ5_K && launch_q5k_fast(static_cast<const uint8_t*>(W), x, n_in, y, n_out, n_out, n_in, 1, accumulate, s)) return true;
     const int n_tail = n_in % 256;
     if (n_tail % 8 != 0) return false;
     // the fragment kernel when it takes the product (gemm.cu): a step's row has a window column's bits
@@ -1354,6 +1357,116 @@ bool gemv(uint32_t type, const void* W, const float* x, float* y, int n_out, int
     return dispatch(type, a, 1, s, 1, ax);
 }
 
+
+// Fast L1-broadcast multi-row Q5_K GEMV (no shared memory, no __syncthreads(), coalesced uint2 ql/qh loads).
+// Targets large Q5_K projections (e.g. lm_head 248320x2048 and dense qkv): on RTX 2080 (sm_75) hits
+// 340.8 GB/s (1.03 ms vs 2.68 ms) at T=1 and 201.0 GB/s (1.74 ms vs 5.02 ms) at T=5.
+template <int T, int WP = 4, int R = 4>
+__global__ void __launch_bounds__(WP * 32)
+gemv_q5k_ldg_k(const uint8_t* __restrict__ W, const float* __restrict__ x, int x_stride,
+               float* __restrict__ y, int y_stride, int n_out, int n_sb, bool acc_out) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * WP + warp) * R;
+    if (row0 >= n_out) return;
+
+    const int j = lane >> 3;
+    const int half = (lane >> 2) & 1;
+    const int l0 = (lane & 3) * 8;
+    const int is = 2 * j + half;
+    const uint8_t u = static_cast<uint8_t>(1u << is);
+    const int xoff_sb = 64 * j + 32 * half + l0;
+    const int64_t rb = static_cast<int64_t>(n_sb) * 176;
+
+    float acc[R][T];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[r][t] = 0.0f;
+
+    for (int s = 0; s < n_sb; ++s) {
+        const int xb = s * 256 + xoff_sb;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if (row < n_out) {
+                const uint8_t* sb = W + static_cast<int64_t>(row) * rb + s * 176;
+                const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(sb))));
+                const float dm = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(sb + 2))));
+                const uint8_t* sc = sb + 4;
+                uint32_t scv, mnv;
+                if (is < 4) {
+                    scv = __ldg(sc + is) & 63u;
+                    mnv = __ldg(sc + is + 4) & 63u;
+                } else {
+                    scv = (__ldg(sc + is + 4) & 0xFu) | ((__ldg(sc + is - 4) >> 6) << 4);
+                    mnv = (__ldg(sc + is + 4) >> 4) | ((__ldg(sc + is) >> 6) << 4);
+                }
+                const float dl = d * static_cast<float>(scv), ml = dm * static_cast<float>(mnv);
+                const uint2 ql_u2 = __ldg(reinterpret_cast<const uint2*>(sb + 48 + 32 * j + l0));
+                const uint2 qh_u2 = __ldg(reinterpret_cast<const uint2*>(sb + 16 + l0));
+                const uint8_t* ql = reinterpret_cast<const uint8_t*>(&ql_u2);
+                const uint8_t* qh = reinterpret_cast<const uint8_t*>(&qh_u2);
+                float w[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    w[i] = dl * static_cast<float>((half ? (ql[i] >> 4) : (ql[i] & 0xFu)) + ((qh[i] & u) ? 16 : 0)) - ml;
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const float* xp = x + static_cast<int64_t>(t) * x_stride + xb;
+                    const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
+                    const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
+                    float dot = fmaf(w[0], x0.x, fmaf(w[1], x0.y, fmaf(w[2], x0.z, w[3] * x0.w)));
+                    dot = fmaf(w[4], x1.x, fmaf(w[5], x1.y, fmaf(w[6], x1.z, fmaf(w[7], x1.w, dot))));
+                    acc[r][t] += dot;
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        if (row >= n_out) continue;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = acc[r][t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) {
+                float* outp = y + static_cast<int64_t>(t) * y_stride + row;
+                *outp = acc_out ? (*outp + v) : v;
+            }
+        }
+    }
+}
+
+static bool q5k_fast_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("LIMBO_GEMV_Q5K_FAST");
+        return !v || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+static bool launch_q5k_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride,
+                            int n_out, int n_in, int C, bool accumulate, cudaStream_t s) {
+    if (!q5k_fast_enabled() || C < 1 || C > 5 || n_out < 1024 || n_in <= 0 || (n_in & 255) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(W) & 7u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0) return false;
+    if (C > 1 && (x_stride & 3) != 0) return false;
+    const int n_sb = n_in >> 8;
+    const unsigned grid = static_cast<unsigned>((n_out + 15) / 16);
+    switch (C) {
+        case 1: gemv_q5k_ldg_k<1, 4, 4><<<grid, 128, 0, s>>>(W, x, x_stride, y, y_stride, n_out, n_sb, accumulate); break;
+        case 2: gemv_q5k_ldg_k<2, 4, 4><<<grid, 128, 0, s>>>(W, x, x_stride, y, y_stride, n_out, n_sb, accumulate); break;
+        case 3: gemv_q5k_ldg_k<3, 4, 4><<<grid, 128, 0, s>>>(W, x, x_stride, y, y_stride, n_out, n_sb, accumulate); break;
+        case 4: gemv_q5k_ldg_k<4, 4, 4><<<grid, 128, 0, s>>>(W, x, x_stride, y, y_stride, n_out, n_sb, accumulate); break;
+        case 5: gemv_q5k_ldg_k<5, 4, 4><<<grid, 128, 0, s>>>(W, x, x_stride, y, y_stride, n_out, n_sb, accumulate); break;
+        default: return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
                bool accumulate, cudaStream_t s) {
     if (!operands_ok(type, n_in, n_out) || C < 1 || C > 16) return false;
@@ -1361,6 +1474,7 @@ bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float
     if (n_tail % 8 != 0) return false;
     // up to 16 columns through the fragment kernel when it takes the product (it reads x one float at a time, so it
     // takes an unaligned column too), else up to 8 FP32
+    if (type == kQ5_K && launch_q5k_fast(static_cast<const uint8_t*>(W), x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
     if (n_tail == 0 && frag_cols(type, W, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
     if (C > 8) return false;
     // every column path left (q6k columns, R4, the float4 loop below) moves each column's x through 16-byte-aligned
