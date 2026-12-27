@@ -404,6 +404,7 @@ int env_int(const char* k, int d) {
 }
 // LIMBO_FRAG=0: FP32 kernels only; LIMBO_FRAG_NT: activation planes (1..3)
 const int g_frag_on = env_int("LIMBO_FRAG", 1);
+const int g_frag_min_c = std::max(1, env_int("LIMBO_FRAG_MIN_C", 1));
 const bool g_pf_frag = env_int("LIMBO_PF_FRAG", 1) != 0;   // prefill products on the fragment kernel
 const int g_frag_nt = std::min(3, std::max(1, env_int("LIMBO_FRAG_NT", 2)));
 const int g_frag_blocks = env_int("LIMBO_FRAG_BLOCKS", 272);   // blocks a product aims for before K is cut
@@ -564,7 +565,7 @@ bool frag_swiglu(uint32_t type, const void* W, const float* g, const float* u, f
 
 bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
                bool accumulate, cudaStream_t s) {
-    if (C < 1 || C > kFragMaxCols || n_out <= 0 || n_in <= 0) return false;
+    if (C < g_frag_min_c || C > kFragMaxCols || n_out <= 0 || n_in <= 0) return false;
     FragScratch f;
     if (!frag_scratch(type, n_in, n_out, s, &f)) return false;
     const int nt = g_frag_nt;
