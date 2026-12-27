@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cstdio>
+#include <cstdlib>
 #include <type_traits>
 
 #include "gemm_frag.cuh"
@@ -320,6 +321,40 @@ bool dispatch_moe_type(uint32_t type, const Args& a, dim3 grid, cudaStream_t s) 
     }
 }
 
+// Opt-in cp.async double-buffering (NBUF=2) for sm_80/sm_89+ MoE prefill tiles that fit <= 99 KiB.
+// Default off (set LIMBO_MOE_NBUF2=1 to enable for benchmarking on Ampere/Ada/Blackwell).
+bool moe_nbuf2_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("LIMBO_MOE_NBUF2");
+        if (!(v && v[0] == '1' && v[1] == '\0')) return false;
+        int dev = 0, maj = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        return maj >= 8;
+    }();
+    return on;
+}
+
+template <uint32_t TY, int NT, int BM, int MODE, int MT>
+bool launch_moe_nbuf2_if_fits(const Args& a, dim3 grid, cudaStream_t s) {
+    if constexpr (moe_total_smem_bytes<TY, NT, BM, MODE, 2>() <= 101376u) {
+        if (moe_nbuf2_enabled() && launch_moe<TY, NT, BM, MODE, 2, MT>(a, grid, s)) return true;
+        cudaGetLastError();
+    }
+    return launch_moe<TY, NT, BM, MODE, 1, MT>(a, grid, s);
+}
+
+template <int NT, int BM, int MODE, int MT>
+bool dispatch_moe_type_opt_nbuf2(uint32_t type, const Args& a, dim3 grid, cudaStream_t s) {
+    switch (type) {
+        case kIQ2_S: return launch_moe_nbuf2_if_fits<kIQ2_S, NT, BM, MODE, MT>(a, grid, s);
+        case kIQ3_S: return launch_moe_nbuf2_if_fits<kIQ3_S, NT, BM, MODE, MT>(a, grid, s);
+        case kQ6_K: return launch_moe_nbuf2_if_fits<kQ6_K, NT, BM, MODE, MT>(a, grid, s);
+        case kIQ3_XXS: return launch_moe_nbuf2_if_fits<kIQ3_XXS, NT, BM, MODE, MT>(a, grid, s);
+        default: return false;
+    }
+}
+
 
 template <int BM, int MODE, int NBUF, int MT>
 bool dispatch_frag(int nt, uint32_t type, const Args& a, dim3 grid, cudaStream_t s) {
@@ -370,8 +405,8 @@ bool dispatch_moe_type_split(int nt, int bm, int mode, int nbuf, int mt, uint32_
             if (nt == 3) return dispatch_moe_type<3, 16, kGateUp, 1, 2>(type, a, grid, s);
         } else if (bm == 32) {
             if (nt == 1) return dispatch_moe_type<1, 32, kGateUp, 1, 2>(type, a, grid, s);
-            if (nt == 2) return dispatch_moe_type<2, 32, kGateUp, 1, 2>(type, a, grid, s);
-            if (nt == 3) return dispatch_moe_type<3, 32, kGateUp, 1, 2>(type, a, grid, s);
+            if (nt == 2) return dispatch_moe_type_opt_nbuf2<2, 32, kGateUp, 2>(type, a, grid, s);
+            if (nt == 3) return dispatch_moe_type_opt_nbuf2<3, 32, kGateUp, 2>(type, a, grid, s);
         } else if (bm == 64) {
             if (nt == 1) return dispatch_moe_type<1, 64, kGateUp, 1, 2>(type, a, grid, s);
             if (nt == 2) return dispatch_moe_type<2, 64, kGateUp, 1, 2>(type, a, grid, s);
@@ -384,8 +419,8 @@ bool dispatch_moe_type_split(int nt, int bm, int mode, int nbuf, int mt, uint32_
             if (nt == 3) return dispatch_moe_type<3, 16, kStore, 1, 2>(type, a, grid, s);
         } else if (bm == 32) {
             if (nt == 1) return dispatch_moe_type<1, 32, kStore, 1, 2>(type, a, grid, s);
-            if (nt == 2) return dispatch_moe_type<2, 32, kStore, 1, 2>(type, a, grid, s);
-            if (nt == 3) return dispatch_moe_type<3, 32, kStore, 1, 2>(type, a, grid, s);
+            if (nt == 2) return dispatch_moe_type_opt_nbuf2<2, 32, kStore, 2>(type, a, grid, s);
+            if (nt == 3) return dispatch_moe_type_opt_nbuf2<3, 32, kStore, 2>(type, a, grid, s);
         } else if (bm == 64) {
             if (nt == 1) return dispatch_moe_type<1, 64, kStore, 1, 2>(type, a, grid, s);
             if (nt == 2) return dispatch_moe_type<2, 64, kStore, 1, 2>(type, a, grid, s);
