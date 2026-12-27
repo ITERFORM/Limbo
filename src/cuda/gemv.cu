@@ -1329,6 +1329,8 @@ bool gemv_narrow(uint32_t type, const void* W, const float* x, int x_stride, flo
 static bool launch_q5k_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C, bool accumulate, cudaStream_t s);
 static bool launch_q4k_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C, bool accumulate, cudaStream_t s);
 static bool launch_iq4xs_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C, bool accumulate, cudaStream_t s);
+static bool launch_bf16_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C, bool accumulate, cudaStream_t s);
+static bool launch_q8_0_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C, bool accumulate, cudaStream_t s);
 
 bool gemv(uint32_t type, const void* W, const float* x, float* y, int n_out, int n_in, bool accumulate,
           cudaStream_t s) {
@@ -1350,6 +1352,8 @@ bool gemv(uint32_t type, const void* W, const float* x, float* y, int n_out, int
         const auto* wf = static_cast<const uint8_t*>(W);
         if (type == kQ4_K && launch_q4k_fast(wf, x, n_in, y, n_out, n_out, n_in, 1, accumulate, s)) return true;
         if (type == kIQ4_XS && launch_iq4xs_fast(wf, x, n_in, y, n_out, n_out, n_in, 1, accumulate, s)) return true;
+        if (type == kBF16 && launch_bf16_fast(wf, x, n_in, y, n_out, n_out, n_in, 1, accumulate, s)) return true;
+        if (type == kQ8_0 && launch_q8_0_fast(wf, x, n_in, y, n_out, n_out, n_in, 1, accumulate, s)) return true;
     }
     GemvArgs a{};
     a.W = static_cast<const uint8_t*>(W);
@@ -1738,6 +1742,234 @@ static bool launch_iq4xs_fast(const uint8_t* W, const float* x, int x_stride, fl
     return cudaGetLastError() == cudaSuccess;
 }
 
+
+static bool bf16_fast_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("LIMBO_GEMV_BF16_FAST");
+        return !(v && v[0] ==  0 && v[1] == \0);
+    }();
+    return enabled;
+}
+
+static bool q8_0_fast_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("LIMBO_GEMV_Q8_0_FAST");
+        return !(v && v[0] == 0 && v[1] == \0);
+    }();
+    return enabled;
+}
+
+// Fast L1-broadcast multi-row BF16 GEMV (no shared memory, no __syncthreads(), coalesced uint4 loads).
+// Opt out with LIMBO_GEMV_BF16_FAST=0.
+template <int C_COLS, int WARPS, int R>
+__global__ void __launch_bounds__(WARPS * 32)
+gemv_bf16_ldg_k(const uint8_t* __restrict__ W, uint64_t rb,
+                const float* __restrict__ x, int x_stride,
+                float* __restrict__ y, int y_stride,
+                int n_out, int n_sb, bool acc) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * WARPS + warp) * R;
+    if (row0 >= n_out) return;
+    const int nrows = min(R, n_out - row0);
+
+    float sum[R][C_COLS];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c)
+            sum[r][c] = 0.0f;
+
+    const uint8_t* w0 = W + static_cast<uint64_t>(row0) * rb + (lane << 4);
+    const int xoff = lane << 3;
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const uint64_t sb_off = static_cast<uint64_t>(sb) * 512u;
+        float4 x0[C_COLS], x1[C_COLS];
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c) {
+            const float* xp = x + static_cast<int64_t>(c) * x_stride + (sb << 8) + xoff;
+            x0[c] = __ldg(reinterpret_cast<const float4*>(xp));
+            x1[c] = __ldg(reinterpret_cast<const float4*>(xp + 4));
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r >= nrows) break;
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(w0 + static_cast<uint64_t>(r) * rb + sb_off));
+            const float w_0 = __uint_as_float((v.x & 0xffffu) << 16);
+            const float w_1 = __uint_as_float(v.x & 0xffff0000u);
+            const float w_2 = __uint_as_float((v.y & 0xffffu) << 16);
+            const float w_3 = __uint_as_float(v.y & 0xffff0000u);
+            const float w_4 = __uint_as_float((v.z & 0xffffu) << 16);
+            const float w_5 = __uint_as_float(v.z & 0xffff0000u);
+            const float w_6 = __uint_as_float((v.w & 0xffffu) << 16);
+            const float w_7 = __uint_as_float(v.w & 0xffff0000u);
+#pragma unroll
+            for (int c = 0; c < C_COLS; ++c) {
+                float s_val = sum[r][c];
+                s_val = fmaf(w_0, x0[c].x, s_val);
+                s_val = fmaf(w_1, x0[c].y, s_val);
+                s_val = fmaf(w_2, x0[c].z, s_val);
+                s_val = fmaf(w_3, x0[c].w, s_val);
+                s_val = fmaf(w_4, x1[c].x, s_val);
+                s_val = fmaf(w_5, x1[c].y, s_val);
+                s_val = fmaf(w_6, x1[c].z, s_val);
+                s_val = fmaf(w_7, x1[c].w, s_val);
+                sum[r][c] = s_val;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= nrows) break;
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c) {
+            float v = sum[r][c];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) {
+                float* yp = y + static_cast<int64_t>(c) * y_stride + (row0 + r);
+                *yp = acc ? (*yp + v) : v;
+            }
+        }
+    }
+}
+
+// Fast L1-broadcast multi-row Q8_0 GEMV (no shared memory, no __syncthreads(), unaligned-safe int8 __ldg).
+// Q8_0 blocks are 34 B (only 2-byte aligned inside a row), so quant loads must stay byte-aligned safe.
+// Opt out with LIMBO_GEMV_Q8_0_FAST=0.
+template <int C_COLS, int WARPS, int R>
+__global__ void __launch_bounds__(WARPS * 32)
+gemv_q8_0_ldg_k(const uint8_t* __restrict__ W, uint64_t rb,
+                const float* __restrict__ x, int x_stride,
+                float* __restrict__ y, int y_stride,
+                int n_out, int n_sb, bool acc) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * WARPS + warp) * R;
+    if (row0 >= n_out) return;
+    const int nrows = min(R, n_out - row0);
+
+    float sum[R][C_COLS];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c)
+            sum[r][c] = 0.0f;
+
+    const int blk_off = (lane >> 2) * 34;
+    const int q_off = (lane & 3) * 8;
+    const int xoff = lane << 3;
+    const uint8_t* w0 = W + static_cast<uint64_t>(row0) * rb + blk_off;
+
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const uint64_t sb_off = static_cast<uint64_t>(sb) * 272u;
+        float4 x0[C_COLS], x1[C_COLS];
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c) {
+            const float* xp = x + static_cast<int64_t>(c) * x_stride + (sb << 8) + xoff;
+            x0[c] = __ldg(reinterpret_cast<const float4*>(xp));
+            x1[c] = __ldg(reinterpret_cast<const float4*>(xp + 4));
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r >= nrows) break;
+            const uint8_t* bp = w0 + static_cast<uint64_t>(r) * rb + sb_off;
+            const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(bp))));
+            const int8_t* qp = reinterpret_cast<const int8_t*>(bp + 2 + q_off);
+            const float w_0 = static_cast<float>(__ldg(qp + 0));
+            const float w_1 = static_cast<float>(__ldg(qp + 1));
+            const float w_2 = static_cast<float>(__ldg(qp + 2));
+            const float w_3 = static_cast<float>(__ldg(qp + 3));
+            const float w_4 = static_cast<float>(__ldg(qp + 4));
+            const float w_5 = static_cast<float>(__ldg(qp + 5));
+            const float w_6 = static_cast<float>(__ldg(qp + 6));
+            const float w_7 = static_cast<float>(__ldg(qp + 7));
+#pragma unroll
+            for (int c = 0; c < C_COLS; ++c) {
+                float dot = fmaf(w_0, x0[c].x, 0.0f);
+                dot = fmaf(w_1, x0[c].y, dot);
+                dot = fmaf(w_2, x0[c].z, dot);
+                dot = fmaf(w_3, x0[c].w, dot);
+                dot = fmaf(w_4, x1[c].x, dot);
+                dot = fmaf(w_5, x1[c].y, dot);
+                dot = fmaf(w_6, x1[c].z, dot);
+                dot = fmaf(w_7, x1[c].w, dot);
+                sum[r][c] = fmaf(d, dot, sum[r][c]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= nrows) break;
+#pragma unroll
+        for (int c = 0; c < C_COLS; ++c) {
+            float v = sum[r][c];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) {
+                float* yp = y + static_cast<int64_t>(c) * y_stride + (row0 + r);
+                *yp = acc ? (*yp + v) : v;
+            }
+        }
+    }
+}
+
+static bool launch_bf16_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride,
+                             int n_out, int n_in, int C, bool acc, cudaStream_t s) {
+    if (!bf16_fast_enabled() || C < 1 || C > 16 || n_out < 256 || n_in <= 0 || (n_in & 255) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(W) & 15u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0) return false;
+    if (C > 1 && (x_stride & 3) != 0) return false;
+    const int n_sb = n_in >> 8;
+    const uint64_t rb = static_cast<uint64_t>(n_sb) * 512u;
+    const unsigned grid = static_cast<unsigned>((n_out + 15) / 16);
+    for (int at = 0; at < C;) {
+        const int rem = C - at;
+        const int slices = (rem + 4) / 5;
+        const int n = (rem + slices - 1) / slices;
+        const float* xa = x + static_cast<int64_t>(at) * x_stride;
+        float* ya = y + static_cast<int64_t>(at) * y_stride;
+        switch (n) {
+            case 1: gemv_bf16_ldg_k<1, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 2: gemv_bf16_ldg_k<2, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 3: gemv_bf16_ldg_k<3, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 4: gemv_bf16_ldg_k<4, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 5: gemv_bf16_ldg_k<5, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            default: return false;
+        }
+        at += n;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool launch_q8_0_fast(const uint8_t* W, const float* x, int x_stride, float* y, int y_stride,
+                             int n_out, int n_in, int C, bool acc, cudaStream_t s) {
+    if (!q8_0_fast_enabled() || C < 1 || C > 16 || n_out < 256 || n_in <= 0 || (n_in & 255) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(W) & 1u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0) return false;
+    if (C > 1 && (x_stride & 3) != 0) return false;
+    const int n_sb = n_in >> 8;
+    const uint64_t rb = static_cast<uint64_t>(n_sb) * 272u;
+    const unsigned grid = static_cast<unsigned>((n_out + 15) / 16);
+    for (int at = 0; at < C;) {
+        const int rem = C - at;
+        const int slices = (rem + 4) / 5;
+        const int n = (rem + slices - 1) / slices;
+        const float* xa = x + static_cast<int64_t>(at) * x_stride;
+        float* ya = y + static_cast<int64_t>(at) * y_stride;
+        switch (n) {
+            case 1: gemv_q8_0_ldg_k<1, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 2: gemv_q8_0_ldg_k<2, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 3: gemv_q8_0_ldg_k<3, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 4: gemv_q8_0_ldg_k<4, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            case 5: gemv_q8_0_ldg_k<5, 4, 4><<<grid, 128, 0, s>>>(W, rb, xa, x_stride, ya, y_stride, n_out, n_sb, acc); break;
+            default: return false;
+        }
+        at += n;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
                bool accumulate, cudaStream_t s) {
     if (!operands_ok(type, n_in, n_out) || C < 1 || C > 16) return false;
@@ -1751,6 +1983,8 @@ bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float
         const auto* wf = static_cast<const uint8_t*>(W);
         if (type == kQ4_K && launch_q4k_fast(wf, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
         if (type == kIQ4_XS && launch_iq4xs_fast(wf, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
+        if (type == kBF16 && launch_bf16_fast(wf, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
+        if (type == kQ8_0 && launch_q8_0_fast(wf, x, x_stride, y, y_stride, n_out, n_in, C, accumulate, s)) return true;
     }
     if (C > 8) return false;
     // every column path left (q6k columns, R4, the float4 loop below) moves each column's x through 16-byte-aligned
