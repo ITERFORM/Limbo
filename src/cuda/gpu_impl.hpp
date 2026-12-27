@@ -436,9 +436,6 @@ struct Gpu::Impl {
         int32_t *dma_slot_h = nullptr, *dma_slot_d = nullptr;
         int32_t *dma_id_h = nullptr, *dma_id_d = nullptr;
         int32_t *dma_row_h = nullptr, *dma_row_d = nullptr;
-        cudaEvent_t dma_read_ev = nullptr;  // recorded on compute stream after q4e_scatter_kernel finishes reading dn_dma
-        bool dma_armed = false;             // true once q.dma_ev has been recorded by q4e_rows_submit
-        bool dma_read_armed = false;        // true once dma_read_ev has been recorded by q4e_rows_back
         int pending = 0;   // the length of the last write_back = false window, what commit() may take a prefix of
         int pos0 = 0;      // its first position
         int last_T = 0;    // the rows of the last window (or 1: a plain row) whose residuals st holds

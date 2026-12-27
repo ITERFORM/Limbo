@@ -92,10 +92,13 @@ int main() {
         std::printf("SKIP cuda_decode_q4e_rows_test: cannot open %s: %s\n", paths[0].c_str(), err.c_str());
         return 0;
     }
-    // LIMBO_TEST_KV=q8: the same run over a Q8 K/V pool
+    // LIMBO_TEST_KV=q8|limbus: the same run over a Q8 or Limbus K/V pool
     const char* tkv = std::getenv("LIMBO_TEST_KV");
-    const limbo::cuda::KvFormat kv_fmt = tkv && std::string(tkv) == "q8" ? limbo::cuda::KvFormat::Q8 : limbo::cuda::KvFormat::F16;
-    auto gpu = limbo::cuda::Gpu::open(*model, 128, static_cast<uint64_t>(14.6e9), &err, kv_fmt);
+    limbo::cuda::KvFormat kv_fmt = limbo::cuda::KvFormat::F16;
+    if (tkv && std::string(tkv) == "q8") kv_fmt = limbo::cuda::KvFormat::Q8;
+    else if (tkv && std::string(tkv) == "limbus") kv_fmt = limbo::cuda::KvFormat::Limbus;
+    const int ctx_len = kv_fmt == limbo::cuda::KvFormat::Limbus ? 640 : 128;
+    auto gpu = limbo::cuda::Gpu::open(*model, ctx_len, static_cast<uint64_t>(14.6e9), &err, kv_fmt);
     CHECK(gpu != nullptr, "the engine opens");
     if (!gpu) {
         std::printf("     %s\n", err.c_str());
@@ -133,7 +136,7 @@ int main() {
         return 0;
     }
 
-    const int Ts[] = {1, 2, 4};
+    const int Ts[] = {1, 2, 4, 8};
     for (int T : Ts) {
         std::vector<std::vector<float>> ref;
         std::vector<float> ref_next;
@@ -195,6 +198,28 @@ int main() {
                           "T=%d verify without write-back, commit(%d): the next step agrees with %d sequential steps (%.2e)",
                           T, n, n, d);
             CHECK(ok && d <= 1e-3, what);
+        }
+    }
+    // Regression check: T=1 write_back (plain row) right after a multi-row window must refresh qrw.logits_h
+    // so q4e_logits_rows_ptr(1) and q4e_read_logits_rows(_, 1) never return stale logits from the prior window.
+    {
+        std::vector<std::vector<float>> ref2;
+        std::vector<float> ref_next2;
+        if (!sequential(2, ref2, ref_next2)) {
+            CHECK(false, "plain-row regression reference");
+        } else {
+            const bool ok = prefix() &&
+                            gpu->q4e_step_rows(ids.data() + P, 4, P, false) &&
+                            gpu->q4e_commit(1) &&
+                            gpu->q4e_step_rows(ids.data() + P + 1, 1, P + 1, true);
+            const float* ptr = ok ? gpu->q4e_logits_rows_ptr(1) : nullptr;
+            std::vector<float> got1(nv);
+            const bool rd_ok = ok && gpu->q4e_read_logits_rows(got1.data(), 1);
+            const double d_ptr = ptr ? max_diff(ptr, ref2[1].data(), nv) : 1e9;
+            const double d_rd = rd_ok ? max_diff(got1.data(), ref2[1].data(), nv) : 1e9;
+            char what[192];
+            std::snprintf(what, sizeof what, "plain T=1 write_back after T=4 window: ptr %.2e, read %.2e <= 1e-3", d_ptr, d_rd);
+            CHECK(ok && ptr && rd_ok && d_ptr <= 1e-3 && d_rd <= 1e-3, what);
         }
     }
     CHECK(!gpu->q4e_step_rows(ids.data(), 9, 0, true), "a window of 9 rows is refused");

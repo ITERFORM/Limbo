@@ -1132,7 +1132,6 @@ void Gpu::Impl::q4e_cache_close() {
     if (qrw.dma_slot_h) { (void)cudaFreeHost(qrw.dma_slot_h); qrw.dma_slot_h = nullptr; }
     if (qrw.dma_id_h) { (void)cudaFreeHost(qrw.dma_id_h); qrw.dma_id_h = nullptr; }
     if (qrw.dma_row_h) { (void)cudaFreeHost(qrw.dma_row_h); qrw.dma_row_h = nullptr; }
-    if (qrw.dma_read_ev) { (void)cudaEventDestroy(qrw.dma_read_ev); qrw.dma_read_ev = nullptr; }
     for (auto*& p : qpf.emb_h) if (p) { (void)cudaFreeHost(p); p = nullptr; }
     for (auto*& p : qpf.eptr_h) if (p) { (void)cudaFreeHost(p); p = nullptr; }
     if (qpf.cnt_h) { (void)cudaFreeHost(qpf.cnt_h); qpf.cnt_h = nullptr; }
@@ -2152,13 +2151,8 @@ bool Gpu::Impl::q4e_rows_back(int l, int r0, int n, int g) {
         if (!q4e_wait(Q4e::kDone + 2 * l + g, qq.ctl_d[g], qq.ctl_dev[g], Q4eCtl::kHead + n * nu)) return false;
         const dim3 gs(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(n * nu));
         if (qq.dma_min > 0 && qrw.dn_dma) {
-            if (qrw.n_dma[g] > 0 && cudaStreamWaitEvent(s, qq.dma_ev, 0) != cudaSuccess) return false;
             const dim3 gd(static_cast<unsigned>((e + 255) / 256), Q4eCtl::kDma);
             q4e_scatter_kernel<<<gd, 256, 0, s>>>(qrw.dn, qrw.dn_dma, qq.ctl_dev[g]->dma_idx, &qq.ctl_dev[g]->n_dma, e);
-            if (qrw.n_dma[g] > 0 && qrw.dma_read_ev) {
-                if (cudaEventRecord(qrw.dma_read_ev, s) != cudaSuccess) return false;
-                qrw.dma_read_armed = true;
-            }
         }
         q4e_scatter_kernel<<<gs, 256, 0, s>>>(qrw.dn, qrw.dn_hd + P0 * e, qq.ctl_dev[g]->miss_idx, &qq.ctl_dev[g]->n_miss, e);
     }
@@ -2308,18 +2302,6 @@ bool Gpu::Impl::q4e_rows_submit(int l, int r0, int n, int g, bool last) {
 
     if (n_dma_pairs > 0) {
         cudaStream_t ds = qq.dma_stream;
-        // Wait for any previous DMA launch to finish reading mapped host index arrays (safe: prior q4e_done already
-        // released any prior q4e_wait_kernel on `stream`) and make `ds` wait in hardware for prior scatter to finish
-        // reading `dn_dma`/`dma_buf` before overwriting them.
-        if (qrw.dma_armed) {
-            const cudaError_t qe = cudaEventQuery(qq.dma_ev);
-            if (qe == cudaErrorNotReady) {
-                if (cudaEventSynchronize(qq.dma_ev) != cudaSuccess) return false;
-            } else if (qe != cudaSuccess) {
-                return false;
-            }
-        }
-        if (qrw.dma_read_armed && qrw.dma_read_ev && cudaStreamWaitEvent(ds, qrw.dma_read_ev, 0) != cudaSuccess) return false;
         int dp = 0;
         for (int k = 0; k < n_dma_exp; ++k) {
             const int u = dma_grp_list[k];
@@ -2359,21 +2341,26 @@ bool Gpu::Impl::q4e_rows_submit(int l, int r0, int n, int g, bool last) {
                     qrw.dn_dma, reinterpret_cast<const float*>(y.dsc.p), qrw.dma_id_d, e);
         }
         if (cudaEventRecord(qq.dma_ev, ds) != cudaSuccess) return false;
-        qrw.dma_armed = true;
         qq.dma_n += uint64_t(n_dma_exp);
     }
     if (ck.on) ck.sync += std::chrono::duration<double, std::milli>(t_lane - t_bell).count();
     return true;
 }
 
-// The second half: the caller helps the lane to its end, and the device's wait opens.
-// DMA completion is ordered GPU-side via cudaStreamWaitEvent(stream, dma_ev) in q4e_rows_back so the host
-// never stalls q4e_done() behind dma_stream while q4e_wait_kernel is spinning on the compute stream.
+// The second half: the caller helps the lane to its end, syncs the PCIe DMA share, and the device's wait opens.
 bool Gpu::Impl::q4e_rows_finish(int l, int g, bool last) {
     if (q.resident) return true;
     Q4eClock& ck = Q4eClock::get();
     const auto t0 = std::chrono::steady_clock::now();
     if (qrw.n_miss[g] > 0) q.lane->wait();
+    if (qrw.n_dma[g] > 0) {
+        const cudaError_t qe = cudaEventQuery(q.dma_ev);
+        if (qe == cudaErrorNotReady) {
+            if (cudaEventSynchronize(q.dma_ev) != cudaSuccess) return false;
+        } else if (qe != cudaSuccess) {
+            return false;
+        }
+    }
     if (ck.on) ck.lane += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     q4e_done(2 * l + g);
     if (last) q4e_pr_poll(l);
@@ -2611,8 +2598,7 @@ bool Gpu::Impl::ensure_q4e_rows() {
             cudaHostAlloc(reinterpret_cast<void**>(&qrw.dma_id_h), sizeof(int32_t) * kD, cudaHostAllocMapped) != cudaSuccess ||
             cudaHostGetDevicePointer(reinterpret_cast<void**>(&qrw.dma_id_d), qrw.dma_id_h, 0) != cudaSuccess ||
             cudaHostAlloc(reinterpret_cast<void**>(&qrw.dma_row_h), sizeof(int32_t) * kD, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostGetDevicePointer(reinterpret_cast<void**>(&qrw.dma_row_d), qrw.dma_row_h, 0) != cudaSuccess ||
-            cudaEventCreateWithFlags(&qrw.dma_read_ev, cudaEventDisableTiming) != cudaSuccess)
+            cudaHostGetDevicePointer(reinterpret_cast<void**>(&qrw.dma_row_d), qrw.dma_row_h, 0) != cudaSuccess)
             return false;
     }
     return true;
@@ -2983,6 +2969,7 @@ bool Gpu::Impl::step_q4e_batch(const int* seq, const int32_t* tokens, const int*
     }
     if (!I.q4e_hc_read_rows(qq.head_hc, qrw.st, B)) return fail();
     if (!q4e_gemv_rows(I.head.type, I.head.p, qrw.mixed, e, qrw.logits, cc.n_vocab, cc.n_vocab, e, B, s)) return fail();
+    qrw.logits_T = 0;
     if (!I.q4e_rows_finish(nl - 1, split ? 1 : 0, true)) return fail();
     if (!I.q4e_end()) return false;
     if (I.kv.fmt == KvFormat::Limbus) {
@@ -3212,11 +3199,19 @@ bool Gpu::q4e_step_rows(const int32_t* tokens, int T, int pos0, bool write_back)
     // A plain row (the speculation's): the single step, its last residual and logits where the window's would be (the MTP
     // block reads the residual, argmax_rows / read_logits_rows the logits).
     if (T == 1 && write_back && I.qrw.ready) {
+        I.qrw.logits_T = 0;
         if (!I.step_q4e(tokens[0], pos0, true)) return false;
         const size_t pitch = size_t(I.q.hc) * size_t(I.c.n_embd);
         if (cudaMemcpyAsync(I.qrw.st, I.q.st, sizeof(float) * pitch, cudaMemcpyDeviceToDevice, I.stream) != cudaSuccess ||
             cudaMemcpyAsync(I.qrw.logits, I.logits, sizeof(float) * size_t(I.c.n_vocab), cudaMemcpyDeviceToDevice, I.stream) != cudaSuccess)
             return false;
+        if (I.qrw.logits_h && I.qrw.logits_ev) {
+            if (cudaMemcpyAsync(I.qrw.logits_h, I.logits, size_t(I.c.n_vocab) * sizeof(float),
+                                cudaMemcpyDeviceToHost, I.stream) != cudaSuccess ||
+                cudaEventRecord(I.qrw.logits_ev, I.stream) != cudaSuccess)
+                return false;
+            I.qrw.logits_T = 1;
+        }
         I.qrw.pos0 = pos0;
         I.qrw.last_T = 1;
         I.qrw.pending = 0;
