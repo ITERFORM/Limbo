@@ -71,10 +71,11 @@ uint64_t Gpu::kv_cache_bytes() const { return p_->kv_bytes(p_->kv.fmt); }
 
 KvPlanes Gpu::Impl::pool_planes(KvFormat f, int pages) const {
     // F16 / Q8 / Q4 are per-page: every plane scales linearly with the page count, so one page's planes times the
-    // page count is the pool's. Limbus is not: its sealed codes / scales / means are indexed by block over the
-    // whole context (seal_blocks(n_ctx) blocks) and its sink / ring edge planes are one set over the whole
-    // context, so the whole pool is sized once over n_ctx positions, not per page.
-    if (f == KvFormat::Limbus) return kv_planes(f, n_ctx, 256, c.n_head_kv, c.hd);
+    // page count is the pool's. Limbus's sealed codes / scales / means scale with `pages` pages (`pages * 256`
+    // positions) while its sink / ring edge planes are one fixed-size set per slot, so the pool is sized once over
+    // `pages * 256` positions (keeping initial 2-page boot probes tiny and preventing under-allocation when
+    // multi-slot pools exceed `n_ctx / 256` pages).
+    if (f == KvFormat::Limbus) return kv_planes(f, pages * 256, 256, c.n_head_kv, c.hd);
     KvPlanes pg = kv_planes(f, 256, 256, c.n_head_kv, c.hd);  // one page (an f16 V page has 256 positions per row)
     const uint64_t n = static_cast<uint64_t>(pages);
     return {pg.k * n, pg.v * n, pg.ks * n, pg.vs * n, 0, 0, 0, 0, 0, 0};
@@ -83,7 +84,8 @@ KvPlanes Gpu::Impl::pool_planes(KvFormat f, int pages) const {
 uint64_t Gpu::Impl::page_bytes(KvFormat f) const {
     uint64_t n_full = 0;
     for (const Layer& y : L) n_full += y.full ? 1 : 0;
-    return n_full * kv_planes(f, 256, 256, c.n_head_kv, c.hd).total();
+    const KvPlanes pg = kv_planes(f, 256, 256, c.n_head_kv, c.hd);
+    return n_full * (f == KvFormat::Limbus ? pg.pool_total() : pg.total());
 }
 
 uint64_t Gpu::Impl::pool_bytes(KvFormat f, int pages) const {
@@ -96,6 +98,7 @@ uint64_t Gpu::Impl::pool_bytes(KvFormat f, int pages) const {
 }
 
 uint64_t Gpu::Impl::kv_bytes(KvFormat f) const {
+    if (f == KvFormat::Limbus) return pool_bytes(f, pool_pages);
     const int vpages = (kv.resident_pages > 0 && kv.resident_pages < pool_pages) ? kv.resident_pages : pool_pages;
     return page_bytes(f) * static_cast<uint64_t>(vpages);
 }
@@ -136,7 +139,7 @@ bool Gpu::Impl::alloc_kv(KvFormat f, int pages, int resident_pages) {
     const int hpages = split ? (pages - resident_pages) : 0;
     kv.resident_pages = split ? resident_pages : 0;
     const KvPlanes pl = pool_planes(f, vpages);
-    const KvPlanes hpl = pool_planes(f, hpages);
+    const KvPlanes hpl = split ? pool_planes(f, hpages) : KvPlanes{};
     auto halloc = [&](uint64_t bytes, auto** dptr_out) -> bool {
         void* hp = nullptr;
         if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped) != cudaSuccess || !hp) return false;
