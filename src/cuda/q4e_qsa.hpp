@@ -24,15 +24,33 @@ bool index_rows_par(const float* kraw, const float* qraw, const float* ikn, cons
 // complete blocks selects nothing (its attention is the plain causal one). scores [T][stride], stride >= nv_max.
 bool select_rows(const float* qn, const __half* pool, float* scores, size_t stride, int32_t* sel, const int* pos0, int T,
                  int nv_max, int kp, int heads, int n_top, cudaStream_t s);
+// Limbus sealed 4-bit K/V descriptor (LSP-08): 16-token sealed blocks with per-channel BF16 means
+// + per-block BF16 scale, plus exact FP16 sink [0, 128) and moving ring [seal_w, pos] edge planes.
+struct LimbusPlanes {
+    const uint8_t* kq = nullptr;
+    const uint16_t* ks = nullptr;
+    const uint16_t* km = nullptr;
+    const uint8_t* vq = nullptr;
+    const uint16_t* vs = nullptr;
+    const uint16_t* vm = nullptr;
+    const __half* sk = nullptr;
+    const __half* sv = nullptr;
+    int n_ctx = 0;
+    const int* seal_w = nullptr;
+    __host__ __device__ inline bool active() const {
+        return kq && ks && km && vq && vs && vm && sk && sv && n_ctx > 0;
+    }
+};
+
 // The attention of rows that select: over the selected blocks' cells and the incomplete tail, the paged f16 cache
 // (pt; vpitch for the unpaged layout), out = attention * sigmoid(gate) like dec::attention. kq non-null: the pool is Q8
-// (kq/ks/vq/vs, kc/vc unused).
+// (kq/ks/vq/vs, kc/vc unused). limbus non-null and active(): the pool is Limbus sealed 4-bit + FP16 sink/ring edges.
 size_t attn_scratch_floats(int T, int n_head, int n_top, int kp);
 bool attention_rows(const float* q, const __half* kc, const __half* vc, const float* qfull, float* out, float* scratch,
                     const int32_t* sel, const int* pos0, const int* pt, int vpitch, int T, int kp, int n_top, int n_head,
                     int n_kv, float scale, cudaStream_t s, const int8_t* kq = nullptr, const uint16_t* ks = nullptr,
                     const int8_t* vq = nullptr, const uint16_t* vs = nullptr, int res_pages = 0,
                     const int8_t* hkq = nullptr, const uint16_t* hks = nullptr, const int8_t* hvq = nullptr,
-                    const uint16_t* hvs = nullptr);
+                    const uint16_t* hvs = nullptr, const LimbusPlanes* limbus = nullptr);
 
 }  // namespace limbo::cuda::qsa

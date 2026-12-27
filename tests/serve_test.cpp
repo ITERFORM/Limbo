@@ -3372,14 +3372,13 @@ int main() {
             }
         }
 
-        // 3) Think-orbit guard: dormant mid-line, fires at newline boundary when DRY orbit pressure builds,
+        // 3) Think-orbit guard: zero intervention on short/normal repeats (e.g. 5-token identifiers),
+        //    fires ONLY on catastrophic verbatim 24-token span loops (and only at newline boundaries),
         //    and immediately deactivates once </think> is emitted.
         {
             serve::SamplerParams sp;
             sp.temperature = 0.0;
-            sp.dry_multiplier = 0.5;
-            sp.dry_base = 1.75;
-            sp.dry_allowed_length = 2;
+            sp.dry_multiplier = 0.0;  // default: zero DRY distortion
             sp.think_orbit_guard = true;
             serve::Sampler s(sp, 9);
             s.configure_guards(make_guards(true));
@@ -3388,10 +3387,23 @@ int main() {
                 lg[size_t(tok)] = 100.f;
                 (void)s.sample(lg.data(), kV);
             };
-            // Repeat a 5-token phrase 6 times so orbit_score_ climbs >= 4.0.
-            for (int r = 0; r < 6; ++r)
+            // Normal reasoning referencing a 5-token phrase repeatedly must NOT trigger orbit guard!
+            for (int r = 0; r < 4; ++r) {
                 for (int32_t tok : {1, 2, 3, 4, 5}) force_tok(tok);
-            // Mid-line (last token was 5, not kNl): </think> gets NO nudge yet.
+                force_tok(int32_t(20 + r));
+            }
+            force_tok(kNl);
+            {
+                std::vector<float> lg(kV, 0.f);
+                lg[kThinkEnd] = 1.0f;
+                lg[30] = 2.0f;
+                CHECK(s.sample(lg.data(), kV) == 30 && s.orbit_nudges() == 0,
+                      "orbit guard: stays 100% dormant on normal 5-token references");
+            }
+            // Catastrophic 24-token verbatim loop repeated 4 times: triggers orbit_score_ >= 3.0.
+            for (int r = 0; r < 4; ++r)
+                for (int32_t tok = 1; tok <= 24; ++tok) force_tok(tok);
+            // Mid-line (last token was 24, not kNl): </think> gets NO nudge yet.
             {
                 std::vector<float> lg(kV, 0.f);
                 lg[kThinkEnd] = 1.0f;
@@ -3406,7 +3418,7 @@ int main() {
                 lg[kThinkEnd] = 1.0f;
                 lg[31] = 2.0f;
                 CHECK(s.sample(lg.data(), kV) == kThinkEnd && s.orbit_nudges() == 1 && !s.in_think(),
-                      "orbit guard: nudges </think> at newline boundary and exits think state");
+                      "orbit guard: nudges </think> at newline boundary on 24-token verbatim loop and exits think state");
             }
             // After </think>, another newline boundary must NOT nudge </think> again.
             force_tok(kNl);

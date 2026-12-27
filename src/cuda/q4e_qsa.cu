@@ -5,6 +5,7 @@
 // (no fused multiply-add where the reference has none), so the selection is the reference's.
 #include "q4e_qsa.hpp"
 #include "limbo/cuda/arch_caps.hpp"
+#include "limbo/cuda/kv.hpp"
 
 #include <cfloat>
 #include <cmath>
@@ -277,12 +278,33 @@ __device__ __forceinline__ int page_of(const int* pt, int pos) { return pt ? pt[
 // is [dims][positions], so it is read cell-fastest and transposed; a lane takes 8 dims of the products).
 // A Q8 pool (kq non-null; include/limbo/cuda/kv.hpp: rows [position][kv head][256] int8, a half scale per 32): the
 // gathers dequantise into the same f16 buffer, so everything after them is the f16 path's.
+__device__ inline float qsa_bf16_to_f32(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+// Decode 8 consecutive channels [lane*8 .. lane*8+7] of one sealed Limbus block position into 4 __half2 values.
+__device__ inline void qsa_decode_limbus8(const uint8_t* codes, const uint16_t* scales, const uint16_t* means,
+                                          uint64_t bh, int p_in, int lane, __half2* dst) {
+    const float sc = qsa_bf16_to_f32(scales[bh]);
+    const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+        codes + bh * (8ULL * kHD) + static_cast<uint64_t>(p_in) * (kHD / 2) + lane * 4);
+    const uint4 m4 = *reinterpret_cast<const uint4*>(means + bh * kHD + lane * 8);
+    const uint16_t* mb = reinterpret_cast<const uint16_t*>(&m4);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t byte = (packed >> (8 * j)) & 0xFFu;
+        const float v0 = qsa_bf16_to_f32(mb[2 * j]) + (static_cast<float>(static_cast<int>(byte & 0xFu)) - 8.0f) * sc;
+        const float v1 = qsa_bf16_to_f32(mb[2 * j + 1]) + (static_cast<float>(static_cast<int>(byte >> 4)) - 8.0f) * sc;
+        dst[j] = __floats2half2_rn(v0, v1);
+    }
+}
+
 template <int CHUNK>
 __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, const int32_t* sel, const int* pos0,
                             const int* pt, int vpg, int vst, int kp, int n_top, int n_head, int n_kv, float scale,
                             float* po, float* pml, int n_chunks, const int8_t* kq, const uint16_t* ks, const int8_t* vq,
                             const uint16_t* vs, int res_pages, const int8_t* hkq, const uint16_t* hks,
-                            const int8_t* hvq, const uint16_t* hvs) {
+                            const int8_t* hvq, const uint16_t* hvs, LimbusPlanes lim) {
     extern __shared__ __align__(16) unsigned char sm[];
     const int c = blockIdx.x, kh = blockIdx.y, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int G = n_head / n_kv, nthr = blockDim.x;
@@ -299,6 +321,9 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
     for (int i = threadIdx.x; i < G * kHD; i += nthr) sq[i] = q[(size_t(t) * n_head + size_t(kh) * G) * kHD + i];
     const int h = kh * G + w;
     constexpr int kCpl = CHUNK / 32;   // cells a lane scores
+    const bool use_lim = lim.active();
+    const int lim_wm = use_lim ? (lim.seal_w ? *lim.seal_w : (lim.n_ctx - kSealRingTokens)) : 0;
+    constexpr int kLimEdgePitch = (kSealSinkTokens + kSealRingTokens + 63) / 64 * 64;
     float m_run = -INFINITY, s_run = 0.0f, num[8] = {};
     for (int e0 = c * kPart; e0 < min(n_cells, (c + 1) * kPart); e0 += CHUNK) {
         const int nc = min(n_cells, e0 + CHUNK) - e0;
@@ -306,20 +331,45 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         for (int i = threadIdx.x; i < nc; i += nthr) {
             const int e = e0 + i;
             const int p = plain ? e : e < n_top * kp ? sl[e / kp] * kp + e % kp : nv * kp + (e - n_top * kp);
-            const int pg = page_of(pt, p), pp = p % kPage;
-            if (kq) {
-                const bool oh = (res_pages > 0 && pg >= res_pages && hkq != nullptr);
-                const int64_t row = (static_cast<int64_t>(oh ? (pg - res_pages) : pg) * kPage + pp) * n_kv + kh;
-                spos[i] = oh ? (-1 - row) : row;
+            if (use_lim) {
+                spos[i] = p;
             } else {
-                spos[i] = (static_cast<int64_t>(pg) * kPage + pp) * n_kv * kHD + static_cast<int64_t>(kh) * kHD;
-                svb[i] = static_cast<int64_t>(pg) * vpg + pp + static_cast<int64_t>(kh) * kHD * vst;
+                const int pg = page_of(pt, p), pp = p % kPage;
+                if (kq) {
+                    const bool oh = (res_pages > 0 && pg >= res_pages && hkq != nullptr);
+                    const int64_t row = (static_cast<int64_t>(oh ? (pg - res_pages) : pg) * kPage + pp) * n_kv + kh;
+                    spos[i] = oh ? (-1 - row) : row;
+                } else {
+                    spos[i] = (static_cast<int64_t>(pg) * kPage + pp) * n_kv * kHD + static_cast<int64_t>(kh) * kHD;
+                    svb[i] = static_cast<int64_t>(pg) * vpg + pp + static_cast<int64_t>(kh) * kHD * vst;
+                }
             }
         }
         __syncthreads();
         for (int i = w; i < nc; i += G) {
             __half2* dst = reinterpret_cast<__half2*>(skv + i * kKS + lane * 8);
-            if (kq) {
+            if (use_lim) {
+                const int p = static_cast<int>(spos[i]);
+                const bool in_sink = p < kSealSinkTokens;
+                const bool in_ring = !in_sink && p >= lim_wm;
+                if (in_sink || in_ring) {
+                    const int edge = in_sink ? p : kSealSinkTokens + ((p - (lim.n_ctx - kSealRingTokens)) & (kSealRingTokens - 1));
+                    const uint4 v = *reinterpret_cast<const uint4*>(
+                        lim.sk + (static_cast<int64_t>(edge) * n_kv + kh) * kHD + lane * 8);
+                    const __half2* src = reinterpret_cast<const __half2*>(&v);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) dst[j] = src[j];
+                } else {
+                    const int b = (p - kSealSinkTokens) / kSealBlockTokens;
+                    const int p_in = (p - kSealSinkTokens) % kSealBlockTokens;
+                    const int log_pg = (b + kSealSinkTokens / kSealBlockTokens) / (kSealPagePositions / kSealBlockTokens);
+                    const int bslot = (b + kSealSinkTokens / kSealBlockTokens) % (kSealPagePositions / kSealBlockTokens);
+                    const int phys = pt ? pt[log_pg] : log_pg;
+                    const uint64_t bh = (static_cast<uint64_t>(phys) * static_cast<uint64_t>(n_kv) + static_cast<uint64_t>(kh)) * 16ULL +
+                                        static_cast<uint64_t>(bslot);
+                    qsa_decode_limbus8(lim.kq, lim.ks, lim.km, bh, p_in, lane, dst);
+                }
+            } else if (kq) {
                 const int64_t enc = spos[i];
                 const bool oh = (enc < 0);
                 const int64_t row = oh ? (-1 - enc) : enc;
@@ -363,7 +413,30 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         __syncthreads();   // K is read: the buffer takes V
         // cells come in runs of 4 consecutive positions from a multiple of 4 (a block, the plain prefix, the tail),
         // inside one page: a run's V for one dim is 8 bytes
-        if (kq) {   // vectorized uint2 Q8 V load: 8 dims per thread, 1 scale per 8 dims (8x fewer transactions)
+        if (use_lim) {
+            for (int i = w; i < nc; i += G) {
+                const int p = static_cast<int>(spos[i]);
+                const bool in_sink = p < kSealSinkTokens;
+                const bool in_ring = !in_sink && p >= lim_wm;
+                __half2* dst = reinterpret_cast<__half2*>(skv + i * kVS + lane * 8);
+                if (in_sink || in_ring) {
+                    const int edge = in_sink ? p : kSealSinkTokens + ((p - (lim.n_ctx - kSealRingTokens)) & (kSealRingTokens - 1));
+                    const __half* vbase = lim.sv + (static_cast<int64_t>(kh) * kHD + lane * 8) * kLimEdgePitch + edge;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        dst[j] = __halves2half2(vbase[(2 * j) * kLimEdgePitch], vbase[(2 * j + 1) * kLimEdgePitch]);
+                } else {
+                    const int b = (p - kSealSinkTokens) / kSealBlockTokens;
+                    const int p_in = (p - kSealSinkTokens) % kSealBlockTokens;
+                    const int log_pg = (b + kSealSinkTokens / kSealBlockTokens) / (kSealPagePositions / kSealBlockTokens);
+                    const int bslot = (b + kSealSinkTokens / kSealBlockTokens) % (kSealPagePositions / kSealBlockTokens);
+                    const int phys = pt ? pt[log_pg] : log_pg;
+                    const uint64_t bh = (static_cast<uint64_t>(phys) * static_cast<uint64_t>(n_kv) + static_cast<uint64_t>(kh)) * 16ULL +
+                                        static_cast<uint64_t>(bslot);
+                    qsa_decode_limbus8(lim.vq, lim.vs, lim.vm, bh, p_in, lane, dst);
+                }
+            }
+        } else if (kq) {   // vectorized uint2 Q8 V load: 8 dims per thread, 1 scale per 8 dims (8x fewer transactions)
             for (int i = w; i < nc; i += G) {
                 const int64_t enc = spos[i];
                 const bool oh = (enc < 0);
@@ -376,7 +449,7 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
                 for (int j = 0; j < 4; ++j) dst[j] = __floats2half2_rn(float(c8[2 * j]) * d, float(c8[2 * j + 1]) * d);
             }
         }
-        for (int idx = threadIdx.x; !kq && idx < (CHUNK / 4) * kHD; idx += nthr) {
+        for (int idx = threadIdx.x; !use_lim && !kq && idx < (CHUNK / 4) * kHD; idx += nthr) {
             const int g = idx & (CHUNK / 4 - 1), d = idx / (CHUNK / 4), i = 4 * g;
             if (i >= nc) continue;
             const uint2 raw = *reinterpret_cast<const uint2*>(vc + int64_t(svb[i]) + int64_t(d) * vst);
@@ -494,7 +567,8 @@ size_t attn_scratch_floats(int T, int n_head, int n_top, int kp) {
 bool attention_rows(const float* q, const __half* kc, const __half* vc, const float* qfull, float* out, float* scratch,
                     const int32_t* sel, const int* pos0, const int* pt, int vpitch, int T, int kp, int n_top, int n_head,
                     int n_kv, float scale, cudaStream_t s, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs,
-                    int res_pages, const int8_t* hkq, const uint16_t* hks, const int8_t* hvq, const uint16_t* hvs) {
+                    int res_pages, const int8_t* hkq, const uint16_t* hks, const int8_t* hvq, const uint16_t* hvs,
+                    const LimbusPlanes* limbus) {
     if (T < 1 || n_kv <= 0 || n_head % n_kv || kp <= 0 || kp % 4 || n_top < 1) return false;
     const int G = n_head / n_kv;
     if (G > 32) return false;
@@ -509,9 +583,10 @@ bool attention_rows(const float* q, const __half* kc, const __half* vc, const fl
     const size_t smem = calc_smem(kSelChunk);
     static KernelSmemCache smem_cfg;
     if (!smem_cfg.ensure(attn_part_k<kSelChunk>, smem)) return false;
+    const LimbusPlanes lim = limbus ? *limbus : LimbusPlanes{};
     attn_part_k<kSelChunk><<<dim3(unsigned(nc), unsigned(n_kv), unsigned(T)), 32 * G, smem, s>>>(
         q, kc, vc, sel, pos0, pt, vpg, vst, kp, n_top, n_head, n_kv, scale, po, pml, nc, kq, ks, vq, vs,
-        res_pages, hkq, hks, hvq, hvs);
+        res_pages, hkq, hks, hvq, hvs, lim);
     attn_combine_k<<<dim3(unsigned(n_head), unsigned(T)), kHD, 0, s>>>(po, pml, qfull, out, pos0, kp, n_top, n_head, nc);
     return cudaGetLastError() == cudaSuccess;
 }

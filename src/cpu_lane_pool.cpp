@@ -198,6 +198,13 @@ private:
                   "the pool's words must be lock-free");
 
     void worker_main(int wid) {
+        // Keep busy-spinning CPU lane workers on SCHED_OTHER (inheriting the process's elevated negative nice)
+        // so they never starve kernel IRQs, audio, or the desktop compositor if spawned from an RT thread.
+        if (sched_getscheduler(0) != SCHED_OTHER) {
+            struct sched_param sp {};
+            sp.sched_priority = 0;
+            (void)sched_setscheduler(0, SCHED_OTHER, &sp);
+        }
         if (pin_) {
             const int cpu = cpus_[size_t(wid)];
             if (cpu >= 0 && cpu < CPU_SETSIZE) {

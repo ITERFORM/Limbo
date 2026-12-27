@@ -26,6 +26,7 @@
 
 #include "../src/cuda/q4e_qsa.hpp"
 #include "limbo/check.hpp"
+#include "limbo/cuda/kv.hpp"
 
 namespace {
 
@@ -482,6 +483,155 @@ void test_mutations() {
     }
 }
 
+void test_limbus_qsa() {
+    using namespace limbo::cuda;
+    constexpr int T = 4, n_head = 8, n_kv = 2, kp = 4, n_top = 6;
+    constexpr int n_ctx = 1024, wm = 512, pos0 = 600;
+    constexpr int epitch = (kSealSinkTokens + kSealRingTokens + 63) / 64 * 64;
+    const std::vector<int> pt = {2, 0, 3, 1};  // non-identity page table over 4 pages
+    const KvPlanes pl = kv_planes(KvFormat::Limbus, n_ctx, 256, n_kv, kHD);
+
+    g_seed = 0x41B051u;
+    auto ur = [](float lo, float hi) { return lo + (hi - lo) * (0.5f * (frand() + 1.0f)); };
+    std::vector<float> q(size_t(T) * n_head * kHD), qfull(size_t(T) * n_head * 2 * kHD);
+    for (float& x : q) x = ur(-1.5f, 1.5f);
+    for (float& x : qfull) x = ur(-2.0f, 2.0f);
+
+    // Populate Limbus planes directly on host: exact FP16 edges (sink + ring) and 4-bit sealed blocks.
+    std::vector<uint8_t> kq(pl.k, 0x88), vq(pl.v, 0x88);
+    std::vector<uint16_t> ks(pl.ks / 2, 0), vs(pl.vs / 2, 0), km(pl.km / 2, 0), vm(pl.vm / 2, 0);
+    std::vector<__half> sk(pl.sk / 2, __float2half(0.0f)), sv(pl.sv / 2, __float2half(0.0f));
+    auto f2bf = [](float f) -> uint16_t { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t(u >> 16); };
+    auto bf2f = [](uint16_t h) -> float { uint32_t u = uint32_t(h) << 16; float f; std::memcpy(&f, &u, 4); return f; };
+
+    for (auto& x : sk) x = __float2half(ur(-1.0f, 1.0f));
+    for (auto& x : sv) x = __float2half(ur(-1.0f, 1.0f));
+    for (auto& x : kq) x = uint8_t(urand() & 0xFFu);
+    for (auto& x : vq) x = uint8_t(urand() & 0xFFu);
+    for (auto& x : ks) x = f2bf(ur(0.02f, 0.15f));
+    for (auto& x : vs) x = f2bf(ur(0.02f, 0.15f));
+    for (auto& x : km) x = f2bf(ur(-0.8f, 0.8f));
+    for (auto& x : vm) x = f2bf(ur(-0.8f, 0.8f));
+
+    // Select blocks spanning all three Limbus regions: sink (0, 10), sealed interior across pages (32, 64, 96), ring (130).
+    const int blocks[n_top] = {0, 10, 32, 64, 96, 130};
+    std::vector<int32_t> sel(size_t(T) * n_top);
+    for (int t = 0; t < T; ++t)
+        for (int j = 0; j < n_top; ++j) sel[size_t(t) * n_top + j] = blocks[j];
+
+    // Independent host FP64 oracle matching Limbus decoding across sink / sealed / ring + non-identity pt.
+    auto load_kv = [&](bool is_v, int p, int kh, int d) -> double {
+        const bool in_sink = p < kSealSinkTokens;
+        const bool in_ring = !in_sink && p >= wm;
+        if (in_sink || in_ring) {
+            const int edge = in_sink ? p : kSealSinkTokens + ((p - (n_ctx - kSealRingTokens)) & (kSealRingTokens - 1));
+            if (!is_v) return double(__half2float(sk[(size_t(edge) * n_kv + kh) * kHD + d]));
+            return double(__half2float(sv[(size_t(kh) * kHD + d) * epitch + edge]));
+        }
+        const int b = (p - kSealSinkTokens) / kSealBlockTokens;
+        const int p_in = (p - kSealSinkTokens) % kSealBlockTokens;
+        const int log_pg = seal_block_page(b);
+        const int bslot = seal_block_slot(b);
+        const int phys = pt[size_t(log_pg)];
+        const uint64_t coff = seal_codes_offset_p(n_kv, kHD, kh, phys, bslot);
+        const uint64_t soff = seal_scale_offset_p(n_kv, kh, phys, bslot);
+        const uint64_t moff = seal_means_offset_p(n_kv, kHD, kh, phys, bslot);
+        const uint8_t byte = (is_v ? vq : kq)[coff + uint64_t(p_in) * (kHD / 2) + (d >> 1)];
+        const int code = (d & 1) ? (byte >> 4) : (byte & 15);
+        const float sc = bf2f((is_v ? vs : ks)[soff]);
+        const float mn = bf2f((is_v ? vm : km)[moff + d]);
+        return double(__half2float(__float2half(mn + float(code - 8) * sc)));
+    };
+
+    const double scale = 1.0 / std::sqrt(double(kHD));
+    const int G = n_head / n_kv;
+    std::vector<double> ref(size_t(T) * n_head * kHD, 0.0);
+    for (int t = 0; t < T; ++t) {
+        const int pos = pos0 + t, nv = (pos + 1) / kp;
+        const int tail = pos + 1 - nv * kp;
+        std::vector<int> cells;
+        for (int j = 0; j < n_top; ++j)
+            for (int r = 0; r < kp; ++r) cells.push_back(sel[size_t(t) * n_top + j] * kp + r);
+        for (int r = 0; r < tail; ++r) cells.push_back(nv * kp + r);
+        for (int h = 0; h < n_head; ++h) {
+            const int kh = h / G;
+            const float* qv = q.data() + (size_t(t) * n_head + h) * kHD;
+            std::vector<double> sc(cells.size());
+            double mx = -1e30;
+            for (size_t i = 0; i < cells.size(); ++i) {
+                double dot = 0.0;
+                for (int d = 0; d < kHD; ++d) dot += double(qv[d]) * load_kv(false, cells[i], kh, d);
+                sc[i] = dot * scale;
+                mx = std::max(mx, sc[i]);
+            }
+            double sum = 0.0;
+            for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+            const float* gf = qfull.data() + (size_t(t) * n_head + h) * 2 * kHD + kHD;
+            for (int d = 0; d < kHD; ++d) {
+                double acc = 0.0;
+                for (size_t i = 0; i < cells.size(); ++i) acc += sc[i] * load_kv(true, cells[i], kh, d);
+                const double g = 1.0 / (1.0 + std::exp(-double(gf[d])));
+                ref[(size_t(t) * n_head + h) * kHD + d] = (acc / sum) * g;
+            }
+        }
+    }
+
+    float *d_q = nullptr, *d_qfull = nullptr, *d_out = nullptr, *d_scr = nullptr;
+    uint8_t *d_kq = nullptr, *d_vq = nullptr;
+    uint16_t *d_ks = nullptr, *d_vs = nullptr, *d_km = nullptr, *d_vm = nullptr;
+    __half *d_sk = nullptr, *d_sv = nullptr;
+    int32_t *d_sel = nullptr;
+    int *d_pos0 = nullptr, *d_pt = nullptr, *d_wm = nullptr;
+    const size_t nout = size_t(T) * n_head * kHD;
+    CUDA_OK(cudaMalloc(&d_q, q.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_qfull, qfull.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_out, nout * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_scr, qsa::attn_scratch_floats(T, n_head, n_top, kp) * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_kq, kq.size())); CUDA_OK(cudaMalloc(&d_vq, vq.size()));
+    CUDA_OK(cudaMalloc(&d_ks, ks.size() * 2)); CUDA_OK(cudaMalloc(&d_vs, vs.size() * 2));
+    CUDA_OK(cudaMalloc(&d_km, km.size() * 2)); CUDA_OK(cudaMalloc(&d_vm, vm.size() * 2));
+    CUDA_OK(cudaMalloc(&d_sk, sk.size() * 2)); CUDA_OK(cudaMalloc(&d_sv, sv.size() * 2));
+    CUDA_OK(cudaMalloc(&d_sel, sel.size() * sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&d_pos0, sizeof(int)));
+    CUDA_OK(cudaMalloc(&d_pt, pt.size() * sizeof(int)));
+    CUDA_OK(cudaMalloc(&d_wm, sizeof(int)));
+    CUDA_OK(cudaMemcpy(d_q, q.data(), q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_qfull, qfull.data(), qfull.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_kq, kq.data(), kq.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_vq, vq.data(), vq.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_ks, ks.data(), ks.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_vs, vs.data(), vs.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_km, km.data(), km.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_vm, vm.data(), vm.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_sk, sk.data(), sk.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_sv, sv.data(), sv.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_sel, sel.data(), sel.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_pt, pt.data(), pt.size() * sizeof(int), cudaMemcpyHostToDevice));
+    int p0 = pos0, wm_v = wm;
+    CUDA_OK(cudaMemcpy(d_pos0, &p0, sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_wm, &wm_v, sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemset(d_out, 0, nout * sizeof(float)));
+
+    qsa::LimbusPlanes lim{d_kq, d_ks, d_km, d_vq, d_vs, d_vm, d_sk, d_sv, n_ctx, d_wm};
+    bool ok = qsa::attention_rows(d_q, nullptr, nullptr, d_qfull, d_out, d_scr, d_sel, d_pos0, d_pt, 0,
+                                  T, kp, n_top, n_head, n_kv, float(scale), 0,
+                                  nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, &lim);
+    CHECK(ok, "qsa attention Limbus: launch succeeded");
+    CUDA_OK(cudaDeviceSynchronize());
+    std::vector<float> gpu(nout);
+    CUDA_OK(cudaMemcpy(gpu.data(), d_out, nout * sizeof(float), cudaMemcpyDeviceToHost));
+    Err e = compare(gpu, ref, ABS_TOL, REL_TOL);
+    char buf[320];
+    std::snprintf(buf, sizeof buf,
+                  "qsa attention Limbus (sink+sealed+ring, paged): max_abs=%.3e max_rel=%.3e bad=%d nan=%s",
+                  e.max_abs, e.max_rel, e.n_bad, yesno(e.any_nan));
+    CHECK(e.n_bad == 0 && !e.any_nan, buf);
+
+    cudaFree(d_q); cudaFree(d_qfull); cudaFree(d_out); cudaFree(d_scr);
+    cudaFree(d_kq); cudaFree(d_vq); cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_km); cudaFree(d_vm);
+    cudaFree(d_sk); cudaFree(d_sv); cudaFree(d_sel); cudaFree(d_pos0); cudaFree(d_pt); cudaFree(d_wm);
+}
+
 }  // namespace
 
 int main() {
@@ -496,6 +646,7 @@ int main() {
     }
     test_score_k();
     test_attention();
+    test_limbus_qsa();
     test_mutations();
     return limbo::test::finish("cuda_qsa_correctness_test");
 }

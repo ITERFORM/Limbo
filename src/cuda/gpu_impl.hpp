@@ -481,6 +481,9 @@ struct Gpu::Impl {
         float* dn_hd = nullptr;
         int32_t* d_pair = nullptr;
         int32_t* d_am = nullptr;       // device [T]: the rows' greedy tokens, the argmax's staging
+        float* logits_h = nullptr;     // pinned [kQ4eRows][n_vocab]: async D2H logits landing buffer
+        cudaEvent_t logits_ev = nullptr;
+        int logits_T = 0;
         void* d_runs = nullptr;        // device ops::RunState [n_layer_main + 1][kQ4eBatch]: a batch's per-layer state pointers
         PinnedRunTable<ops::RunState> run_table;  // zero-alloc pinned host ring for d_runs uploads
     } qrw;
@@ -521,10 +524,13 @@ struct Gpu::Impl {
               *gated = nullptr, *rlog = nullptr, *wts = nullptr, *h = nullptr, *dn = nullptr, *gs = nullptr, *us = nullptr,
               *hs = nullptr, *shared = nullptr, *sg = nullptr, *xs = nullptr, *xsum = nullptr;
         float *aml = nullptr, *kwin = nullptr, *vwin = nullptr;   // a Q8 pool's dense rows: f16 windows of it and the running (max, sum)
-        int8_t *hstage_kq = nullptr, *hstage_vq = nullptr;        // persistent host-tier Q8 staging (avoids per-chunk cudaMalloc/Free/Sync)
-        uint16_t *hstage_ks = nullptr, *hstage_vs = nullptr;
+        int8_t *hstage_kq[2] = {nullptr, nullptr}, *hstage_vq[2] = {nullptr, nullptr};  // double-buffered host-tier Q8 staging
+        uint16_t *hstage_ks[2] = {nullptr, nullptr}, *hstage_vs[2] = {nullptr, nullptr};
         int hstage_cap = 0;
-        cudaEvent_t hs_ev = nullptr, hs_done = nullptr;  // persistent host-KV staging events
+        int hstage_bufs = 0;  // 1 or 2 staging buffers allocated
+        cudaEvent_t hs_ev[2] = {nullptr, nullptr}, hs_done[2] = {nullptr, nullptr};  // persistent host-KV staging events
+        cudaEvent_t ple_ev[2] = {nullptr, nullptr};  // tracks H2D completion of emb_h[b] without cudaStreamSynchronize
+        bool ple_ev_armed[2] = {false, false};
         int32_t *posv = nullptr, *tok = nullptr, *ids = nullptr, *rope3 = nullptr;  // rope3: [kQ4ePfMax][3] M-RoPE positions
         int8_t* xq = nullptr;
         const uint8_t** eptr_d[2] = {nullptr, nullptr};  // expert -> blob, device
@@ -635,8 +641,13 @@ struct Gpu::Impl {
         q4e_cache_close();
         for (void* p : q4mtp.allocs) cudaFree(p);
         if (stream) cudaStreamSynchronize(stream);
-        if (qpf.hs_ev) { cudaEventDestroy(qpf.hs_ev); qpf.hs_ev = nullptr; }
-        if (qpf.hs_done) { cudaEventDestroy(qpf.hs_done); qpf.hs_done = nullptr; }
+        for (int b = 0; b < 2; ++b) {
+            if (qpf.hs_ev[b]) { cudaEventDestroy(qpf.hs_ev[b]); qpf.hs_ev[b] = nullptr; }
+            if (qpf.hs_done[b]) { cudaEventDestroy(qpf.hs_done[b]); qpf.hs_done[b] = nullptr; }
+            if (qpf.ple_ev[b]) { cudaEventDestroy(qpf.ple_ev[b]); qpf.ple_ev[b] = nullptr; }
+        }
+        if (qrw.logits_ev) { cudaEventDestroy(qrw.logits_ev); qrw.logits_ev = nullptr; }
+        if (qrw.logits_h) { cudaFreeHost(qrw.logits_h); qrw.logits_h = nullptr; }
         for (void* p : qsa.allocs) cudaFree(p);
         if (pf.blob) cudaFree(pf.blob);
         for (cudaGraphExec_t& g : gexec)

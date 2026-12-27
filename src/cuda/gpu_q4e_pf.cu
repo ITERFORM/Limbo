@@ -1025,9 +1025,15 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
         stack_fill_rows_k<<<dim3(unsigned((pitch + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.st + size_t(b0) * pitch,
                                                                                           qpf.x, hc, e, T);
     }
+    const bool limbus = I.kv.fmt == KvFormat::Limbus;
+    if (limbus && !I.ensure_seal_staging()) return false;
+    const int lim_w_init = limbus ? I.seal_w[size_t(I.st.cur)] : 0;
+    // Limbus staging ring holds 512 positions and watermark lag is at most 207; capping microbatches to 256
+    // guarantees [lim_w_layer, mb_pos0 + T) never exceeds 463 < 512 (zero staging ring wrap-around).
+    const int mb_cap = limbus ? 256 : kQ4eMb;
     const int ew = qq.n_heads * qq.np;
     const int* pt = I.pt();
-    const int nl = cc.n_layer_main, nmb = (n + kQ4eMb - 1) / kQ4eMb;
+    const int nl = cc.n_layer_main, nmb = (n + mb_cap - 1) / mb_cap;
     int ple_layer = -1;
     for (int l = 0; l < nl && ple_layer < 0; ++l)
         if (L[size_t(l)].ple_key.p) ple_layer = l;
@@ -1050,6 +1056,7 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     std::vector<cudaEvent_t> evs;
     auto ev_at = [&](size_t i) -> cudaEvent_t { return evs[i]; };
     const size_t kSt = 0, kC = size_t(2 * nl), kSec = size_t(4 * nl);
+    if (limbus) I.seal_w[size_t(I.st.cur)] = std::max(lim_w_init, seal_watermark_next(pos0 + n, n_ctx));
     if (plog) {
         evs.resize(kSec + size_t(nl) * size_t(nmb) * 7);
         for (cudaEvent_t& v : evs) cudaEventCreate(&v);
@@ -1075,45 +1082,46 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     if (plog) cudaEventRecord(ev_at(kSt + 1), qq.cstream);
     struct HostKvStage {
         Q4ePf& qpf;
-        int8_t* kq = nullptr;
-        int8_t* vq = nullptr;
-        uint16_t* ks = nullptr;
-        uint16_t* vs = nullptr;
+        int bufs = 0;
         bool ensure(Gpu::Impl& I, int need, uint64_t pk, uint64_t pv, uint64_t pks, uint64_t pvs) {
-            if (need > qpf.hstage_cap || !qpf.hstage_kq) {
+            if (need > qpf.hstage_cap || !qpf.hstage_kq[0]) {
                 const int alloc_p = std::max(need, 64);
                 const size_t bk = size_t(pk) * uint64_t(alloc_p);
                 const size_t bv = size_t(pv) * uint64_t(alloc_p);
                 const size_t bks = size_t(pks) * uint64_t(alloc_p) * sizeof(uint16_t);
                 const size_t bvs = size_t(pvs) * uint64_t(alloc_p) * sizeof(uint16_t);
-                const size_t need_bytes = bk + bv + bks + bvs;
+                const size_t one_bytes = bk + bv + bks + bvs;
                 size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_bytes + (64ull << 20)) {
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < one_bytes + (64ull << 20)) {
                     (void)cudaGetLastError();
                     return false;
                 }
-                int8_t* nkq = I.dalloc<int8_t>(pk * uint64_t(alloc_p));
-                int8_t* nvq = nkq ? I.dalloc<int8_t>(pv * uint64_t(alloc_p)) : nullptr;
-                uint16_t* nks = nvq ? I.dalloc<uint16_t>(pks * uint64_t(alloc_p)) : nullptr;
-                uint16_t* nvs = nks ? I.dalloc<uint16_t>(pvs * uint64_t(alloc_p)) : nullptr;
-                if (!nkq || !nvq || !nks || !nvs) {
-                    (void)cudaGetLastError();
-                    return false;
+                const int want_bufs = (free_b >= 2 * one_bytes + (64ull << 20)) ? 2 : 1;
+                int got = 0;
+                for (int bi = 0; bi < want_bufs; ++bi) {
+                    int8_t* nkq = I.dalloc<int8_t>(pk * uint64_t(alloc_p));
+                    int8_t* nvq = nkq ? I.dalloc<int8_t>(pv * uint64_t(alloc_p)) : nullptr;
+                    uint16_t* nks = nvq ? I.dalloc<uint16_t>(pks * uint64_t(alloc_p)) : nullptr;
+                    uint16_t* nvs = nks ? I.dalloc<uint16_t>(pvs * uint64_t(alloc_p)) : nullptr;
+                    if (!nkq || !nvq || !nks || !nvs) {
+                        (void)cudaGetLastError();
+                        break;
+                    }
+                    qpf.hstage_kq[bi] = nkq;
+                    qpf.hstage_vq[bi] = nvq;
+                    qpf.hstage_ks[bi] = nks;
+                    qpf.hstage_vs[bi] = nvs;
+                    got = bi + 1;
                 }
-                qpf.hstage_kq = nkq;
-                qpf.hstage_vq = nvq;
-                qpf.hstage_ks = nks;
-                qpf.hstage_vs = nvs;
+                if (got == 0) return false;
                 qpf.hstage_cap = alloc_p;
+                qpf.hstage_bufs = got;
             }
-            kq = qpf.hstage_kq;
-            vq = qpf.hstage_vq;
-            ks = qpf.hstage_ks;
-            vs = qpf.hstage_vs;
-            return true;
+            bufs = qpf.hstage_bufs;
+            return bufs > 0;
         }
     } hstage{qpf};
-    const int kMaxStagePages = 160;   // cap ~42 MiB VRAM so we never eat into headroom
+    const int kMaxStagePages = 160;   // cap ~42 MiB per staging buffer so we never eat into headroom
     int need_hpages = 0;
     if (I.kv.resident_pages > 0 && I.kv.fmt == KvFormat::Q8 && I.pool) {
         const auto& tab = I.pool->table(I.st.cur);
@@ -1128,25 +1136,43 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     const bool can_stage = (need_hpages > 0 && need_hpages <= kMaxStagePages &&
                             hstage.ensure(I, need_hpages, one_pg.k, one_pg.v, one_pg.ks, one_pg.vs));
     if (can_stage) {
-        if (!qpf.hs_ev) (void)cudaEventCreateWithFlags(&qpf.hs_ev, cudaEventDisableTiming);
-        if (!qpf.hs_done) (void)cudaEventCreateWithFlags(&qpf.hs_done, cudaEventDisableTiming);
+        for (int bi = 0; bi < hstage.bufs; ++bi) {
+            if (!qpf.hs_ev[bi]) (void)cudaEventCreateWithFlags(&qpf.hs_ev[bi], cudaEventDisableTiming);
+            if (!qpf.hs_done[bi]) (void)cudaEventCreateWithFlags(&qpf.hs_done[bi], cudaEventDisableTiming);
+        }
     }
-    cudaEvent_t hs_ev = qpf.hs_ev, hs_done = qpf.hs_done;
-    bool hs_inflight = false;
-    auto stage_hkv = [&](int fl) -> bool {
+    // Map each layer to the next full-attention layer with host KV so staging overlaps across all intervening GDN layers.
+    std::vector<int> next_full(size_t(nl), -1);
+    int first_full = -1;
+    if (can_stage) {
+        int nf = -1;
+        for (int l = nl - 1; l >= 0; --l) {
+            next_full[size_t(l)] = nf;
+            if (L[size_t(l)].full && I.kv.hkq[size_t(l)]) nf = l;
+        }
+        first_full = nf;
+    }
+    bool hs_done_armed[2] = {false, false};
+    int hs_layer_inflight = -1;
+    int hs_buf_inflight = 0;
+    auto stage_hkv = [&](int fl, int hb) -> bool {
         if (!can_stage || fl < 0 || fl >= nl || !L[size_t(fl)].full || !I.kv.hkq[size_t(fl)]) return false;
+        const int slot = (hstage.bufs > 1) ? (hb & 1) : 0;
+        if (hs_done_armed[slot] && qpf.hs_done[slot])
+            (void)cudaStreamWaitEvent(qq.cstream, qpf.hs_done[slot], 0);
         const size_t Ls = size_t(fl);
         const uint64_t np = uint64_t(need_hpages);
-        if (cudaMemcpyAsync(hstage.kq, I.kv.hkq[Ls], one_pg.k * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
-            cudaMemcpyAsync(hstage.vq, I.kv.hvq[Ls], one_pg.v * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
-            cudaMemcpyAsync(hstage.ks, I.kv.hks[Ls], one_pg.ks * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
-            cudaMemcpyAsync(hstage.vs, I.kv.hvs[Ls], one_pg.vs * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
-            cudaEventRecord(hs_ev, qq.cstream) != cudaSuccess)
+        if (cudaMemcpyAsync(qpf.hstage_kq[slot], I.kv.hkq[Ls], one_pg.k * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+            cudaMemcpyAsync(qpf.hstage_vq[slot], I.kv.hvq[Ls], one_pg.v * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+            cudaMemcpyAsync(qpf.hstage_ks[slot], I.kv.hks[Ls], one_pg.ks * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+            cudaMemcpyAsync(qpf.hstage_vs[slot], I.kv.hvs[Ls], one_pg.vs * np, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+            cudaEventRecord(qpf.hs_ev[slot], qq.cstream) != cudaSuccess)
             return false;
-        hs_inflight = true;
+        hs_layer_inflight = fl;
+        hs_buf_inflight = slot;
         return true;
     };
-    if (can_stage && nl > 0 && L[0].full) stage_hkv(0);
+    if (can_stage && first_full >= 0) (void)stage_hkv(first_full, 0);
     for (int l = 0; l < nl; ++l) {
         Layer& y = L[size_t(l)];
         const int b = l & 1;
@@ -1155,21 +1181,45 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             qpf.ple_job.join();
             qpf.ple_job.pos0 = -1;
             ms_ple_wait = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
+            if (!qpf.ple_ev[ple_buf]) (void)cudaEventCreateWithFlags(&qpf.ple_ev[ple_buf], cudaEventDisableTiming);
             if (cudaMemcpyAsync(qpf.emb, qpf.emb_h[ple_buf], sizeof(float) * size_t(n) * size_t(ew), cudaMemcpyHostToDevice,
                                 s) != cudaSuccess)
                 return false;
-            // the next piece's rows while this one computes: its positions' tokens go into the history first. The
-            // buffer is free once the copy above has run (a host wait at that piece's own PLE layer orders it).
+            if (qpf.ple_ev[ple_buf]) {
+                (void)cudaEventRecord(qpf.ple_ev[ple_buf], s);
+                qpf.ple_ev_armed[ple_buf] = true;
+            }
+            // Start the next piece's PLE lookup into the opposite host buffer without draining `s`:
+            // only wait on the opposite buffer's prior H2D event (which finished during the previous piece).
             if (next && next_n > 0) {
                 const int copy_n = std::min(next_n, std::max(0, int(qq.tok_hist.size()) - (pos0 + n)));
                 for (int t = 0; t < copy_n; ++t) qq.tok_hist[size_t(pos0 + n + t)] = next_src[t];
-                if (cudaStreamSynchronize(s) != cudaSuccess) return false;
-                if (copy_n > 0) q4e_ple_start(next_src, copy_n, pos0 + n, ple_buf ^ 1);
+                const int nb = ple_buf ^ 1;
+                if (qpf.ple_ev_armed[nb] && qpf.ple_ev[nb]) {
+                    if (cudaEventSynchronize(qpf.ple_ev[nb]) != cudaSuccess) return false;
+                    qpf.ple_ev_armed[nb] = false;
+                }
+                if (copy_n > 0) q4e_ple_start(next_src, copy_n, pos0 + n, nb);
+            }
+        }
+        // Synchronize this full-attention layer's staged host KV ONCE per layer (not once per microbatch!)
+        // and immediately pre-stage the next full-attention layer into the opposite ping-pong buffer.
+        bool layer_staged = false;
+        int layer_hb = 0;
+        if (can_stage && y.full && I.kv.hkq[size_t(l)]) {
+            if (hs_layer_inflight != l) (void)stage_hkv(l, 0);
+            if (hs_layer_inflight == l) {
+                layer_hb = hs_buf_inflight;
+                (void)cudaStreamWaitEvent(s, qpf.hs_ev[layer_hb], 0);
+                layer_staged = true;
+                hs_layer_inflight = -1;
+                if (hstage.bufs > 1 && next_full[size_t(l)] >= 0) (void)stage_hkv(next_full[size_t(l)], layer_hb ^ 1);
             }
         }
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l)), s);
-        for (int mb = 0, b0 = 0; b0 < n; ++mb, b0 += kQ4eMb) {
-            const int T = std::min(kQ4eMb, n - b0);
+        int lim_w_layer = lim_w_init;
+        for (int mb = 0, b0 = 0; b0 < n; ++mb, b0 += mb_cap) {
+            const int T = std::min(mb_cap, n - b0);
             float* st = qpf.st + size_t(b0) * pitch;
             const int* pv = qpf.posv + b0;
             mark(l, mb, 0);
@@ -1213,15 +1263,6 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                 df->capture(l, qpf.mixed + size_t(src) * size_t(e), b0 + T - (b0 > df_r0 ? b0 : df_r0), 1, s, lo);
             }
             mark(l, mb, 2);
-            bool layer_staged = false;
-        if (can_stage && y.full && I.kv.hkq[size_t(l)]) {
-            if (!hs_inflight) stage_hkv(l);
-            if (hs_inflight) {
-                cudaStreamWaitEvent(s, hs_ev, 0);
-                hs_inflight = false;
-                layer_staged = true;
-            }
-        }
         const int nt_pf = q4e_pf_planes();
         auto mm_aq_m = [&](const W& w, const float* x, int xs, float* out, int ys, int n_out, int n_in, Q4eAq& aq) -> bool {
             if (w.type != uint32_t(Type::BF16) && w.type != uint32_t(Type::F32) &&
@@ -1249,9 +1290,27 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                 } else {
                     vsrc = qpf.kbuf;
                 }
-                I.q4e_prep(l, qpf.qfull, qpf.kbuf, vsrc, y.qn, y.kn, qpf.qbuf, pv, T, rope3_h ? qpf.rope3 + 3 * size_t(b0) : nullptr);
                 const bool q8 = I.kv.fmt == KvFormat::Q8;
                 const size_t L = size_t(l);
+                if (limbus) {
+                    const int mb_pos0 = pos0 + b0;
+                    const int lim_w_next = std::max(lim_w_layer, seal_watermark_next(mb_pos0 + T, n_ctx));
+                    I.seal_w_push(lim_w_next, s);
+                    I.q4e_prep(l, qpf.qfull, qpf.kbuf, vsrc, y.qn, y.kn, qpf.qbuf, pv, T, rope3_h ? qpf.rope3 + 3 * size_t(b0) : nullptr);
+                    const int b0_blk = (lim_w_layer - kSealSinkTokens) / kSealBlockTokens;
+                    const int b1_blk = (lim_w_next - kSealSinkTokens) / kSealBlockTokens;
+                    if (b1_blk > b0_blk) {
+                        if (!dec::seal_encode_blocks(I.kstage[L], I.vstage[L],
+                                                     reinterpret_cast<uint8_t*>(I.kv.kq[L]), I.kv.ks[L], I.kv.km[L],
+                                                     reinterpret_cast<uint8_t*>(I.kv.vq[L]), I.kv.vs[L], I.kv.vm[L],
+                                                     n_ctx, cc.n_head_kv, cc.hd, seal_blocks(n_ctx), b0_blk,
+                                                     b1_blk - b0_blk, kSealStagePositions - 1, pt, s))
+                            return false;
+                    }
+                    lim_w_layer = lim_w_next;
+                } else {
+                    I.q4e_prep(l, qpf.qfull, qpf.kbuf, vsrc, y.qn, y.kn, qpf.qbuf, pv, T, rope3_h ? qpf.rope3 + 3 * size_t(b0) : nullptr);
+                }
                 // rows [0, nd) attend every earlier position (the tensor-core kernel); a row with more complete
                 // blocks than the selection keeps attends its selected blocks and its tail, kQsaG rows at a time
                 fmark(0);
@@ -1268,11 +1327,11 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                     nd = std::clamp(p_first - (pos0 + b0), 0, T);
                 }
                 fmark(1);
-                if (nd > 0 && !q8) {
+                if (nd > 0 && !q8 && !limbus) {
                     ops::attention_rows(qpf.qbuf, I.kc[L], I.vc[L], qpf.qfull, qpf.attn, pos0 + b0, nd, n_ctx, 0, cc.n_head,
                                         cc.n_head_kv, cc.hd, attn_scale, s, true, pt);
                 } else if (nd > 0) {
-                    // a Q8 pool: f16 windows of kQ4ePfWin positions, the attention continuing its softmax across them
+                    // a Q8 or Limbus pool: f16 windows of kWin positions, the attention continuing its softmax across them
                     constexpr int kWin = 4096;
                     if (!qpf.kwin && (!(qpf.kwin = dalloc<float>(size_t(kWin) * kvw / 2 + 64)) ||
                                       !(qpf.vwin = dalloc<float>(size_t(kWin) * kvw / 2 + 64)) ||
@@ -1281,12 +1340,20 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                     const int total = pos0 + b0 + nd;
                     for (int k0 = 0; k0 < total; k0 += kWin) {
                         const int rows = std::min(kWin, (total - k0 + 63) / 64 * 64);
-                        ops::kv_expand_window(I.kv.kq[L], I.kv.ks[L], I.kv.vq[L], I.kv.vs[L], reinterpret_cast<__half*>(qpf.kwin),
-                                              reinterpret_cast<__half*>(qpf.vwin), k0, rows, total, cc.n_head_kv, kWin, s, pt,
-                                              I.kv.resident_pages, layer_staged ? hstage.kq : I.kv.hkq[L],
-                                              layer_staged ? hstage.ks : I.kv.hks[L],
-                                              layer_staged ? hstage.vq : I.kv.hvq[L],
-                                              layer_staged ? hstage.vs : I.kv.hvs[L]);
+                        if (limbus) {
+                            dec::kv_expand_limbus(reinterpret_cast<const uint8_t*>(I.kv.kq[L]), I.kv.ks[L], I.kv.km[L],
+                                                  reinterpret_cast<const uint8_t*>(I.kv.vq[L]), I.kv.vs[L], I.kv.vm[L],
+                                                  I.lek[L], I.lev[L], reinterpret_cast<__half*>(qpf.kwin),
+                                                  reinterpret_cast<__half*>(qpf.vwin), k0, rows, total, lim_w_layer, n_ctx,
+                                                  cc.n_head_kv, cc.hd, kWin, pt, s);
+                        } else {
+                            ops::kv_expand_window(I.kv.kq[L], I.kv.ks[L], I.kv.vq[L], I.kv.vs[L], reinterpret_cast<__half*>(qpf.kwin),
+                                                  reinterpret_cast<__half*>(qpf.vwin), k0, rows, total, cc.n_head_kv, kWin, s, pt,
+                                                  I.kv.resident_pages, layer_staged ? qpf.hstage_kq[layer_hb] : I.kv.hkq[L],
+                                                  layer_staged ? qpf.hstage_ks[layer_hb] : I.kv.hks[L],
+                                                  layer_staged ? qpf.hstage_vq[layer_hb] : I.kv.hvq[L],
+                                                  layer_staged ? qpf.hstage_vs[layer_hb] : I.kv.hvs[L]);
+                        }
                         const int flags = (k0 == 0 ? 1 : 0) | (k0 + kWin >= total ? 2 : 0);
                         ops::attention_rows_window(qpf.qbuf, reinterpret_cast<const __half*>(qpf.kwin), reinterpret_cast<const __half*>(qpf.vwin),
                                                    qpf.qfull, qpf.attn, pos0 + b0, nd, k0, rows, kWin, cc.n_head, cc.n_head_kv, cc.hd,
@@ -1294,21 +1361,35 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                     }
                 }
                 fmark(2);
+                qsa::LimbusPlanes lim{};
+                if (limbus) {
+                    lim.kq = reinterpret_cast<const uint8_t*>(I.kv.kq[L]);
+                    lim.ks = I.kv.ks[L];
+                    lim.km = I.kv.km[L];
+                    lim.vq = reinterpret_cast<const uint8_t*>(I.kv.vq[L]);
+                    lim.vs = I.kv.vs[L];
+                    lim.vm = I.kv.vm[L];
+                    lim.sk = I.lek[L];
+                    lim.sv = I.lev[L];
+                    lim.n_ctx = n_ctx;
+                    lim.seal_w = I.d_seal_w;
+                }
                 for (int g0 = nd; g0 < T; g0 += kQsaG) {
                     const int G = std::min(kQsaG, T - g0), heads = qq.idx_heads;
                     const int nv_max = (pos0 + b0 + g0 + G) / kp;
                     if (!qsa::select_rows(qpf.iqn + size_t(g0) * heads * 128, qsa.pool[size_t(l)], qpf.qscores, qsa.stride,
                                           qpf.qsel, pv + g0, G, nv_max, kp, heads, n_top, s))
                         return false;
-                    if (!qsa::attention_rows(qpf.qbuf + size_t(g0) * qw, q8 ? nullptr : I.kc[L], q8 ? nullptr : I.vc[L],
+                    if (!qsa::attention_rows(qpf.qbuf + size_t(g0) * qw, (q8 || limbus) ? nullptr : I.kc[L], (q8 || limbus) ? nullptr : I.vc[L],
                                              qpf.qfull + size_t(g0) * 2 * qw, qpf.attn + size_t(g0) * qw, qpf.qscr, qpf.qsel,
                                              pv + g0, pt, 0, G, kp, n_top, cc.n_head, cc.n_head_kv, attn_scale, s,
                                              q8 ? I.kv.kq[L] : nullptr, q8 ? I.kv.ks[L] : nullptr, q8 ? I.kv.vq[L] : nullptr,
                                              q8 ? I.kv.vs[L] : nullptr, q8 ? I.kv.resident_pages : 0,
-                                             q8 ? (layer_staged ? hstage.kq : I.kv.hkq[L]) : nullptr,
-                                             q8 ? (layer_staged ? hstage.ks : I.kv.hks[L]) : nullptr,
-                                             q8 ? (layer_staged ? hstage.vq : I.kv.hvq[L]) : nullptr,
-                                             q8 ? (layer_staged ? hstage.vs : I.kv.hvs[L]) : nullptr))
+                                             q8 ? (layer_staged ? qpf.hstage_kq[layer_hb] : I.kv.hkq[L]) : nullptr,
+                                             q8 ? (layer_staged ? qpf.hstage_ks[layer_hb] : I.kv.hks[L]) : nullptr,
+                                             q8 ? (layer_staged ? qpf.hstage_vq[layer_hb] : I.kv.hvq[L]) : nullptr,
+                                             q8 ? (layer_staged ? qpf.hstage_vs[layer_hb] : I.kv.hvs[L]) : nullptr,
+                                             limbus ? &lim : nullptr))
                         return false;
                 }
                 fmark(3);
@@ -1340,6 +1421,13 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             ops::hc_combine_rows(st, qpf.out, qpf.inj, hc, e, T, inv_hc, s);
             mark(l, mb, 3);
         }
+        if (layer_staged && qpf.hs_done[layer_hb]) {
+            (void)cudaEventRecord(qpf.hs_done[layer_hb], s);
+            hs_done_armed[layer_hb] = true;
+            // Single-buffer fallback: launch the next full-attention layer's staging right after attention finishes
+            // so it still overlaps across this layer's FFN and all intervening GDN layers.
+            if (hstage.bufs == 1 && next_full[size_t(l)] >= 0) (void)stage_hkv(next_full[size_t(l)], 0);
+        }
         // the FFN half, once the layer's experts are in: the attention half above did not need them
         if (cudaStreamWaitEvent(s, qpf.staged[b], 0) != cudaSuccess) return false;
         for (int fb = 0, f0 = 0; f0 < n; ++fb, f0 += kQ4eFfn) {
@@ -1355,11 +1443,8 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l) + 1), s);
         if (cudaEventRecord(qpf.done[b], s) != cudaSuccess) return false;
         if (l + 1 < nl) {
-            if (can_stage && L[size_t(l + 1)].full && I.kv.hkq[size_t(l + 1)]) {
-                if (hs_done) { cudaEventRecord(hs_done, s); cudaStreamWaitEvent(qq.cstream, hs_done, 0); }
-                stage_hkv(l + 1);
-            }
-            if (plog) {   // the copy's own time: the wait for the buffer's last reader first
+            if (limbus) I.seal_w[size_t(I.st.cur)] = std::max(lim_w_init, seal_watermark_next(pos0 + n, n_ctx));
+    if (plog) {   // the copy's own time: the wait for the buffer's last reader first
                 cudaStreamWaitEvent(qq.cstream, qpf.done[b ^ 1], 0);
                 cudaEventRecord(ev_at(kSt + 2 * size_t(l + 1)), qq.cstream);
             }
@@ -1367,6 +1452,7 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             if (plog) cudaEventRecord(ev_at(kSt + 2 * size_t(l + 1) + 1), qq.cstream);
         }
     }
+    if (limbus) I.seal_w[size_t(I.st.cur)] = std::max(lim_w_init, seal_watermark_next(pos0 + n, n_ctx));
     if (plog) {
         cudaStreamSynchronize(s);
         double st_ms = 0, c_ms = 0, sec[5] = {0, 0, 0, 0, 0}, mix_full = 0;

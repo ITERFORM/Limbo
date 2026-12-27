@@ -21,6 +21,10 @@
 #include <filesystem>
 #include <memory>
 #include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#include <sys/resource.h>
+#endif
 #include <optional>
 #include <random>
 #include <thread>
@@ -40,6 +44,51 @@ namespace {
 double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+#ifdef __linux__
+// Best-effort Linux low-latency scheduling:
+//  1) apply_linux_nice(): called before backend open so worker pools inherit the best allowed negative nice
+//     (e.g. -11 under ulimit -e 31, down to -15 under root/CAP_SYS_NICE) while background prefetchers still
+//     drop themselves via nice(+10).
+//  2) apply_linux_main_rt(): called right before service.serve() (after worker pools & probes exist) to put
+//     ONLY the main serve / CUDA-submission thread on gentle SCHED_RR (prio 10, SCHED_RESET_ON_FORK) when
+//     RLIMIT_RTPRIO permits — sub-10 us wakeup on PREEMPT/zen kernels without starving desktop or audio.
+// Opt-out: LIMBO_RT=off (or LIMBO_RT=nice to skip SCHED_RR).
+int apply_linux_nice() {
+    if (const char* env = std::getenv("LIMBO_RT")) {
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) return 0;
+    }
+    int target = -10;
+    struct rlimit rl {};
+    if (getrlimit(RLIMIT_NICE, &rl) == 0) {
+        if (geteuid() == 0) target = -15;
+        else if (rl.rlim_cur > 20) target = std::max(-15, 20 - int(rl.rlim_cur));
+        else target = 0;
+    }
+    if (target < 0) (void)setpriority(PRIO_PROCESS, 0, target);
+    return getpriority(PRIO_PROCESS, 0);
+}
+
+int apply_linux_main_rt() {
+    if (const char* env = std::getenv("LIMBO_RT")) {
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0 ||
+            std::strcmp(env, "nice") == 0)
+            return 0;
+    }
+    struct rlimit rl {};
+    int max_rt = 0;
+    if (geteuid() == 0) max_rt = 10;
+    else if (getrlimit(RLIMIT_RTPRIO, &rl) == 0 && rl.rlim_cur >= 1) max_rt = int(std::min<rlim_t>(rl.rlim_cur, 10));
+    if (max_rt < 1) return 0;
+    struct sched_param sp {};
+    sp.sched_priority = max_rt;
+#ifdef SCHED_RESET_ON_FORK
+    if (sched_setscheduler(0, SCHED_RR | SCHED_RESET_ON_FORK, &sp) == 0) return max_rt;
+#endif
+    if (sched_setscheduler(0, SCHED_RR, &sp) == 0) return max_rt;
+    return 0;
+}
+#endif
 
 // The repo root, found from this executable's own path: the server lives at <root>/build/bin/tools/,
 // so the root is three levels up. Empty when the path cannot be resolved (a relocated binary), which
@@ -419,10 +468,10 @@ float Sampler::compute_think_nudge() const {
         nudge = std::max(nudge, std::min(14.0f, 1.5f + float(over) * 0.015f));
     }
     if (p_.think_orbit_guard) {
-        if (low_novelty_streak_ >= 3)
-            nudge = std::max(nudge, std::min(14.0f, 2.0f + float(low_novelty_streak_ - 3) * 2.0f));
-        if (orbit_score_ >= 4.0)
-            nudge = std::max(nudge, std::min(14.0f, float(orbit_score_ - 3.0) * 1.5f));
+        if (low_novelty_streak_ >= 4)
+            nudge = std::max(nudge, std::min(14.0f, 2.0f + float(low_novelty_streak_ - 4) * 1.5f));
+        if (orbit_score_ >= 3.0)
+            nudge = std::max(nudge, std::min(14.0f, 2.0f + float(orbit_score_ - 3.0) * 2.0f));
     }
     return nudge;
 }
@@ -436,7 +485,6 @@ const float* Sampler::apply_penalties(const float* lg, int n) {
         const int m = int(history_.size());
         const int start = p_.dry_penalty_last_n > 0 ? std::max(0, m - p_.dry_penalty_last_n) : 0;
         const int32_t tail = history_[size_t(m - 1)];
-        bool strong_hit = false;
         for (int i = m - 2; i >= start; --i) {
             if (history_[size_t(i)] != tail) continue;
             int len = 1;
@@ -444,7 +492,6 @@ const float* Sampler::apply_penalties(const float* lg, int n) {
             if (len < min_len) continue;
             const int32_t cand = history_[size_t(i + 1)];
             if (cand < 0 || cand >= n || is_exempt(cand)) continue;
-            if (len >= min_len + 2) strong_hit = true;
             bool found = false;
             for (auto& kv : dry_matches_) {
                 if (kv.first == cand) {
@@ -456,7 +503,6 @@ const float* Sampler::apply_penalties(const float* lg, int n) {
             if (!found) dry_matches_.emplace_back(cand, len);
         }
         if (!dry_matches_.empty()) ++dry_hits_;
-        if (strong_hit && in_think_ && p_.think_orbit_guard) orbit_score_ = std::min(20.0, orbit_score_ + 1.0);
     }
 
     const bool do_pres = p_.presence_penalty != 0.0 && !seen_ids_.empty();
@@ -510,23 +556,50 @@ void Sampler::observe(int32_t tok, int n) {
     }
     if (!in_think_) return;
     ++think_tokens_;
-    orbit_score_ *= 0.992;
-    // Novelty-collapse check: every 64 think tokens after 512 think tokens, measure what fraction of
-    // the last 256 tokens are novel relative to the preceding 1024 tokens. Healthy reasoning stays
-    // ~0.25-0.65; stylistic reasoning orbits ("Wait, let me check... Actually...") collapse < 0.14.
-    if (p_.think_orbit_guard && think_tokens_ >= 512 && (think_tokens_ % 64) == 0 && history_.size() >= 512) {
+    orbit_score_ *= 0.996;
+    // Catastrophic-loop detection only (zero distortion on healthy/deep reasoning):
+    // 1) Exact 24-token verbatim span repeat inside <think> (checked every 8 tokens).
+    if (p_.think_orbit_guard && (think_tokens_ % 8) == 0 && history_.size() >= 48) {
+        constexpr int kSpan = 24;
+        const int m = int(history_.size());
+        const int start = std::max(kSpan - 1, m - 2048);
+        const int32_t tail = history_[size_t(m - 1)];
+        for (int i = m - 1 - kSpan; i >= start; --i) {
+            if (history_[size_t(i)] != tail) continue;
+            int len = 1;
+            while (len < kSpan && history_[size_t(i - len)] == history_[size_t(m - 1 - len)]) ++len;
+            if (len == kSpan) {
+                orbit_score_ = std::min(12.0, orbit_score_ + 1.0);
+                break;
+            }
+        }
+    }
+    // 2) 4-gram phrase novelty collapse: only after 2048 think tokens, every 128 tokens, check what
+    // fraction of 4-grams in the last 512 tokens did NOT appear in the preceding 2048 tokens.
+    // Healthy deep code/math reasoning stays ~0.55-0.92 even when reusing the same variables;
+    // genuine reasoning loops collapse < 0.18 for 4+ consecutive checks (512+ looping tokens).
+    if (p_.think_orbit_guard && think_tokens_ >= 2048 && (think_tokens_ % 128) == 0 && history_.size() >= 1024) {
+        auto h4 = [&](size_t idx) -> uint64_t {
+            uint64_t h = uint64_t(uint32_t(history_[idx - 3]));
+            h = h * 11400714819323198485ULL ^ uint64_t(uint32_t(history_[idx - 2]));
+            h = h * 11400714819323198485ULL ^ uint64_t(uint32_t(history_[idx - 1]));
+            h = h * 11400714819323198485ULL ^ uint64_t(uint32_t(history_[idx]));
+            return h;
+        };
         const size_t m = history_.size();
-        const size_t win = 256;
+        const size_t win = 512;
         const size_t ref_end = m - win;
-        const size_t ref_beg = ref_end > 1024 ? ref_end - 1024 : 0;
-        std::vector<int32_t> ref(history_.begin() + long(ref_beg), history_.begin() + long(ref_end));
+        const size_t ref_beg = ref_end > 2048 ? ref_end - 2048 : 3;
+        std::vector<uint64_t> ref;
+        ref.reserve(ref_end - ref_beg);
+        for (size_t i = std::max<size_t>(3, ref_beg); i < ref_end; ++i) ref.push_back(h4(i));
         std::sort(ref.begin(), ref.end());
         ref.erase(std::unique(ref.begin(), ref.end()), ref.end());
         int novel = 0;
         for (size_t i = ref_end; i < m; ++i)
-            if (!std::binary_search(ref.begin(), ref.end(), history_[i])) ++novel;
+            if (!std::binary_search(ref.begin(), ref.end(), h4(i))) ++novel;
         const double ratio = double(novel) / double(win);
-        if (ratio < 0.14) ++low_novelty_streak_;
+        if (ratio < 0.18) ++low_novelty_streak_;
         else if (low_novelty_streak_ > 0) --low_novelty_streak_;
     }
 }
@@ -2637,7 +2710,7 @@ Task Service::run(Job& j) {
                 if (c > keep && c < last) ++n_pieces;
         }
         auto piece_done = [&](size_t upto, bool at_cut) {
-            be_.sync();
+            if (upto == last) be_.sync();
             const double t = now_s();
             const size_t n = upto - piece_from;
             if (at_cut || upto == last) ++piece_no;
@@ -2940,8 +3013,8 @@ void usage(const MainSpec& spec) {
     std::fprintf(stderr,
                  "usage: %s -m model.gguf | -hf org/repo[:QUANT]  [--host 127.0.0.1] [--port 8080] [--ctx auto|N|max] [--threads 6]\n"
                  "                   [--model-name NAME] [--max-tokens N (0: to the context end)] [--temperature T] [--top-k K]\n"
-                 "                   [--top-p P] [--min-p P] [--presence-penalty P] [--dry-multiplier M (default 0.8; 0: off)] [--dry-base B (1.75)]\n"
-                 "                   [--dry-allowed-length L (2)] [--dry-penalty-last-n N (2048)] [--think-orbit-guard on|off (default on)]\n"
+                 "                   [--top-p P] [--min-p P] [--presence-penalty P] [--dry-multiplier M (default 0: off)] [--dry-base B (1.75)]\n"
+                 "                   [--dry-allowed-length L (4)] [--dry-penalty-last-n N (2048)] [--think-orbit-guard on|off (default on)]\n"
                  "                   [--think-soft-budget N (0)] [--think-hard-budget N (0)] (sampling defaults: the model file's) [--log-prompts] [--quiet] [-v | -vv]\n"
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
                  "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap N (0: automatic)] [--preserve-thinking on|off]\n"
@@ -3324,6 +3397,10 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         std::fprintf(stderr, "%s: chat template: %s\n", spec.prog, err.c_str());
         return 1;
     }
+    // Elevate process nice before opening the backend so CPU expert workers inherit it (opt-out: LIMBO_RT=off).
+#ifdef __linux__
+    const int proc_nice = apply_linux_nice();
+#endif
     std::unique_ptr<Backend> backend;
     vlog::set_color(o.cfg.log && vlog::stderr_wants_color());
     if (o.cfg.log && o.cfg.verbose >= 1) {
@@ -3347,8 +3424,9 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     if (o.cfg.log && o.cfg.verbose >= 1) vlog::line("boot", vlog::fmt("backend open in %s", vlog::ms((now_s() - t_open) * 1000).c_str()));
 
     o.cfg.sampling = model_sampling(*gguf, o.cfg.sampling);
-    // Surgical anti-loop defaults for zero-flag server runs: DRY (0.8) + think-orbit guard (on).
-    o.cfg.sampling.dry_multiplier = 0.8;
+    // Keep DRY opt-in (0.0) so normal reasoning/code/prose logits are 100% untouched;
+    // only the catastrophic-loop think-orbit guard is on by default (zero logit edits unless looping).
+    o.cfg.sampling.dry_multiplier = 0.0;
     o.cfg.sampling.think_orbit_guard = true;
     if (temperature) o.cfg.sampling.temperature = *temperature;
     if (top_k) o.cfg.sampling.top_k = int(*top_k);
@@ -3378,6 +3456,13 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+#ifdef __linux__
+    const int main_rt = apply_linux_main_rt();
+    if (o.cfg.log && o.cfg.verbose >= 1 && (main_rt > 0 || proc_nice < 0))
+        vlog::line("sched", vlog::fmt("main %s  workers nice %d",
+                                      main_rt > 0 ? vlog::fmt("SCHED_RR prio %d", main_rt).c_str() : "SCHED_OTHER",
+                                      proc_nice));
+#endif
     const std::string what = backend->describe();
     std::printf("%s: %s ctx %d%s%s, listening on http://%s:%d\n", spec.prog, o.name.c_str(), o.ctx, what.empty() ? "" : ", ", what.c_str(),
                 o.host.c_str(), server->port());

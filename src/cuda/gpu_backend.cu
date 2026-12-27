@@ -74,10 +74,15 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
     // qwen4exp's K/V: f16 when asked for, else Q8 (Strata's int8 rows at 128K). Its expert slab takes every byte the pool
     // leaves, so the format is fixed before the slab is sized (Gpu::open reserves exactly that pool), never Q4.
     if (q4e && plan.want == "q4") {
-        if (err) *err = "qwen4exp's attention reads an f16 or a Q8 K/V pool (--kv f16|q8|auto), not q4";
+        if (err) *err = "qwen4exp's attention reads f16, Q8 or Limbus K/V (--kv f16|q8|limbus|auto), not q4";
         return nullptr;
     }
-    const KvFormat q4e_fmt = plan.want == "f16" ? KvFormat::F16 : KvFormat::Q8;
+    // Default for qwen4exp (--kv auto): Limbus (4-bit block-sealed interior + exact FP16 sink/ring),
+    // saving ~1.9 GiB vs F16 / ~620 MiB vs Q8 at 142k ctx so hundreds more NVFP4 experts stay in VRAM.
+    // Explicit --kv-resident > 0 with --kv auto selects Q8 (host-KV spill requires Q8).
+    const KvFormat q4e_fmt = plan.want == "f16" ? KvFormat::F16
+                           : (plan.want == "q8" || (plan.want == "auto" && plan.kv_resident > 0)) ? KvFormat::Q8
+                                                                                                   : KvFormat::Limbus;
     {
         size_t fb = 0, tb = 0;
         if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) b->free_at_open_ = fb;
@@ -161,7 +166,7 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
         }
         const std::vector<std::vector<KvFormat>> classes =
             g.is_q4e() ? std::vector<std::vector<KvFormat>>{{q4e_fmt}}
-            : plan.want == "auto" ? std::vector<std::vector<KvFormat>>{{KvFormat::F16, KvFormat::Q8}, {KvFormat::Q4}}
+            : plan.want == "auto" ? std::vector<std::vector<KvFormat>>{{KvFormat::F16, KvFormat::Q8}, {KvFormat::Limbus, KvFormat::Q4}}
                                   : std::vector<std::vector<KvFormat>>{{fixed_fmt}};
         KvFormat pick = classes.back().back();
         int slots = 0, pages = want_pages;
@@ -413,14 +418,14 @@ GpuBackend::~GpuBackend() {
 int GpuBackend::n_vocab() const { return gpu_->n_vocab(); }
 int GpuBackend::n_ctx() const { return n_ctx_; }
 void GpuBackend::reset() {
-    spec_.live = false;
+    spec_.invalidate();
     spec_.wide_live = false;  // LSP-02: the horizon re-seeds at the next continuing cycle (the donor resets on slot reset)
     if (spec_.ngram) ng_.cur().clear();
     gpu_->reset();
 }
 
 void GpuBackend::step(int32_t token, int pos, bool head) {
-    spec_.live = false;
+    spec_.invalidate();
     if (spec_.ngram) ng_.cur().put(pos, &token, 1, true);
     if (!gpu_->step(token, pos, head)) {
         // A failed launch leaves an error pending on the stream; name it before the server resets the session.
@@ -451,7 +456,7 @@ constexpr int kPassRows = 32;  // the widest batched pass of any model (batch_pa
 bool GpuBackend::forward_batch(Row* rows, int n) {
     const int width = std::min(gpu_->batch_max(), kPassRows);
     if (n < 2 || width < 2) return serve::Backend::forward_batch(rows, n);  // a lone row is the plain step
-    spec_.live = false;
+    spec_.invalidate();
     const size_t nv = size_t(gpu_->n_vocab());
     for (int i = 0; i < n; ++i)
         if (rows[i].want_logits) {
@@ -721,7 +726,8 @@ bool GpuBackend::batch_pass(Row* rows, int m, float* store) {
     }
     if (guessed && !gpu_->commit_runs(keep)) return false;
     if (block && runs && share && !block_draft(rows, m, tok, len, keep, copied_well, share, beta)) return false;
-    spec_.live = false;  // the rows' states moved: the one-request run does not continue from here
+    spec_.invalidate();  // the rows' states moved: the one-request run does not continue from here
+    cur_slot_ = gpu_->slot();
     ng_.select(gpu_->slot());
     if (runs && share) spec_.batch_rate = 0.9 * spec_.batch_rate + 0.1 * (m + kept_guesses) / (1 + beta * (total - 1));
     if (verbose_ >= 2 && guessed)
@@ -731,7 +737,7 @@ bool GpuBackend::batch_pass(Row* rows, int m, float* store) {
 }
 
 void GpuBackend::prefill(const int32_t* tokens, int n, int pos0) {
-    spec_.live = false;
+    spec_.invalidate();
     if (gpu_->is_q4e()) spec_.base = 0;   // q4e: the block's cells are the positions (the prompt pass fills them)
     if (spec_.ngram) ng_.cur().put(pos0, tokens, n, false);
     if (!gpu_->prefill(tokens, n, pos0, false)) {
@@ -742,7 +748,7 @@ void GpuBackend::prefill(const int32_t* tokens, int n, int pos0) {
 }
 
 void GpuBackend::prefill_runs(const batch::PrefillRun* runs, int n_runs) {
-    spec_.live = false;
+    spec_.invalidate();
     if (gpu_->is_q4e()) spec_.base = 0;
     if (spec_.ngram) {
         for (int k = 0; k < n_runs; ++k) {
@@ -759,7 +765,7 @@ void GpuBackend::prefill_runs(const batch::PrefillRun* runs, int n_runs) {
 }
 
 void GpuBackend::prefill_rows(const int32_t* tokens, const RowInfo* rows, int n, int pos0) {
-    spec_.live = false;
+    spec_.invalidate();
     if (gpu_->is_q4e()) spec_.base = 0;
     if (spec_.ngram) ng_.cur().put(pos0, tokens, n, false);
     // The engine takes the projector's row per token (null: a plain vocabulary lookup) and the M-RoPE triple per
@@ -1127,18 +1133,23 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     const int nv = g.n_vocab();
     int32_t am[9] = {};
     auto fail = [&](const char* what) {
-        spec_.live = false;
+        spec_.invalidate();
         char msg[160];
         std::snprintf(msg, sizeof msg, "GPU speculation: %s at position %d (%s)", what, pos, cudaGetErrorString(cudaGetLastError()));
         throw std::runtime_error(msg);
     };
-    // the checked rows' tokens: on the device when greedy, else the rows' logits through the server's sampler
+    // the checked rows' tokens: on the device when greedy, else zero-copy pinned logits on q4e (async D2H) or rows_logits_
+    const float* rows_ptr = nullptr;
     auto fetch = [&](int T) {
         if (pick.greedy) {
             if (!amax(am, T)) fail("argmax");
         } else {
-            rows_logits_.resize(size_t(T) * size_t(nv));
-            if (!rlog(rows_logits_.data(), T)) fail("logits copy");
+            rows_ptr = q4e ? g.q4e_logits_rows_ptr(T) : nullptr;
+            if (!rows_ptr) {
+                rows_logits_.resize(size_t(T) * size_t(nv));
+                if (!rlog(rows_logits_.data(), T)) fail("logits copy");
+                rows_ptr = rows_logits_.data();
+            }
         }
     };
     auto choose = [&](int row, int32_t draft, bool* kept) -> int32_t {
@@ -1146,7 +1157,7 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
             *kept = am[row] == draft;
             return am[row];
         }
-        return pick.row(rows_logits_.data() + size_t(row) * size_t(nv), draft, kept);
+        return pick.row(rows_ptr + size_t(row) * size_t(nv), draft, kept);
     };
     ngram::Index* ix = spec_.ngram ? &ng_.cur() : nullptr;
     if (ix) ix->put(pos, &fed, 1, true);
@@ -1322,7 +1333,8 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
             kwide = wide_n;
         }
     }
-    if (src == Plain) {  // an EMA only moves when its source runs: one cycle in a while tests each
+    if (src == Plain) {
+        spec_.df_inflight = false;  // an EMA only moves when its source runs: one cycle in a while tests each
         if (kmtp >= 1 && spec_.since_probe >= 16) {
             src = Mtp;
             k = 1;
@@ -1365,6 +1377,7 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     // env the drafter reads (LIMBO_TREE_NODES/DEPTH/BRANCHING); NODES=8 DEPTH=7 BRANCHING=1 reproduces the greedy chain.
     static const bool tree_gate = std::getenv("LIMBO_TREE") && std::atoi(std::getenv("LIMBO_TREE")) != 0;
     if (tree_gate && dfok && pick.greedy && !q4e && room && kroom >= 1) {
+        spec_.df_inflight = false;
         // the drafts stay within the linear window's 7 so the caller's out buffer (Row::next[8]) is never overrun and
         // spec_.prev stays within its 9-slot MTP window; the anchor is node 0, so the tree carries at most 8 nodes.
         const int t_drafts = std::min(kroom, 7);
@@ -1422,6 +1435,7 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         }
     }
     if (src == Wide) {
+        spec_.df_inflight = false;
         int kept = 0;
         int32_t next = -1;
         if (!wide_verify(fed, pos, wide_t, kwide, &kept, &next, win, cmt, fetch, choose, pick.stop)) fail("wide verify");
@@ -1467,6 +1481,7 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         t_block = verbose_ >= 2 || q4e ? ms_since(t_call) : 0;
     }
     if (src == Plain) {
+        spec_.df_inflight = false;
         // q4e: the block's cells are the positions; the rows of the last pass it has not read go into its K/V first
         if (q4e && spec_.mtp && !drafted) {
             if (cont) {
@@ -1504,7 +1519,14 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     if (src == Dflash) {
         spec_.since_probe_df = 0;
         int32_t dt[8];
-        if (!g.df_draft_start(fed, pos) || !g.df_draft_wait(dt, dconf)) fail("dflash draft");
+        const bool hit_inflight = spec_.df_inflight && spec_.df_inflight_tok == fed &&
+                                  spec_.df_inflight_pos == pos && spec_.df_inflight_slot == cur_slot_;
+        spec_.df_inflight = false;
+        if (hit_inflight) {
+            if (!g.df_draft_wait(dt, dconf)) fail("dflash draft");
+        } else {
+            if (!g.df_draft_start(fed, pos) || !g.df_draft_wait(dt, dconf)) fail("dflash draft");
+        }
         // the drafts are in: the length of the window is chosen again from each draft's own confidence (the block's cost is spent)
         if (!spec_.fixed_k) {
             double bestr = 0, e = 1, pr = 1;
@@ -1587,6 +1609,7 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
             if (!g.mtp_rows(&d[j - 1], 1, pos + j - 2 - spec_.base, true) || !g.mtp_argmax(&d[j], 1)) fail("chained draft");
         t_block = verbose_ >= 2 || q4e ? ms_since(t_call) : 0;
     } else {
+        spec_.df_inflight = false;
         spec_.since_probe_ng = 0;
         for (int j = 1; j <= k; ++j) d[j] = dr.tok[j - 1];
     }
@@ -1620,6 +1643,19 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         next = choose(kw, -1, &kept);
     }
     if (!cmt(m + 1)) fail("commit");
+    // Async DFlash2 pre-launch: overlap the 4 ms neural drafter pass with host EMA/SSE streaming and next-round
+    // ngram/corpus lookup whenever we are not mid-streak on a hot 100%-accept ngram copy run.
+    spec_.df_inflight = false;
+    const int next_pos = pos + m + 1;
+    if (spec_.dflash && !(pick.stop && pick.stop(next)) && (src != Ngram || m < k) &&
+        next_pos + 9 <= g.n_ctx() && g.df_len() == next_pos) {
+        if (g.df_draft_start(next, next_pos)) {
+            spec_.df_inflight = true;
+            spec_.df_inflight_tok = next;
+            spec_.df_inflight_pos = next_pos;
+            spec_.df_inflight_slot = cur_slot_;
+        }
+    }
     for (int j = 1; j <= m; ++j) out[j - 1] = d[j];
     out[m] = next;
     if (src == Mtp) {

@@ -2011,6 +2011,7 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
                     const Q4eRows::Run& u = qrw.runs[k];
                     if (u.r0 < r0 || u.r0 >= r0 + n) continue;
                     if (!select(u.slot)) return false;  // its page table and its indexer
+                    if (I.kv.fmt == KvFormat::Limbus) I.seal_w_push(I.seal_w[size_t(u.slot)], s);
                     const int* pb_ = qrw.d_args + 2 * u.r0 + 1;
                     const size_t T_ = size_t(u.r0 - r0);
                     I.q4e_prep(l, qfull + T_ * 2 * qw, kbuf + T_ * kvw, vsrc + T_ * kvw, y.qn, y.kn, qbuf + T_ * qw, pb_, u.n);
@@ -2331,6 +2332,7 @@ bool Gpu::Impl::q4e_rows_submit(int l, int r0, int n, int g, bool last) {
                 q4e_scale_dn_kernel<<<dim3(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(n_dma_pairs)), 256, 0, ds>>>(
                     qrw.dn_dma, reinterpret_cast<const float*>(y.dsc.p), qrw.dma_id_d, e);
         }
+        if (cudaEventRecord(qq.dma_ev, ds) != cudaSuccess) return false;
         qq.dma_n += uint64_t(n_dma_exp);
     }
     if (ck.on) ck.sync += std::chrono::duration<double, std::milli>(t_lane - t_bell).count();
@@ -2343,7 +2345,14 @@ bool Gpu::Impl::q4e_rows_finish(int l, int g, bool last) {
     Q4eClock& ck = Q4eClock::get();
     const auto t0 = std::chrono::steady_clock::now();
     if (qrw.n_miss[g] > 0) q.lane->wait();
-    if (qrw.n_dma[g] > 0 && cudaStreamSynchronize(q.dma_stream) != cudaSuccess) return false;
+    if (qrw.n_dma[g] > 0) {
+        const cudaError_t qe = cudaEventQuery(q.dma_ev);
+        if (qe == cudaErrorNotReady) {
+            if (cudaEventSynchronize(q.dma_ev) != cudaSuccess) return false;
+        } else if (qe != cudaSuccess) {
+            return false;
+        }
+    }
     if (ck.on) ck.lane += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     q4e_done(2 * l + g);
     if (last) q4e_pr_poll(l);
@@ -2369,6 +2378,10 @@ bool Gpu::Impl::step_q4e(int32_t token, int pos, bool head) {
     if (pos < 0 || pos >= n_ctx) return false;
     I.qsa_pos = pos;
     if (!I.ensure_dec_scratch() || !I.pages_for(pos, pos + 1)) return false;
+    if (I.kv.fmt == KvFormat::Limbus) {
+        if (!I.ensure_seal_staging()) return false;
+        I.seal_w_push(I.seal_w[size_t(I.st.cur)], s);
+    }
     qq.tok_hist[static_cast<size_t>(pos)] = token;
 
     // The token, the position and this call's doorbell number reach the kernels through device memory.
@@ -2447,6 +2460,7 @@ bool Gpu::Impl::step_q4e(int32_t token, int pos, bool head) {
     }
     if (!I.q4e_moe_serve(cc.n_layer_main - 1)) return fail();
     if (!I.q4e_end()) return false;
+    if (I.kv.fmt == KvFormat::Limbus && !I.seal_progress(I.st.cur, pos + 1)) return false;
     if (ck.on) {
         (void)cudaStreamSynchronize(s);
         ck.end_token(cc.n_layer_main, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wall).count(),
@@ -2551,6 +2565,19 @@ bool Gpu::Impl::ensure_q4e_rows() {
                       cudaHostGetDevicePointer(reinterpret_cast<void**>(&qrw.dn_hd), qrw.dn_h, 0) != cudaSuccess))
         return false;
     if (!qrw.d_am && !(qrw.d_am = dalloc<int32_t>(size_t(row_cap)))) return false;
+    if (!qrw.logits_h) {
+        if (cudaHostAlloc(reinterpret_cast<void**>(&qrw.logits_h),
+                          size_t(kQ4eRows) * size_t(cc.n_vocab) * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            qrw.logits_h = nullptr;
+            (void)cudaGetLastError();
+        }
+    }
+    if (qrw.logits_h && !qrw.logits_ev) {
+        if (cudaEventCreateWithFlags(&qrw.logits_ev, cudaEventDisableTiming) != cudaSuccess) {
+            qrw.logits_ev = nullptr;
+            (void)cudaGetLastError();
+        }
+    }
     if (!qrw.dma_x && q.dma_buf) {
         constexpr size_t kD = Q4eCtl::kDma;
         if (!(qrw.dma_x = dalloc<float>(kD * size_t(cc.n_embd))) ||
@@ -2647,6 +2674,7 @@ bool Gpu::Impl::launch_q4e_commit(int n) {
                            2 * cc.dt_rank, qrw.o, vn, n, cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale,
                            s, true);
     }
+    if (I.kv.fmt == KvFormat::Limbus && !I.seal_progress(I.st.cur, qrw.pos0 + n)) return false;
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2689,6 +2717,10 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
     if (!I.ensure_q4e_rows() || T < 1 || T > kQ4eRows) return false;
     if (pos0 < 0 || pos0 + T > n_ctx) return false;
     if (!I.ensure_dec_scratch() || !I.pages_for(pos0, pos0 + T)) return false;
+    if (I.kv.fmt == KvFormat::Limbus) {
+        if (!I.ensure_seal_staging()) return false;
+        I.seal_w_push(I.seal_w[size_t(I.st.cur)], s);
+    }
     for (int t = 0; t < T; ++t) qq.tok_hist[static_cast<size_t>(pos0 + t)] = tokens[t];
 
     // The rows attention reads its position from device memory, exactly as the single-row step does (that is why
@@ -2782,12 +2814,24 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
     // optional because only the last token of a speculative pass needs it).
     if (!I.q4e_hc_read_rows(qq.head_hc, qrw.st, T)) return fail();
     if (!q4e_gemv_rows(I.head.type, I.head.p, qrw.mixed, e, qrw.logits, cc.n_vocab, cc.n_vocab, e, T, s)) return fail();
+    qrw.logits_T = 0;
+    if (qrw.logits_h && qrw.logits_ev) {
+        if (cudaMemcpyAsync(qrw.logits_h, qrw.logits, size_t(T) * size_t(cc.n_vocab) * sizeof(float),
+                            cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+            cudaEventRecord(qrw.logits_ev, s) != cudaSuccess)
+            return fail();
+        qrw.logits_T = T;
+    }
     if (ck.on) {
         (void)cudaEventRecord(ck.fin, s);
         ck.has_fin = true;
     }
     if (!I.q4e_rows_finish(nl - 1, split ? 1 : 0, true)) return fail();
     if (!I.q4e_end()) return false;
+    if (I.kv.fmt == KvFormat::Limbus) {
+        for (int k = 0; k < qrw.n_runs; ++k)
+            if (qrw.runs[k].n == 1 && !I.seal_progress(qrw.runs[k].slot, qrw.runs[k].pos + 1)) return false;
+    }
 
     // A window that IS the accepted sequence (write_back) advanced its own copy of the PLE conv history; hand it
     // back. ple_conv_silu_rows has no write_back -- it always rolls the history it is given -- so the window's
@@ -2810,6 +2854,7 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wall).count(), what,
                      pos0, qq.cache_hits - h0, qq.cache_lookups - l0, qq.miss_ram - r0, qq.miss_file - f0);
     }
+    if (write_back && I.kv.fmt == KvFormat::Limbus && !I.seal_progress(I.st.cur, pos0 + T)) return false;
     if (write_back) I.df_ingest(0, 0, T, pos0);  // a window that is not written back is ingested by commit(n), for the rows it keeps
     return cudaGetLastError() == cudaSuccess;
 }
@@ -2826,6 +2871,7 @@ bool Gpu::Impl::step_q4e_batch(const int* seq, const int32_t* tokens, const int*
     cudaStream_t s = stream;
     const int e = cc.n_embd, hc = qq.hc;
     if (!I.ensure_q4e_rows() || n_runs < 1 || n_runs > kQ4eBatch || !I.ensure_dec_scratch()) return false;
+    if (I.kv.fmt == KvFormat::Limbus && !I.ensure_seal_staging()) return false;
     int B = 0;
     for (int k = 0; k < n_runs; ++k) {
         const int n = rows ? rows[k] : 1;
@@ -2919,6 +2965,10 @@ bool Gpu::Impl::step_q4e_batch(const int* seq, const int32_t* tokens, const int*
     if (!q4e_gemv_rows(I.head.type, I.head.p, qrw.mixed, e, qrw.logits, cc.n_vocab, cc.n_vocab, e, B, s)) return fail();
     if (!I.q4e_rows_finish(nl - 1, split ? 1 : 0, true)) return fail();
     if (!I.q4e_end()) return false;
+    if (I.kv.fmt == KvFormat::Limbus) {
+        for (int k = 0; k < qrw.n_runs; ++k)
+            if (qrw.runs[k].n == 1 && !I.seal_progress(qrw.runs[k].slot, qrw.runs[k].pos + 1)) return false;
+    }
     qrw.pos0 = 0;
     qrw.last_T = 0;  // no window to commit or to draft from
     qrw.pending = 0;
@@ -2999,6 +3049,12 @@ bool Gpu::Impl::commit_q4e_runs(const int* keep) {
         ops::head_norm_rows(qrw.conv, cc.qkv_w, qrw.qk, qkn_w, B, 2 * cc.n_k_head, cc.gdn_head, gdn_eps, gdn_scale, s);
         ops::gdn_scan_runs(rs, nk, qrw.qk, qkn_w, qrw.conv + 2 * qn, cc.qkv_w, al, al + cc.dt_rank, 2 * cc.dt_rank, qrw.o, vn,
                            cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s);
+    }
+    if (kv.fmt == KvFormat::Limbus) {
+        for (int k = 0; k < qrw.n_runs; ++k) {
+            const Q4eRows::Run& u = qrw.runs[k];
+            if (u.n > 1 && keep[k] > 0 && !seal_progress(u.slot, u.pos + keep[k])) return false;
+        }
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -3163,9 +3219,21 @@ bool Gpu::q4e_commit(int n) {
     return true;
 }
 
+const float* Gpu::q4e_logits_rows_ptr(int T) {
+    Impl& I = *p_;
+    if (!I.qrw.ready || !I.qrw.logits_h || !I.qrw.logits_ev || T < 1 || T > I.qrw.logits_T) return nullptr;
+    if (cudaEventSynchronize(I.qrw.logits_ev) != cudaSuccess) return nullptr;
+    return I.qrw.logits_h;
+}
+
 bool Gpu::q4e_read_logits_rows(float* out, int T) {
     Impl& I = *p_;
     if (!I.qrw.ready || !out || T < 1 || T > Impl::kQ4eRows) return false;
+    if (I.qrw.logits_h && I.qrw.logits_ev && T <= I.qrw.logits_T) {
+        if (cudaEventSynchronize(I.qrw.logits_ev) != cudaSuccess) return false;
+        std::memcpy(out, I.qrw.logits_h, size_t(T) * size_t(I.c.n_vocab) * sizeof(float));
+        return true;
+    }
     if (cudaStreamSynchronize(I.stream) != cudaSuccess) return false;
     return cudaMemcpy(out, I.qrw.logits, size_t(T) * size_t(I.c.n_vocab) * sizeof(float), cudaMemcpyDeviceToHost) ==
            cudaSuccess;
@@ -3244,7 +3312,11 @@ void Gpu::Impl::q4e_prep(int l, const float* qfull, const float* kbuf, const flo
                          const int* pos_dev, int T, const int* rope3) {
     const Cfg& cc = c;
     const size_t L = size_t(l);
-    if (kv.fmt == KvFormat::Q8)
+    if (kv.fmt == KvFormat::Limbus)
+        dec::attn_prep_limbus(qfull, kbuf, vsrc, qn, kn, qbuf, lek[L], lev[L], pos_dev, T, n_ctx, cc.eps, cc.rope_base,
+                              cc.rope_dim, cc.n_head, cc.n_head_kv, cc.hd, stream, rope3, rope_shift_, nullptr,
+                              kstage[L], vstage[L], d_seal_w);
+    else if (kv.fmt == KvFormat::Q8)
         dec::attn_prep_q8(qfull, kbuf, vsrc, qn, kn, qbuf, kv.kq[L], kv.ks[L], kv.vq[L], kv.vs[L], pos_dev, T, cc.eps, cc.rope_base,
                           cc.rope_dim, cc.n_head, cc.n_head_kv, cc.hd, stream, pt(), rope3, rope_shift_,
                           kv.resident_pages, kv.hkq[L], kv.hks[L], kv.hvq[L], kv.hvs[L]);
@@ -3257,6 +3329,11 @@ bool Gpu::Impl::q4e_attend(int l, const float* qbuf, const float* qfull, float* 
     const Cfg& cc = c;
     const size_t L = size_t(l);
     const float scale = static_cast<float>(1.0 / std::sqrt(double(cc.hd)));
+    if (kv.fmt == KvFormat::Limbus)
+        return dec::attention_limbus(qbuf, reinterpret_cast<const uint8_t*>(kv.kq[L]), kv.ks[L], kv.km[L],
+                                     reinterpret_cast<const uint8_t*>(kv.vq[L]), kv.vs[L], kv.vm[L],
+                                     lek[L], lev[L], qfull, attn, scr, pos_dev, T, n_ctx, cc.n_head, cc.n_head_kv,
+                                     cc.hd, scale, stream, pt(), d_seal_w);
     if (kv.fmt == KvFormat::Q8)
         return dec::attention_q8(qbuf, kv.kq[L], kv.ks[L], kv.vq[L], kv.vs[L], qfull, attn, scr, pos_dev, T, n_ctx, cc.n_head,
                                  cc.n_head_kv, cc.hd, scale, stream, pt(), kv.resident_pages, kv.hkq[L], kv.hks[L], kv.hvq[L], kv.hvs[L]);
@@ -3288,11 +3365,26 @@ bool Gpu::Impl::q4e_qsa(int l, const float* mixed, int x_stride, int T, int pos0
         return false;
     const float scale = float(1.0 / std::sqrt(double(cc.hd)));
     const bool q8 = kv.fmt == KvFormat::Q8;
-    if (!qsa::attention_rows(qbuf, q8 ? nullptr : kc[size_t(l)], q8 ? nullptr : vc[size_t(l)], qfull, attn, qsa.scr, qsa.sel, pos_dev,
-                             pt(), 0, T, kp, n_top, cc.n_head, cc.n_head_kv, scale, s, q8 ? kv.kq[size_t(l)] : nullptr,
-                             q8 ? kv.ks[size_t(l)] : nullptr, q8 ? kv.vq[size_t(l)] : nullptr, q8 ? kv.vs[size_t(l)] : nullptr,
-                             q8 ? kv.resident_pages : 0, q8 ? kv.hkq[size_t(l)] : nullptr, q8 ? kv.hks[size_t(l)] : nullptr,
-                             q8 ? kv.hvq[size_t(l)] : nullptr, q8 ? kv.hvs[size_t(l)] : nullptr))
+    const bool limbus = kv.fmt == KvFormat::Limbus;
+    const size_t Ls = size_t(l);
+    qsa::LimbusPlanes lim{};
+    if (limbus) {
+        lim.kq = reinterpret_cast<const uint8_t*>(kv.kq[Ls]);
+        lim.ks = kv.ks[Ls];
+        lim.km = kv.km[Ls];
+        lim.vq = reinterpret_cast<const uint8_t*>(kv.vq[Ls]);
+        lim.vs = kv.vs[Ls];
+        lim.vm = kv.vm[Ls];
+        lim.sk = lek[Ls];
+        lim.sv = lev[Ls];
+        lim.n_ctx = n_ctx;
+        lim.seal_w = d_seal_w;
+    }
+    if (!qsa::attention_rows(qbuf, (q8 || limbus) ? nullptr : kc[Ls], (q8 || limbus) ? nullptr : vc[Ls], qfull, attn, qsa.scr, qsa.sel, pos_dev,
+                             pt(), 0, T, kp, n_top, cc.n_head, cc.n_head_kv, scale, s, q8 ? kv.kq[Ls] : nullptr,
+                             q8 ? kv.ks[Ls] : nullptr, q8 ? kv.vq[Ls] : nullptr, q8 ? kv.vs[Ls] : nullptr,
+                             q8 ? kv.resident_pages : 0, q8 ? kv.hkq[Ls] : nullptr, q8 ? kv.hks[Ls] : nullptr,
+                             q8 ? kv.hvq[Ls] : nullptr, q8 ? kv.hvs[Ls] : nullptr, limbus ? &lim : nullptr))
         return false;
     *sparse = true;
     return true;

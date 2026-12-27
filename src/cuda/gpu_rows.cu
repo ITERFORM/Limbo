@@ -1316,10 +1316,14 @@ bool Gpu::Impl::ensure_seal_staging() {
     return true;
 }
 
+namespace {
+__global__ void set_i32_k(int32_t* dst, int32_t val) { *dst = val; }
+}  // namespace
+
 void Gpu::Impl::seal_w_push(int w, cudaStream_t s) {
-    if (kv.fmt != KvFormat::Limbus || !d_seal_w || !seal_w_pin) return;
-    *seal_w_pin = w;
-    cudaMemcpyAsync(d_seal_w, seal_w_pin, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    if (kv.fmt != KvFormat::Limbus || !d_seal_w) return;
+    // Pass by kernel argument value: 100% race-free across back-to-back calls on `s` with zero PCIe transfer.
+    set_i32_k<<<1, 1, 0, s>>>(d_seal_w, w);
 }
 
 void Gpu::Impl::pf_pos0_push(int pos0, cudaStream_t s) {

@@ -153,7 +153,7 @@ public:
     int snapshot_slots() const override { return gpu_->snapshot_slots(); }
     bool snapshot(int slot) override { return gpu_->snapshot(slot); }
     bool restore(int slot) override {
-        spec_.live = false;
+        spec_.invalidate();
         return gpu_->restore(slot);
     }
     // Gpu::prefill() reads a piece shorter than 8 tokens token by token (the batched path starts at 8), which is
@@ -171,9 +171,12 @@ public:
     bool forward_batch(Row* rows, int n) override;
     bool batch_pass(Row* rows, int m, float* store);  // one pass of forward_batch
     bool select_slot(int h) override {
-        spec_.live = false;
+        spec_.invalidate();
         const bool ok = gpu_->select_slot(h);
-        if (ok) ng_.select(h);
+        if (ok) {
+            cur_slot_ = h;
+            ng_.select(h);
+        }
         return ok;
     }
     void set_vram_reserve(uint64_t bytes) override { reserve_ = bytes; }
@@ -196,13 +199,13 @@ public:
     }
     int slot_pages(int slot) const override { return gpu_->slot_pages(slot); }
     void cut(int keep) override {
-        spec_.live = false;
+        spec_.invalidate();
         if (spec_.ngram) ng_.cur().truncate(size_t(std::max(0, keep)));
         gpu_->slot_cut(keep);
     }
     bool reserve(int n) override { return gpu_->slot_reserve(n); }
     bool share(int from, int n) override {
-        spec_.live = false;
+        spec_.invalidate();
         const bool ok = gpu_->slot_share(from, n);
         if (ok && spec_.ngram) ng_.share(from, size_t(n));
         return ok;
@@ -249,6 +252,14 @@ private:
         bool ngram = false;         // drafts from the slot's tape
         bool dflash = false;        // the DFlash2 drafter is loaded
         bool live = false;          // the next call may continue the run: nothing else touched the state since
+        bool df_inflight = false;   // async DFlash2 draft pre-launched at end of previous decode_spec
+        int32_t df_inflight_tok = -1;
+        int df_inflight_pos = -1;
+        int df_inflight_slot = -1;
+        void invalidate() {
+            live = false;
+            df_inflight = false;
+        }
         int next_pos = -1;          // where that call must be
         int32_t c = -1;             // ... and the token it must feed (what the last call returned last)
         int base = 0;               // the block's position 0 among the model's positions
@@ -330,6 +341,7 @@ private:
         long runs = 0, cycles = 0, drafted = 0, accepted = 0, tokens = 0, plain = 0;  // since the last spec_stats()
     };
     mutable Spec spec_;
+    int cur_slot_ = 0;
     // The block's guesses for a slot's next batched row, made right after the pass that read the one before.
     struct BlockSlot {
         int next_pos = -1, base = 0, n = 0;

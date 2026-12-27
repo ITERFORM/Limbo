@@ -142,6 +142,9 @@ public:
     bool q4e_step_rows(const int32_t* tokens, int T, int pos0, bool write_back);
     bool q4e_commit(int n);
     bool q4e_read_logits_rows(float* out, int T);
+    // Zero-copy pointer to the pinned host buffer filled asynchronously by the last q4e_step_rows(T).
+    // Waits on its completion event only; nullptr if pinned staging was unavailable.
+    const float* q4e_logits_rows_ptr(int T);
     // The greedy token of each of the T rows of the last q4e_step_rows (lowest index on a tie). Synchronises.
     bool q4e_argmax_rows(int32_t* out, int T);
     // Test hook: every resident expert (VRAM, then the RAM tier) read back and compared with the file's bytes, and the

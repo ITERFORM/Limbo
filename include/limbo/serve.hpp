@@ -260,9 +260,9 @@ struct SamplerParams {
     // extends an already-seen suffix of length >= dry_allowed_length within the last
     // dry_penalty_last_n generated tokens by dry_multiplier * dry_base^(len - dry_allowed_length).
     // Leaves 1..dry_allowed_length overlaps untouched (0.0 penalty) so normal prose/code stays clean.
-    double dry_multiplier = 0.0;    // 0 = off; serve CLI defaults to 0.8
+    double dry_multiplier = 0.0;    // 0 = off (opt-in; never distorts normal reasoning by default)
     double dry_base = 1.75;         // exponential base (>= 1.0)
-    int dry_allowed_length = 2;     // overlaps <= this length get 0 penalty
+    int dry_allowed_length = 4;     // overlaps <= this length get 0 penalty
     int dry_penalty_last_n = 2048;  // lookback window in generated tokens (0 = whole history)
     // Thinking-orbit guard: when inside <think> and novelty collapses or DRY repeats spike
     // (or think_soft_budget > 0 is crossed), ramps a logit boost on </think> at line/paragraph

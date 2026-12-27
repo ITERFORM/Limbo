@@ -26,7 +26,11 @@ endif
 
 CXX      ?= g++
 AR       ?= ar
-CXXFLAGS ?= -std=c++20 -O2 -g -Wall -Wextra -Werror
+NATIVE   ?= $(if $(GITHUB_ACTIONS),0,1)
+DEBUG    ?= 0
+_native_cxx := $(if $(filter 1,$(NATIVE)),-march=native -mtune=native -fno-plt,)
+_debug_cxx  := $(if $(filter 1,$(DEBUG)),-g,)
+CXXFLAGS ?= -std=c++20 -O3 $(_native_cxx) $(_debug_cxx) -Wall -Wextra -Werror
 CPPFLAGS += -Iinclude
 
 # The oracle is the operator's llama.cpp build, used as a measuring device (docs/CLEANROOM.md).
@@ -158,5 +162,7 @@ gtest:
 
 clean:
 	rm -rf $(BUILD)
+
+-include $(DEPS)
 
 -include $(DEPS)

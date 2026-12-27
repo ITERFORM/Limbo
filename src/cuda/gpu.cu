@@ -829,12 +829,26 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
         uint64_t headroom = 512ull << 20;   // + the server's --vram-reserve-mib (256): ~768 MiB stay free
         if (const char* h = std::getenv("LIMBO_Q4E_HEADROOM_MB")) headroom = uint64_t(std::atoll(h)) << 20;
         uint64_t vram_budget = cache_free > headroom ? uint64_t(cache_free) - headroom : 0;
-        // what the backend makes after this: the K/V pool of n_ctx positions in the format it asked for (f16 or Q8), the
+        // what the backend makes after this: the K/V pool of n_ctx positions in the format it asked for (f16, Q8 or Limbus), the
         // sparse indexer's pool and the split-decode partials, ~3 KiB a position; and the MTP block
         {
-            const KvFormat pf_fmt = kv_fmt == KvFormat::Q8 ? KvFormat::Q8 : KvFormat::F16;
+            const KvFormat pf_fmt = kv_fmt == KvFormat::Limbus ? KvFormat::Limbus
+                                  : kv_fmt == KvFormat::Q8     ? KvFormat::Q8
+                                                               : KvFormat::F16;
             const int kv_res_pos = (kv_resident > 0 && pf_fmt == KvFormat::Q8) ? std::min(n_ctx, kv_resident) : n_ctx;
-            const uint64_t ctx_b = uint64_t(kv_res_pos + 512) * (I.page_bytes(pf_fmt) / 256) + uint64_t(n_ctx + 512) * 3072;
+            uint64_t kv_b = 0;
+            if (pf_fmt == KvFormat::Limbus) {
+                const int pg = (n_ctx + 512 + 255) / 256;
+                uint64_t n_full = 0;
+                for (const Layer& y : I.L)
+                    if (y.full) ++n_full;
+                // Sealed pool + 1 slot edges + per-layer kstage/vstage (512 * n_head_kv * hd * 2 * 4B).
+                kv_b = I.pool_bytes(KvFormat::Limbus, pg) +
+                       n_full * uint64_t(kSealStagePositions) * uint64_t(I.c.n_head_kv) * uint64_t(I.c.hd) * 8ULL;
+            } else {
+                kv_b = uint64_t(kv_res_pos + 512) * (I.page_bytes(pf_fmt) / 256);
+            }
+            const uint64_t ctx_b = kv_b + uint64_t(n_ctx + 512) * 3072;
             vram_budget = vram_budget > ctx_b ? vram_budget - ctx_b : 0;
             uint64_t pf = 0;
             // the MTP layer beside the slab (its tensors, its K/V and rows), from an external file or built-in blk.<mtp_layer>

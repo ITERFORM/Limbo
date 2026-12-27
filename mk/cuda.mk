@@ -54,6 +54,7 @@ _nvcc_found := $(if $(NVCC),$(shell command -v $(NVCC) 2>/dev/null))
 ifneq ($(_nvcc_found),)
 NVCC_VERSION := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)
 NVCC_MAJOR   := $(firstword $(subst ., ,$(NVCC_VERSION)))
+NVCC_MINOR   := $(word 2,$(subst ., ,$(NVCC_VERSION)))
 # The architectures this nvcc can build SASS for, ascending: "75 80 86 ...".
 NVCC_SM      := $(shell $(NVCC) --list-gpu-code 2>/dev/null | sed -n 's/^sm_\([0-9][0-9]*\)$$/\1/p' | sort -n | tr '\n' ' ')
 # The compute capability of every GPU nvidia-smi reports, "8.9" -> 89, once each, ascending.
@@ -135,7 +136,11 @@ $(warning limbo cuda is OFF ($(_cuda_off)) but src/cuda/*.cu exists: kernel, CUD
 endif
 endif
 
-NVCCFLAGS ?= -std=c++20 -O2 $(CUDA_GENCODE) -lineinfo --Werror all-warnings -Xcompiler -Wall,-Wextra,-Werror
+CUDA_LINEINFO ?= 0
+_nvcc_lineinfo := $(if $(filter 1,$(CUDA_LINEINFO)),-lineinfo,)
+_nvcc_split    := $(if $(shell [ "$(NVCC_MAJOR)" -ge 13 ] 2>/dev/null || ([ "$(NVCC_MAJOR)" -eq 12 ] && [ "$(NVCC_MINOR)" -ge 1 ]) 2>/dev/null && echo y),--split-compile 4,)
+_xcomp_native  := $(if $(filter 1,$(NATIVE)),$(_comma)-march=native$(_comma)-mtune=native,)
+NVCCFLAGS ?= -std=c++20 -O3 -Xptxas -O3 --extra-device-vectorization --threads 0 $(_nvcc_split) $(CUDA_GENCODE) $(_nvcc_lineinfo) --Werror all-warnings -Xcompiler -O3$(_xcomp_native),-Wall,-Wextra,-Werror
 
 # ---- the report --------------------------------------------------------------------------------------------------------
 .PHONY: cuda-info cuda-flags
@@ -185,6 +190,7 @@ CUDA_SRCS := $(wildcard src/cuda/*.cu)
 CUDA_HOST_SRCS := $(wildcard src/cuda/*.cpp)
 CUDA_OBJS := $(patsubst src/cuda/%.cu,$(OBJ)/cuda/%.o,$(CUDA_SRCS)) \
              $(patsubst src/cuda/%.cpp,$(OBJ)/cuda/%.o,$(CUDA_HOST_SRCS))
+CUDA_DEPS := $(CUDA_OBJS:.o=.d)
 CUDA_LIB  := $(BUILD)/liblimbo_cuda.a
 
 CUDA_TEST_SRCS := $(wildcard tests/cuda_*_test.cu)
@@ -207,13 +213,15 @@ $(CUDA_STAMP): cuda-stamp-check
 	@mkdir -p $(dir $@)
 	@echo '$(NVCC) $(NVCCFLAGS)' | cmp -s - $@ || echo '$(NVCC) $(NVCCFLAGS)' > $@
 
-$(OBJ)/cuda/%.o: src/cuda/%.cu $(wildcard include/limbo/*.hpp) $(wildcard include/limbo/cuda/*.hpp) $(wildcard src/cuda/*.hpp src/cuda/*.cuh) $(CUDA_STAMP)
+$(OBJ)/cuda/%.o: src/cuda/%.cu $(CUDA_STAMP)
 	@mkdir -p $(dir $@)
-	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) -c $< -o $@
+	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) -MD -MF $(@:.o=.d) -c $< -o $@
 
-$(OBJ)/cuda/%.o: src/cuda/%.cpp $(wildcard include/limbo/*.hpp) $(wildcard include/limbo/cuda/*.hpp) $(wildcard src/cuda/*.hpp src/cuda/*.cuh) $(CUDA_STAMP)
+$(OBJ)/cuda/%.o: src/cuda/%.cpp $(CUDA_STAMP)
 	@mkdir -p $(dir $@)
-	$(NVCC) -std=c++20 -O2 -Xcompiler -Wall,-Wextra,-Werror $(CPPFLAGS) -x c++ -c $< -o $@
+	$(NVCC) -std=c++20 -O3 -Xcompiler -O3$(_xcomp_native),-Wall,-Wextra,-Werror $(CPPFLAGS) -MD -MF $(@:.o=.d) -x c++ -c $< -o $@
+
+-include $(CUDA_DEPS)
 
 $(CUDA_LIB): $(CUDA_OBJS)
 	@mkdir -p $(dir $@)
