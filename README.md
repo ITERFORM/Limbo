@@ -150,7 +150,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 
 | Architecture | Models | GPU execution |
 |---|---|---|
-| `qwen35moe` | Qwen3.6-35B-A3B, Qwen3.8-27B-MoE | graph decode, batched int8 prefill, MTP, DFlash2, verify windows |
+| `qwen35moe` | Qwen3.6-35B-A3B, Qwen3.8-27B-MoE *(dense 27B deformed into a MoE)* | graph decode, batched int8 prefill, MTP, DFlash2, verify windows |
 | `qwen35` | Qwen3.8-27B, Signal-3.8-27B | int8 decode and verify windows, pipelined int8 prefill, MTP, DFlash2 |
 | `qwen4exp` | [Cyber-Frost-35B-NVFP4-Q8-PLE](https://huggingface.co/ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE) (daily driver), Qwen3.8-Flash-Next, Qwen4-35B-A3B | tiered experts (VRAM, pinned RAM, disk + CPU lane), layer-major prefill, sparse attention (QSA), vision (`--mmproj`) |
 | `inkling2_loop` | Inkling-2-Mini, Verre-26B-A3B | resident single-graph decode, DSpark drafts, host-expert offload |
@@ -176,7 +176,7 @@ flowchart TD
 
 - **Strict loading:** GGUF shards are memory-mapped and checked tensor by tensor (type, byte count, shape, expected map). Unclaimed tensors fail load. Geometry is asserted from tensors, not metadata alone.
 - **Arithmetic contract:** Fixed reduction order where parity requires it. Int8 kernels dispatch by weight format, width, and plane count — never batch size — so single decode steps and verify windows compute identical bits.
-- **Quantization (written from scratch):** Hand-written native CUDA and CPU kernels — no ggml, no cuBLAS — for `F32`, `F16`, `BF16`, `Q8_0`, `Q2_0`, `Q2_K`–`Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, and `NVFP4`.
+- **Quantization (written from scratch):** Hand-written native CUDA and CPU kernels — no ggml, no cuBLAS — from ternary/1-bit and Trellis (`IQ1_S`, `IQ1_M`, `TQ2_T`, `TQK6`, `TQK7`, `TQP5`–`TQP7`) through 2/3/4-bit (`Q2_0`, `Q2_K`–`Q6_K`, `Q5_0`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `MXFP4`, `NVFP4`) up to `Q8_0`, `F16`, `BF16`, and `F32`. Next target: 100B+ MoEs on constrained hardware.
   *The system is never merely built. It participates in building what it becomes.*
 - **Paged K/V & checkpoints:** One pool of 256-position pages shared across slots with refcounting, copy-on-write, prefix adoption, and recurrent-state rollback. Context up to 262,144 positions, bounded by model and free VRAM.
   - `limbus` *(default on `qwen4exp`)*: 16-token block-sealed 4-bit interior (per-channel BF16 means + per-block BF16 scale) with exact FP16 sink `[0..128)` and exact FP16 moving ring (~31% of `f16`).
