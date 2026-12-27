@@ -380,7 +380,15 @@ void test_frag_fused_two_streams() {
     CUDA_OK(cudaMemcpy(dW1, h1.data(), h1.size(), cudaMemcpyHostToDevice));
     CUDA_OK(cudaMemcpy(dx, x.data(), sizeof(float) * x.size(), cudaMemcpyHostToDevice));
     CUDA_OK(cudaMemcpy(du, u.data(), sizeof(float) * u.size(), cudaMemcpyHostToDevice));
-    CHECK(cu::frag_takes(type, n_in, n_out, s1), "the stream with scratch takes the fragment route for this type");
+    int dev = 0, maj = 0, min = 0;
+    CUDA_OK(cudaGetDevice(&dev));
+    CUDA_OK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
+    CUDA_OK(cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev));
+    if (maj * 10 + min >= 75) {
+        CHECK(cu::frag_takes(type, n_in, n_out, s1), "the stream with scratch takes the fragment route for this type");
+    } else {
+        std::printf("skip frag_takes check on sm_%d%d (no Turing mma_s8 fragment route)\n", maj, min);
+    }
 
     // the dual form: y0 = W0 x and y1 = W1 x, fragment-backed on s1, FP32-fused on a stream without scratch
     std::vector<float> frag0(static_cast<size_t>(n_out)), frag1(static_cast<size_t>(n_out));
