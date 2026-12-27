@@ -772,6 +772,36 @@ LIMBO_AVX2 void deq_iq1_s_avx2(const uint8_t* src, float* dst, uint64_t n) {
 }
 
 
+// IQ1_M: dl * (grid_i8 + delta), super-scale f16 packed in the top nibbles of the four scale words.
+LIMBO_AVX2 void deq_iq1_m_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    for (uint64_t b = 0; b < n; b += 256, src += 56) {
+        const uint8_t* qs = src;
+        const uint8_t* qh = src + 32;
+        const uint16_t sc[4] = {uint16_t(rd16(src + 48)), uint16_t(rd16(src + 50)), uint16_t(rd16(src + 52)),
+                                uint16_t(rd16(src + 54))};
+        const uint16_t sbits = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0u) | ((sc[2] >> 4) & 0x0f00u) | (sc[3] & 0xf000u));
+        const float d = f16_to_f32(sbits);
+        float* out = dst + b;
+        for (int ib = 0; ib < 8; ++ib, qs += 4, qh += 2) {
+            const __m256 dl0 = _mm256_set1_ps(d * float(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 7u) + 1));
+            const __m256 dl1 = _mm256_set1_ps(d * float(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7u) + 1));
+            const unsigned idx[4] = {unsigned(qs[0]) | ((unsigned(qh[0]) << 8) & 0x700u),
+                                     unsigned(qs[1]) | ((unsigned(qh[0]) << 4) & 0x700u),
+                                     unsigned(qs[2]) | ((unsigned(qh[1]) << 8) & 0x700u),
+                                     unsigned(qs[3]) | ((unsigned(qh[1]) << 4) & 0x700u)};
+            const __m256 delta[4] = {_mm256_set1_ps((qh[0] & 0x08u) ? -kIq1Delta : kIq1Delta),
+                                     _mm256_set1_ps((qh[0] & 0x80u) ? -kIq1Delta : kIq1Delta),
+                                     _mm256_set1_ps((qh[1] & 0x08u) ? -kIq1Delta : kIq1Delta),
+                                     _mm256_set1_ps((qh[1] & 0x80u) ? -kIq1Delta : kIq1Delta)};
+            for (int l = 0; l < 4; ++l) {
+                const __m256 g = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(grid8(kIq1sGrid[idx[l]])));
+                _mm256_storeu_ps(out, _mm256_mul_ps(l < 2 ? dl0 : dl1, _mm256_add_ps(g, delta[l])));
+                out += 8;
+            }
+        }
+    }
+}
+
 // 16 unsigned bytes (values < 256) to floats, two vectors.
 LIMBO_AVX2 inline void u8x16_to_f(__m128i b, __m256& lo, __m256& hi) {
     lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b));
@@ -1044,6 +1074,7 @@ bool dequant_row(uint32_t type, const uint8_t* src, float* dst, uint64_t n) {
             case Type::IQ3_XXS: if (whole256) { deq_iq3_xxs_avx2(src, dst, n); return true; } break;
             case Type::IQ3_S: if (whole256) { deq_iq3_s_avx2(src, dst, n); return true; } break;
             case Type::IQ1_S: if (whole256) { deq_iq1_s_avx2(src, dst, n); return true; } break;
+            case Type::IQ1_M: if (whole256) { deq_iq1_m_avx2(src, dst, n); return true; } break;
             case Type::IQ4_NL: if (n % 32 == 0) { deq_iq4_nl_avx2(src, dst, n); return true; } break;
             case Type::IQ4_XS: if (whole256) { deq_iq4_xs_avx2(src, dst, n); return true; } break;
             case Type::Q8_0: if (n % 32 == 0) { deq_q8_0_avx2(src, dst, n); return true; } break;
