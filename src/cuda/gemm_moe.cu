@@ -164,7 +164,7 @@ __global__ void __launch_bounds__(256 / MT) moe_kernel(const Args a) {
                 dsc[j][h] = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(rp[j][h] + d_offset<TY>())));
             }
 
-#pragma unroll
+#pragma unroll (TY == kQ2_K ? 1 : 16)
         for (int i = 0; i < 16; i += KS) {
             uint32_t A[KS][MT][2];
             float SW[MT][2], MN[MT][2];
