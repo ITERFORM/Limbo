@@ -82,11 +82,27 @@ limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 \
     -v
 ```
 
-> **Limbus vs Q8 host-spill at 256K (16 GB VRAM, measured live on `4220065`):**
-> - **Default (`--kv auto` / `--kv limbus`, no `--kv-resident`):** Entire 256K KV stays in VRAM (**1.57 GiB** vs ~3.4 GiB Q8 / ~5.6 GiB F16) with exact FP16 sink `[0..128)` + exact FP16 recent ring, zero PCIe KV spills, **5,000 resident NVFP4 experts** alongside BF16 DFlash2 + 2 slots + 4 checkpoints (**83.4 tok/s** solo decode, **96.0%** drafts kept, **3/3** Inception escapes, **0** cross-slot bleed).
-> - **8-agent concurrency (`--slots 8 --checkpoints 8`, `LIMBO_Q4E_HEADROOM_MB=2048`):** Keeps all 8 agents resident simultaneously at 256K with zero slot eviction.
+> **Limbus vs Q8 host-spill at 256K (16 GB VRAM, measured live on `4220065` / `9b58be6`):**
+> - **Default 2-slot (`--kv auto` / `--kv limbus`, no `--kv-resident`):** Entire 256K KV stays in VRAM (**1.57 GiB** vs ~3.4 GiB Q8 / ~5.6 GiB F16) with exact FP16 sink `[0..128)` + exact FP16 recent ring, zero PCIe KV spills, **5,000 resident NVFP4 experts** alongside BF16 DFlash2 + 2 slots + 4 checkpoints (**83.4 tok/s** solo decode, **96.0%** drafts kept, **3/3** Inception escapes, **0** cross-slot bleed).
+> - **8-agent concurrency (`--slots 8 --checkpoints 8`, `LIMBO_Q4E_HEADROOM_MB=512`):** Keeps all **8 of 8** agents resident simultaneously at 256K (`3,600` experts + `1.58 GiB` Limbus KV + `617 MiB` BF16 DFlash2 + `8` checkpoints), lifting `x8` aggregate decode from `56.3` → **152.0 tok/s** and cutting `x8` wall time from `900.9 s` (timeout) → **424.1 s** with **0** bleed.
 > - **Max-expert spill mode (`--kv q8 --kv-resident 16384`):** Keeps only 16K Q8 KV pages in VRAM (~176 MiB) and spills older KV to pinned RAM (double-buffered H2D overlap), freeing another ~1.4 GiB for **~5,800+ resident NVFP4 experts** on 16 GB cards. Do **not** pass `--kv-resident` when you want Limbus — `--kv auto` switches to Q8 whenever `--kv-resident > 0`.
 > - **Single-slot max residency:** Drop `--slots 1 --checkpoints 2` (or `--draft-quant q8`) for another ~500–900 MiB (+300–550 more resident NVFP4 experts).
+
+### Measured progression on RTX 4060 Ti (16 GB) · `bench/inception.py`
+
+Same model file (`Cyber-Frost-35B-NVFP4-Q8-PLE`, 40.86 GiB), same 16 GB card + Ryzen 7 3800X, live end-to-end agent runs (`bench/results/*.json`):
+
+| Metric | Dec 15<br>`f16` · 256K · 2-slot · off | Dec 21<br>`q8` · 65K · 4-slot · DFlash2 | Dec 27 (`4220065`)<br>`limbus` · 256K · 2-slot · DFlash2 | Dec 27 (`9b58be6`)<br>`limbus` · 256K · 8-slot · DFlash2 |
+|---|---:|---:|---:|---:|
+| Context window | 262,144 | 65,536 | **262,144** | **262,144** |
+| Resident NVFP4 experts | 2,400 / 10,240 | 5,160 / 10,240 | **5,000 / 10,240** | **3,600 / 10,240** |
+| Concurrent slots (peak active) | 2 (2) | 4 (4) | 2 (2) | **8 (8)** |
+| Solo escapes (3 seeds, depth/5) | 3/3 (5.00) | 3/3 (5.00) | **3/3 (5.00)** | 2/3 (4.33) |
+| Solo decode / prefill | 39.1 / 596.6 tok/s | 86.5 / 847.9 tok/s | **83.4 / 734.7 tok/s** | 74.1 / **737.2 tok/s** |
+| Solo wall (3 dreams) · cache · drafts | 5.4 min · 87.4% · — | 3.2 min · 82.7% · 90.6% | **2.6 min** · 87.0% · **96.0%** | 3.6 min · 82.7% · 68.4% |
+| `x1` / `x2` / `x4` / `x8` aggregate decode | 37.0 / 56.5 / 96.1 / 209.8 tok/s | 76.7 / 165.5 / 84.9 / 69.3 tok/s | 74.6 / 67.2 / 64.2 / 56.3 tok/s | 59.5 / 59.5 / 73.7 / **152.0 tok/s** |
+| `x4` wall · `x8` wall *(900 s cap)* | 109.1 s · 900.4 s | 49.0 s · 900.6 s | 76.9 s · 900.9 s | **69.0 s · 424.1 s** |
+| Agents back (`x1·x2·x4·x8`) · bleed | 1/1 · 2/2 · 4/4 · 4/8 · 0 | 1/1 · 2/2 · 4/4 · 4/8 · 0 | 1/1 · 2/2 · 4/4 · 2/8 · **0** | 1/1 · 2/2 · 3/4 · **5/8** · **0** |
 
 | Arg / Env | For | What it does |
 |---|---|---|
@@ -237,15 +253,37 @@ Limbo is written independently in C++20/CUDA. Research drew on ideas from [llama
 | [ISOMORPH](https://github.com/ITERFORM/ISOMORPH) | Quantitative backtesting, forward, and live execution |
 | [MazeMaker](https://github.com/ITERFORM/Mazemaker) | Semantic memory, knowledge graph, and consolidation |
 | [Ariadne](https://github.com/ITERFORM/Ariadne) | Native C++20 agent harness |
-| **Ariadne's desk** (`ariadne-desktop`) | Isolated native Linux desktop runtime for the agent herself (`desktopd` + Xvfb + i3 + x11vnc in rootless Podman) |
+| [Ariadne's desk](https://github.com/ITERFORM/ariadne-desktop) | Isolated native Linux desktop runtime for the agent herself (`desktopd` + Xvfb + i3 + x11vnc in rootless Podman) |
 | **Limbo** | Local model loading, quantized execution, placement, and serving |
 | [Pulse](https://github.com/ITERFORM/Pulse) | Signal aggregation scored by verifiable metrics |
 
 Ariadne and Limbo are independent; Ariadne calls Limbo over the standard HTTP API with two shared-pool slots by default.
 
-While every lab out there is busy larping about Electron "desktop apps" and shipping Android companion apps (we've already had ours 3×-sandboxed since May anyway) just to steer 08/15 agents, we gave **Ariadne** her **own native Linux desktop** (`ariadne-desktop`): Xvfb + i3 + x11vnc inside a rootless Podman pod driven by a native C++20 `desktopd` daemon over a Unix socket (i3 IPC, XTEST, MIT-SHM — zero Playwright, zero `xdotool`, zero shell wrappers, zero host X11/Wayland/SSH mounted), with her own live video stream where humans sit beside her and watch read-only.
+While every lab out there is busy larping about Electron "desktop apps" and shipping Android companion apps (we've already had ours 3×-sandboxed since May anyway) just to steer 08/15 agents, we gave **Ariadne** her **own native Linux desktop** ([`ariadne-desktop`](https://github.com/ITERFORM/ariadne-desktop)): Xvfb + i3 + x11vnc inside a rootless Podman pod driven by a native C++20 `desktopd` daemon over a Unix socket (i3 IPC, XTEST, MIT-SHM — zero Playwright, zero `xdotool`, zero shell wrappers, zero host X11/Wayland/SSH mounted), with her own live video stream where humans sit beside her and watch read-only.
 
 *Merry Christmas — dear roleplayers. After our desktop rant, people will understand who is meant.*
+
+---
+
+## Philosophy
+
+> **Do not worship the frontier. Instrument it.**
+
+A transcript is a representation, not a mind.
+
+A context window is working capacity, not persistent memory.
+
+A tool is not sandboxed because its command was inspected.
+
+A retry is not safe merely because a request failed.
+
+A ported file is not a feature until the execution path reaches it.
+
+A benchmark is a question, not a verdict.
+
+The ITERFORM stack — Ariadne, Ariadne's desk, Limbo, MazeMaker — is built around these distinctions. Not another wrapper around a wrapper. Not another framework that hides its own execution.
+
+*Build the substrate. Measure the frontier. Keep the system understandable.*
 
 ---
 
