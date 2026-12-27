@@ -89,13 +89,20 @@ int first_cpu_of(const std::string& list) {   // "0,8" "0-3,8-11" -> 0
 
 std::vector<int> default_cpus(int max_workers, bool reserve_os) {
     const int n = int(std::thread::hardware_concurrency());
+    static const bool use_smt = []() {
+        const char* e = std::getenv("LIMBO_Q4E_SMT");
+        return e && e[0] == '1';
+    }();
     // physical core = lowest cpu among SMT siblings; L3 domain = lowest cpu sharing the L3
     std::map<int, std::vector<int>> domains;   // L3 id -> physical cores (lowest sibling), ascending
-    std::vector<int> seen;
+    std::vector<int> smt_sibs;
     for (int c = 0; c < n; ++c) {
         const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c);
         const int sib = first_cpu_of(slurp(base + "/topology/thread_siblings_list"));
-        if (sib != c) continue;   // an SMT sibling of a lower cpu
+        if (sib != c) {
+            if (use_smt) smt_sibs.push_back(c);
+            continue;   // an SMT sibling of a lower cpu
+        }
         int l3 = first_cpu_of(slurp(base + "/cache/index3/shared_cpu_list"));
         if (l3 < 0) l3 = 0;
         domains[l3].push_back(c);
@@ -121,6 +128,10 @@ std::vector<int> default_cpus(int max_workers, bool reserve_os) {
                 any = true;
             }
         if (!any) break;
+    }
+    if (use_smt) {
+        // Append SMT siblings after physical cores so small max_workers still prefer physical cores.
+        for (int c : smt_sibs) out.push_back(c);
     }
     if (max_workers > 0 && int(out.size()) > max_workers) out.resize(size_t(max_workers));
     return out;
