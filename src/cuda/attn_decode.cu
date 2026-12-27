@@ -160,43 +160,21 @@ __device__ __forceinline__ void unpack8(const uint4& r, float* f) {
 
 // Butterfly reduce-scatter of 32 values per lane over the warp: lane L returns the sum over the warp of value L.
 // 31 shuffles and 31 adds for 32 sums, against 160 shuffles for 32 separate warp reductions.
-__device__ __forceinline__ float reduce_scatter32(const float (&v)[32], int lane) {
-    float a[16], b[8], c[4], d[2];
-    {
-        const bool hi = (lane & 16) != 0;
+__device__ __forceinline__ float reduce_scatter32(float (&v)[32], int lane) {
+    // In-place butterfly reduce-scatter: eliminates the 240 B stack frame (a[16]/b[8]/c[4]/d[2]) across all attn_part kernels.
+#pragma unroll
+    for (int step = 16; step >= 1; step >>= 1) {
+        const bool hi = (lane & step) != 0;
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            const float keep = hi ? v[i + 16] : v[i], send = hi ? v[i] : v[i + 16];
-            a[i] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+            if (i < step) {
+                const float keep = hi ? v[i + step] : v[i];
+                const float send = hi ? v[i] : v[i + step];
+                v[i] = keep + __shfl_xor_sync(0xffffffffu, send, step);
+            }
         }
     }
-    {
-        const bool hi = (lane & 8) != 0;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float keep = hi ? a[i + 8] : a[i], send = hi ? a[i] : a[i + 8];
-            b[i] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
-        }
-    }
-    {
-        const bool hi = (lane & 4) != 0;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float keep = hi ? b[i + 4] : b[i], send = hi ? b[i] : b[i + 4];
-            c[i] = keep + __shfl_xor_sync(0xffffffffu, send, 4);
-        }
-    }
-    {
-        const bool hi = (lane & 2) != 0;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const float keep = hi ? c[i + 2] : c[i], send = hi ? c[i] : c[i + 2];
-            d[i] = keep + __shfl_xor_sync(0xffffffffu, send, 2);
-        }
-    }
-    const bool hi = (lane & 1) != 0;
-    const float keep = hi ? d[1] : d[0], send = hi ? d[0] : d[1];
-    return keep + __shfl_xor_sync(0xffffffffu, send, 1);
+    return v[0];
 }
 
 // grid (n_chunks_max, n_head_kv, T), block 256 (8 warps). Scratch layout: po[T][n_head][n_chunks_max][256] then
@@ -480,59 +458,66 @@ __global__ void __launch_bounds__(256, 2)
     const uint64_t mask = Tree ? attn_mask[t] : 0;  // this row's attention mask (window-relative bits)
 
     {
-        float qr[G][8];
-        const float* qb = q + (static_cast<int64_t>(t) * n_head + kh * grp) * kHD + lane * 8;
-#pragma unroll
-        for (int h = 0; h < G; ++h) {
-            const float4 a = (h < grp ? *reinterpret_cast<const float4*>(qb + h * kHD) : make_float4(0.f, 0.f, 0.f, 0.f)), b = (h < grp ? *reinterpret_cast<const float4*>(qb + h * kHD + 4) : make_float4(0.f, 0.f, 0.f, 0.f));
-            qr[h][0] = a.x; qr[h][1] = a.y; qr[h][2] = a.z; qr[h][3] = a.w;
-            qr[h][4] = b.x; qr[h][5] = b.y; qr[h][6] = b.z; qr[h][7] = b.w;
-        }
+        // Keep the current band of up to 8 query heads in shared memory instead of 64-96 registers per thread
+        // (eliminates STACK:240 B for G=8 and STACK:624 B for G=12).
+        __shared__ __align__(16) float s_q[8][kHD];
+        const float* qb_base = q + (static_cast<int64_t>(t) * n_head + kh * grp) * kHD;
         const int64_t kstride = static_cast<int64_t>(n_head_kv);
         // per band of 8 heads (reduce_scatter32 scatters 4 positions x 8 heads), as the f16 scorer: a group of 12 is two
         // bands, and a group of 8 does exactly what it did
         for (int h0 = 0; h0 < G; h0 += 8) {
-        uint2 kn[4];
-        uint16_t sn[4];
-        auto load_quad = [&](int qd, uint2 (&dst)[4], uint16_t (&sc)[4]) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int pl = warp * 32 + qd * 4 + i;
-                const int64_t row = (static_cast<int64_t>(pbase + pl) * kstride + kh);
-                dst[i] = pl < len ? __ldg(reinterpret_cast<const uint2*>(kq + row * kHD + lane * 8)) : make_uint2(0, 0);
-                sc[i] = pl < len ? __ldg(ks + row * nbl + (lane >> 2)) : static_cast<uint16_t>(0);
+            for (int h = 0; h < 8; ++h) {
+                const int hg = h0 + h;
+                if (hg < grp) s_q[h][threadIdx.x] = qb_base[hg * kHD + threadIdx.x];
+                else s_q[h][threadIdx.x] = 0.f;
             }
-        };
-        load_quad(0, kn, sn);
-#pragma unroll 1
-        for (int qd = 0; qd < 8; ++qd) {
-            uint2 kr[4];
-            uint16_t sr[4];
+            __syncthreads();
+            uint2 kn[4];
+            uint16_t sn[4];
+            auto load_quad = [&](int qd, uint2 (&dst)[4], uint16_t (&sc)[4]) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                kr[i] = kn[i];
-                sr[i] = sn[i];
-            }
-            if (qd + 1 < 8) load_quad(qd + 1, kn, sn);
-            float v[32];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float kf[8];
-                unpack8_i8(kr[i], kf);
-                const float sc = __half2float(__ushort_as_half(sr[i]));
-#pragma unroll
-                for (int h = 0; h < 8; ++h) {
-                    float acc = 0.f;
-                    if (h0 + h < GR) {
-#pragma unroll
-                        for (int j = 0; j < 8; ++j) acc = fmaf(qr[h0 + h][j], kf[j], acc);
-                    }
-                    v[i * 8 + h] = acc * sc;
+                for (int i = 0; i < 4; ++i) {
+                    const int pl = warp * 32 + qd * 4 + i;
+                    const int64_t row = (static_cast<int64_t>(pbase + pl) * kstride + kh);
+                    dst[i] = pl < len ? __ldg(reinterpret_cast<const uint2*>(kq + row * kHD + lane * 8)) : make_uint2(0, 0);
+                    sc[i] = pl < len ? __ldg(ks + row * nbl + (lane >> 2)) : static_cast<uint16_t>(0);
                 }
+            };
+            load_quad(0, kn, sn);
+#pragma unroll 1
+            for (int qd = 0; qd < 8; ++qd) {
+                uint2 kr[4];
+                uint16_t sr[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    kr[i] = kn[i];
+                    sr[i] = sn[i];
+                }
+                if (qd + 1 < 8) load_quad(qd + 1, kn, sn);
+                float v[32];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float kf[8];
+                    unpack8_i8(kr[i], kf);
+                    const float sc = __half2float(__ushort_as_half(sr[i]));
+#pragma unroll
+                    for (int h = 0; h < 8; ++h) {
+                        float acc = 0.f;
+                        if (h0 + h < GR) {
+                            const float4 a = *reinterpret_cast<const float4*>(&s_q[h][lane * 8]);
+                            const float4 b = *reinterpret_cast<const float4*>(&s_q[h][lane * 8 + 4]);
+                            acc = fmaf(a.x, kf[0], acc); acc = fmaf(a.y, kf[1], acc);
+                            acc = fmaf(a.z, kf[2], acc); acc = fmaf(a.w, kf[3], acc);
+                            acc = fmaf(b.x, kf[4], acc); acc = fmaf(b.y, kf[5], acc);
+                            acc = fmaf(b.z, kf[6], acc); acc = fmaf(b.w, kf[7], acc);
+                        }
+                        v[i * 8 + h] = acc * sc;
+                    }
+                }
+                const float sum = reduce_scatter32(v, lane);
+                if (h0 + (lane & 7) < G) s_pt[warp * 32 + qd * 4 + (lane >> 3)][h0 + (lane & 7)] = sum * scale;
             }
-            const float sum = reduce_scatter32(v, lane);
-            if (h0 + (lane & 7) < G) s_pt[warp * 32 + qd * 4 + (lane >> 3)][h0 + (lane & 7)] = sum * scale;
-        }
+            if (h0 + 8 < G) __syncthreads();
         }
     }
     __syncthreads();
