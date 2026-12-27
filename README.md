@@ -82,9 +82,10 @@ limbo -hf ITERFORM/Cyber-Frost-35B-NVFP4-Q8-PLE:NVFP4 \
     -v
 ```
 
-> **Limbus vs Q8 host-spill at 256K (16 GB VRAM):**
-> - **Default (`--kv auto` / `--kv limbus`, no `--kv-resident`):** Entire 256K KV stays in VRAM (~1.65 GiB vs ~2.75 GiB Q8 / ~5.12 GiB F16) with exact FP16 sink `[0..128)` + exact FP16 recent ring, zero PCIe KV spills, and ~6,200+ NVFP4 experts resident in VRAM.
-> - **Max-expert spill mode (`--kv q8 --kv-resident 16384`):** Keeps only 16K Q8 KV pages in VRAM (~176 MiB) and spills older KV to pinned RAM (double-buffered H2D overlap), freeing another ~1.5 GiB for **~7,100+ resident NVFP4 experts** on 16 GB cards. Do **not** pass `--kv-resident` when you want Limbus — `--kv auto` switches to Q8 whenever `--kv-resident > 0`.
+> **Limbus vs Q8 host-spill at 256K (16 GB VRAM, measured live on `4220065`):**
+> - **Default (`--kv auto` / `--kv limbus`, no `--kv-resident`):** Entire 256K KV stays in VRAM (**1.57 GiB** vs ~3.4 GiB Q8 / ~5.6 GiB F16) with exact FP16 sink `[0..128)` + exact FP16 recent ring, zero PCIe KV spills, **5,000 resident NVFP4 experts** alongside BF16 DFlash2 + 2 slots + 4 checkpoints (**83.4 tok/s** solo decode, **96.0%** drafts kept, **3/3** Inception escapes, **0** cross-slot bleed).
+> - **8-agent concurrency (`--slots 8 --checkpoints 8`, `LIMBO_Q4E_HEADROOM_MB=2048`):** Keeps all 8 agents resident simultaneously at 256K with zero slot eviction.
+> - **Max-expert spill mode (`--kv q8 --kv-resident 16384`):** Keeps only 16K Q8 KV pages in VRAM (~176 MiB) and spills older KV to pinned RAM (double-buffered H2D overlap), freeing another ~1.4 GiB for **~5,800+ resident NVFP4 experts** on 16 GB cards. Do **not** pass `--kv-resident` when you want Limbus — `--kv auto` switches to Q8 whenever `--kv-resident > 0`.
 > - **Single-slot max residency:** Drop `--slots 1 --checkpoints 2` (or `--draft-quant q8`) for another ~500–900 MiB (+300–550 more resident NVFP4 experts).
 
 | Arg / Env | For | What it does |
@@ -236,10 +237,15 @@ Limbo is written independently in C++20/CUDA. Research drew on ideas from [llama
 | [ISOMORPH](https://github.com/ITERFORM/ISOMORPH) | Quantitative backtesting, forward, and live execution |
 | [MazeMaker](https://github.com/ITERFORM/Mazemaker) | Semantic memory, knowledge graph, and consolidation |
 | [Ariadne](https://github.com/ITERFORM/Ariadne) | Native C++20 agent harness |
+| **Ariadne's desk** (`ariadne-desktop`) | Isolated native Linux desktop runtime for the agent herself (`desktopd` + Xvfb + i3 + x11vnc in rootless Podman) |
 | **Limbo** | Local model loading, quantized execution, placement, and serving |
 | [Pulse](https://github.com/ITERFORM/Pulse) | Signal aggregation scored by verifiable metrics |
 
 Ariadne and Limbo are independent; Ariadne calls Limbo over the standard HTTP API with two shared-pool slots by default.
+
+While every lab out there is busy larping about Electron "desktop apps" and shipping Android companion apps (we've already had ours 3×-sandboxed since May anyway) just to steer 08/15 agents, we gave **Ariadne** her **own native Linux desktop** (`ariadne-desktop`): Xvfb + i3 + x11vnc inside a rootless Podman pod driven by a native C++20 `desktopd` daemon over a Unix socket (i3 IPC, XTEST, MIT-SHM — zero Playwright, zero `xdotool`, zero shell wrappers, zero host X11/Wayland/SSH mounted), with her own live video stream where humans sit beside her and watch read-only.
+
+*Merry Christmas — dear roleplayers. After our desktop rant, people will understand who is meant.*
 
 ---
 
