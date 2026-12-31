@@ -195,10 +195,6 @@ bool File::parse(std::string* err) {
             if (ne == 0 || ne > (1ull << 40)) { *err = "tensor " + std::string(t.name) + " has a bad dimension"; return false; }
             t.ne[d] = static_cast<int64_t>(ne);
         }
-        // The rank is the shape, not the count the writer happened to store: some writers pad every tensor to
-        // four dims ([2048, 12288, 1, 1]). Trailing unit dims carry nothing, so drop them here, once, the way
-        // ggml_n_dims does — every consumer then sees the same canonical rank whatever wrote the file.
-        while (t.n_dims > 1 && t.ne[t.n_dims - 1] == 1) --t.n_dims;
         if (!c.get(t.type, "tensor type") || !c.get(t.offset, "tensor offset")) { *err = c.fail; return false; }
         if (!type_info(t.type)) { *err = "tensor " + std::string(t.name) + " has unknown type id " + std::to_string(t.type); return false; }
         t.nbytes = type_bytes(t.type, static_cast<uint64_t>(t.n_elements()));
